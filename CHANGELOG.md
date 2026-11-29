@@ -5,6 +5,43 @@ All notable changes to the CI Framework will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.4.0](https://github.com/Claire-s-Monster/ci-framework/compare/v5.3.0...v5.4.0) (2026-11-29)
+
+
+### 🚀 Features
+
+* **verify-ci-bot-token:** fail closed on unknown probe results and detect read-only classic PATs ([aedc7af](https://github.com/Claire-s-Monster/ci-framework/commit/aedc7af286f6aee47f18fe3ded3e68289e8ddc1a))
+* **verify-ci-bot-token:** fail closed on unknown probe results and detect read-only classic PATs ([e125f00](https://github.com/Claire-s-Monster/ci-framework/commit/e125f00b6f60809c5170ba91d05604cc8b6bd150))
+* **verify-ci-bot-token:** honour GITHUB_API_URL for GHES ([dd8a0f0](https://github.com/Claire-s-Monster/ci-framework/commit/dd8a0f0bfc283cc01b32368941536e5b65b646f2))
+* **verify-ci-bot-token:** honour GITHUB_API_URL for GHES ([9747bcf](https://github.com/Claire-s-Monster/ci-framework/commit/9747bcfb9da15f30596e3ca815064c7129967cdf))
+
+
+### 🐛 Bug Fixes
+
+* **workflows:** fail loudly when a set CI_BOT_TOKEN is rejected; harden probe-off guard ([#509](https://github.com/Claire-s-Monster/ci-framework/issues/509)) ([e38cbb8](https://github.com/Claire-s-Monster/ci-framework/commit/e38cbb8fbf239c2b279eb8eecc7ee05f8d147538))
+* **workflows:** probe-off verify-ci-bot-token callers honour use_pat ([#509](https://github.com/Claire-s-Monster/ci-framework/issues/509)) ([ab20086](https://github.com/Claire-s-Monster/ci-framework/commit/ab20086614e7a82d4c6a890c4338b9fb979e21ef))
+* **workflows:** probe-off verify-ci-bot-token callers honour use_pat ([#509](https://github.com/Claire-s-Monster/ci-framework/issues/509)) ([e335f09](https://github.com/Claire-s-Monster/ci-framework/commit/e335f099b0b5fa2ad9aaad33b8f1931729f47534))
+
+
+### 🔧 Maintenance
+
+* promote development to main (verify-ci-bot-token hardening, expected v5.4.0) ([3fb67ee](https://github.com/Claire-s-Monster/ci-framework/commit/3fb67ee1c74e38ebd3b66a341f6fa4e3248bcac6))
+* sync main back to development ([1544211](https://github.com/Claire-s-Monster/ci-framework/commit/1544211da9e044ebe63b8e5b404df9defad0cfbb))
+
+
+### ♻️ Code Refactoring
+
+* **workflows:** self-healing and cleanup-dev-files use verify-ci-bot-token@v5.3.0 ([fdab85b](https://github.com/Claire-s-Monster/ci-framework/commit/fdab85b5ade17393109cf4a60bd5232ea8c1c729))
+* **workflows:** self-healing and cleanup-dev-files use verify-ci-bot-token@v5.3.0 ([db88cbe](https://github.com/Claire-s-Monster/ci-framework/commit/db88cbebdbede5b612af64578519c1536e942f1d))
+
+
+### 🧪 Tests
+
+* **verify-ci-bot-token:** cover empty and probe-off GITHUB_API_URL; clarify docs ([a73216c](https://github.com/Claire-s-Monster/ci-framework/commit/a73216cd3e86fa444b48f8fa6b1a6e6746e9b1db))
+* **verify-ci-bot-token:** simulate a failed curl process and document probe-off read-only PATs ([2b952ff](https://github.com/Claire-s-Monster/ci-framework/commit/2b952ff8acd60a8431ce1f025220aee1bb0dea62))
+* **workflows:** match inline preflight copies by compiled regex and renamed token env ([97c2921](https://github.com/Claire-s-Monster/ci-framework/commit/97c292134583694b4eb9e5adcfdf84469a8dc4d5))
+* **workflows:** pin gated token count per probe-off job and catch use_pat state-file re-export ([#509](https://github.com/Claire-s-Monster/ci-framework/issues/509)) ([5749c58](https://github.com/Claire-s-Monster/ci-framework/commit/5749c586025c08bdbae89a9fdf6ae26c16aae859))
+
 ## [5.3.0](https://github.com/Claire-s-Monster/ci-framework/compare/v5.2.0...v5.3.0) (2026-11-27)
 
 

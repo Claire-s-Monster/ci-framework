@@ -431,7 +431,7 @@ jobs:
           config-file: ${{ inputs.codeql-config-file }}
           packs: ${{ inputs.codeql-packs }}
       - if: matrix.language != 'c-cpp'
-        uses: github/codeql-action/autobuild@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
+        uses: github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934  # v4
       # upload: true uses the native code-scanning path so the aggregate `CodeQL`
       # check reports success instead of `neutral` (issue #222). The upload
       # authenticates via CI_BOT_TOKEN (a PAT with the security_events scope)

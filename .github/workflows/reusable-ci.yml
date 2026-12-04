@@ -1028,7 +1028,7 @@ jobs:
     # permission `thread-comments` needs to post (#354). Do not re-add one.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: cpp-linter/cpp-linter-action@71cf8e84d4876ee304e3330f314df15b9da49c67  # v2
+      - uses: cpp-linter/cpp-linter-action@f00129419240baeb5d34e89d087f5f013514b309  # v2
         id: linter
         env:
           GITHUB_TOKEN: ${{ github.token }}

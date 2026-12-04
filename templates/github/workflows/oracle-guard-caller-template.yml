@@ -41,6 +41,9 @@ jobs:
       manifest-path: tests/acceptance/oracle/MANIFEST.sha256
       required-check-names: oracle-audit,cross-model-review  # check-runs the approver App posts
       approver-app-id: ''  # REQUIRED: numeric App ID of the approver App; empty fails closed when the oracle changes
+      # Optional: read the secrets below from this deployment environment (limit its
+      # deployment branches to development/main, no required reviewers). See the docs.
+      # secrets-environment: oracle-guard
     # The read-only GUARD App only. Never pass the approver App's key here, and
     # never store it as an Actions secret: any same-repository pull request can
     # read Actions secrets, and the approver key would let it forge approvals.

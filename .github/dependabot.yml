@@ -20,6 +20,13 @@ updates:
     reviewers:
       - "MementoRC"
     open-pull-requests-limit: 5
+    # codeql-action init/autobuild/analyze/upload-sarif must run the same
+    # version: a split bump fails with "Loaded a configuration file for
+    # version X, but running version Y". Bump them in ONE PR.
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
 
   # NOTE: the "github-actions" entry above with directory: "/" only scans
   # .github/workflows for `uses:` pins - it does NOT reach composite actions
@@ -122,6 +129,10 @@ updates:
     reviewers:
       - "MementoRC"
     open-pull-requests-limit: 5
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
 
   - package-ecosystem: "github-actions"
     directory: "/actions/self-healing"

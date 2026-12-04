@@ -3,9 +3,9 @@
 The workflow is a security gate, so two kinds of test are needed:
 
 * Structural: the shapes that keep the gate sound. It always runs (no
-  `on.paths`, no job-level `if:`), checks out with persist-credentials: false,
-  never executes PR-head code, and every `if ! ...` API/git failure branch ends
-  in `exit 1`.
+  `on.paths`, no job-level `if:`), checks out only the trusted base with
+  persist-credentials: false, never executes PR-head code, and every
+  `if ! ...` API/git failure branch ends in `exit 1`.
 * Behavioural: the workflow's own `run:` scripts are extracted and EXECUTED
   against temporary git repositories, with a stub `gh` that serves fixture JSON.
   A green structural test proves the text looks right. These prove the scripts
@@ -45,9 +45,18 @@ ORACLE = "tests/acceptance/oracle/"
 MANIFEST = "tests/acceptance/oracle/MANIFEST.sha256"
 SLUG = "oracle-app"
 APP_ID = 4242
+GUARD_SLUG = "oracle-guard-rules"
+GUARD_APP_ID = 5151
+GITHUB_ACTIONS_APP_ID = 15368
 CHECK_NAMES = "oracle-audit, cross-model-review"
+RULES_SECRETS = {
+    "ORACLE_GUARD_RULES_APP_CLIENT_ID",
+    "ORACLE_GUARD_RULES_APP_PRIVATE_KEY",
+}
 
-SCOPE_STEP = "Resolve oracle changes since the merge base"
+FETCH_STEP = "Fetch the head and merge candidate (objects only, never checked out)"
+SCOPE_STEP = "Resolve oracle changes in the head and the merge candidate"
+DECISION_STEP = "Require an explicit scope result"
 MANIFEST_STEP = "Verify manifest hashes"
 APPROVAL_STEP = "Require approver App check-runs"
 RULES_STEP = "Verify branch rules (fail closed)"
@@ -131,23 +140,32 @@ def test_inputs_names_types_and_defaults():
         "oracle-path",
         "manifest-path",
         "required-check-names",
-        "approver-app-slug",
+        "approver-app-id",
     }
     for spec in inputs.values():
         assert spec["type"] == "string"
         assert spec["required"] is False
     assert inputs["oracle-path"]["default"] == ORACLE
     assert inputs["manifest-path"]["default"] == MANIFEST
-    assert inputs["approver-app-slug"]["default"] == ""
+    assert inputs["approver-app-id"]["default"] == ""
 
 
-def test_secrets_are_optional_and_namespaced():
+def test_secrets_are_the_read_only_guard_app_only():
     secrets = on_block(load())["workflow_call"]["secrets"]
-    assert set(secrets) == {
-        "ORACLE_GUARD_APP_CLIENT_ID",
-        "ORACLE_GUARD_APP_PRIVATE_KEY",
-    }
+    assert set(secrets) == RULES_SECRETS
     assert all(s["required"] is False for s in secrets.values())
+
+
+APPROVER_SECRET_RE = re.compile(r"secrets\.\w*APPROVER", re.IGNORECASE)
+
+
+def test_approver_app_key_is_never_an_actions_secret():
+    """The approver App's key must never reach the adopting repo's secrets."""
+    assert APPROVER_SECRET_RE.search("${{ secrets.ORACLE_APPROVER_KEY }}")
+    for path in (WORKFLOW, TEMPLATE):
+        text = path.read_text(encoding="utf-8")
+        assert not APPROVER_SECRET_RE.search(text), path
+        assert "secrets.ORACLE_GUARD_APP_" not in text, path
 
 
 def test_gating_job_cannot_be_skipped():
@@ -162,7 +180,7 @@ def test_permissions_are_read_only():
     assert job()["permissions"] == {"contents": "read", "checks": "read"}
 
 
-def test_checkout_does_not_persist_credentials_and_fetches_history():
+def test_checkout_is_the_trusted_base_without_credentials():
     checkouts = [
         s for s in steps() if str(s.get("uses", "")).startswith("actions/checkout@")
     ]
@@ -170,6 +188,10 @@ def test_checkout_does_not_persist_credentials_and_fetches_history():
     options = checkouts[0]["with"]
     assert options["persist-credentials"] is False
     assert options["fetch-depth"] == 0
+    assert if_matches(
+        options["ref"],
+        "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",
+    ), "only the base is checked out; the PR is fetched as objects"
 
 
 ALLOWED_USES = re.compile(
@@ -187,7 +209,7 @@ def test_only_sha_pinned_first_party_actions_are_used():
 
 def test_no_run_block_interpolates_expressions():
     blocks = run_blocks()
-    assert len(blocks) >= 5
+    assert len(blocks) >= 7
     assert not [b for b in blocks if EXPR_RE.search(b)]
 
 
@@ -201,7 +223,7 @@ EXEC_RE = re.compile(
 GIT_SUBCOMMAND_RE = re.compile(
     r"\bgit\b((?:\s+(?:-[cC]\s+\S+|-{1,2}[\w-]+(?:=\S+)?))*)\s+([a-z][\w-]*)"
 )
-ALLOWED_GIT = {"rev-parse", "merge-base", "diff", "cat-file", "ls-tree"}
+ALLOWED_GIT = {"rev-parse", "merge-base", "diff", "cat-file", "ls-tree", "fetch"}
 
 
 def executes_repo_code(run: str) -> bool:
@@ -253,13 +275,29 @@ def test_run_blocks_never_execute_repository_code():
     assert used <= ALLOWED_GIT, sorted(used - ALLOWED_GIT)
 
 
+def test_fetch_never_materialises_the_pull_request():
+    run = step(FETCH_STEP)["run"]
+    assert "--no-recurse-submodules" in run
+    assert "refs/oracle-guard/" in run
+    assert "checkout" not in git_subcommands(run)
+
+
+def test_every_scope_diff_overrides_submodule_ignore_settings():
+    run = step(SCOPE_STEP)["run"]
+    diffs = [line for line in run.splitlines() if re.search(r"\bgit\b.*\bdiff\b", line)]
+    assert diffs, "no diff found in the scope step"
+    assert all("--ignore-submodules=none" in line for line in diffs), diffs
+
+
 def test_approval_never_reads_statuses_labels_or_markers():
     text = "\n".join(run_blocks())
     for forbidden in ("/statuses", "/status", "/labels", "reviews/audit-", "xmodel-"):
         assert forbidden not in text, forbidden
     run = step(APPROVAL_STEP)["run"]
-    assert ".app.slug == $slug" in run
-    assert '"github-actions"' in run
+    assert ".app.id == $id" in run
+    assert ".head_sha == $sha" in run
+    assert ".app.slug" not in run, "a slug is mutable; match the numeric App ID"
+    assert str(GITHUB_ACTIONS_APP_ID) in run
 
 
 # --- structural: fail-closed branches ----------------------------------------
@@ -311,13 +349,15 @@ def test_fail_closed_classifier_self_test():
 
 def test_every_negated_branch_fails_closed():
     branches = [b for run in run_blocks() for b in negated_branches(run)]
-    assert len(branches) >= 12, f"only {len(branches)} `if !` branches found"
+    assert len(branches) >= 15, f"only {len(branches)} `if !` branches found"
     offenders = [opener for opener, body in branches if not fails_closed(body)]
     assert not offenders, offenders
 
 
 def test_step_conditions():
+    assert "if" not in step(FETCH_STEP)
     assert "if" not in step(SCOPE_STEP)
+    assert if_matches(step(DECISION_STEP)["if"], "${{ !cancelled() }}")
     assert if_matches(
         step(MANIFEST_STEP)["if"], "steps.scope.outputs.changed == 'true'"
     )
@@ -325,11 +365,19 @@ def test_step_conditions():
     assert if_matches(step(APPROVAL_STEP)["if"], gated)
     assert if_matches(step(RULES_STEP)["if"], gated)
     assert step(SCOPE_STEP)["id"] == "scope"
+    assert if_matches(
+        step(DECISION_STEP)["env"]["CHANGED"], "${{ steps.scope.outputs.changed }}"
+    )
+    assert if_matches(
+        step(MANIFEST_STEP)["env"]["CANDIDATE_SHA"],
+        "${{ steps.scope.outputs.candidate }}",
+    )
 
 
 def test_rules_step_has_no_github_token_fallback():
     env = step(RULES_STEP)["env"]
     assert env["GH_TOKEN"] == "${{ steps.app-token.outputs.token }}"
+    assert env["GUARD_APP_SLUG"] == "${{ steps.app-token.outputs.app-slug }}"
     assert not [v for v in env.values() if "github.token" in str(v)]
 
 
@@ -343,17 +391,11 @@ def test_app_credentials_stay_out_of_the_checkout():
     for name in (MODE_STEP, RULES_STEP):
         assert step(name).get("working-directory") == "${{ runner.temp }}", name
     mint = step(MINT_STEP)["with"]
-    assert set(mint) == {
-        "client-id",
-        "private-key",
-        "permission-administration",
-        "permission-organization-administration",
-    }
+    # Read-only and repository-scoped: org rulesets are not read (see docs).
+    assert set(mint) == {"client-id", "private-key", "permission-administration"}
     assert mint["permission-administration"] == "read"
-    assert if_matches(
-        mint["permission-organization-administration"],
-        "${{ github.event.repository.owner.type == 'Organization' && 'read' || '' }}",
-    )
+    assert mint["client-id"] == "${{ secrets.ORACLE_GUARD_RULES_APP_CLIENT_ID }}"
+    assert mint["private-key"] == "${{ secrets.ORACLE_GUARD_RULES_APP_PRIVATE_KEY }}"
     assert 'echo "::add-mask::$GH_TOKEN"' in step(RULES_STEP)["run"]
 
 
@@ -363,17 +405,20 @@ def test_app_credentials_stay_out_of_the_checkout():
 def test_template_triggers_and_permissions():
     doc = load(TEMPLATE)
     on = on_block(doc)
-    assert set(on) == {"pull_request_target", "merge_group"}
+    # No merge_group: there the PR's own edited copy of the stub would run.
+    assert set(on) == {"pull_request_target"}
     assert trigger_filters(on) == []
     assert doc["permissions"] == {}
     caller = next(iter(doc["jobs"].values()))
     assert "if" not in caller
     assert caller["permissions"] == {"contents": "read", "checks": "read"}
-    assert set(caller["secrets"]) == {
-        "ORACLE_GUARD_APP_CLIENT_ID",
-        "ORACLE_GUARD_APP_PRIVATE_KEY",
+    assert set(caller["secrets"]) == RULES_SECRETS
+    assert set(caller["with"]) == {
+        "oracle-path",
+        "manifest-path",
+        "required-check-names",
+        "approver-app-id",
     }
-    assert "approver-app-slug" in caller["with"]
 
 
 def test_template_pins_reusable_with_release_marker():
@@ -405,8 +450,18 @@ def test_doc_covers_the_standard():
         "MANIFEST.sha256",
         "skipped-check trap",
         "T1",
+        "ORACLE_GUARD_RULES_APP_CLIENT_ID",
+        "ORACLE_GUARD_RULES_APP_PRIVATE_KEY",
+        "ORACLE_GUARD_APPROVER_APP_ID",
+        "approver-app-id",
+        "never be stored as an Actions secret",
+        "code-owner review of the stub",
+        "Organization administration: write",
+        "refs/pull/",
     ):
         assert phrase in text, phrase
+    assert "ORACLE_GUARD_APPROVER_APP_SLUG" not in text
+    assert "approver-app-slug" not in text
     assert "(oracle-guard.md)" in DOCS_INDEX.read_text(encoding="utf-8")
 
 
@@ -470,11 +525,12 @@ def run_script(
 class Repo:
     """A throwaway git repository driven through the real git binary."""
 
-    def __init__(self, tmp_path: Path) -> None:
-        self.path = tmp_path / "repo"
+    def __init__(self, tmp_path: Path, name: str = "repo", init: bool = True) -> None:
+        self.path = tmp_path / name
         self.path.mkdir()
         self.env = base_env(tmp_path)
-        self.git("init", "-q", "-b", "main")
+        if init:
+            self.git("init", "-q", "-b", "main")
 
     def git(self, *args: str) -> str:
         assert GIT is not None
@@ -527,8 +583,9 @@ def oracle_files(rows: dict[str, str]) -> dict[str, str | None]:
     return {**rows, MANIFEST: manifest_for(rows)}
 
 
-def scope_env(base: str, head: str) -> dict[str, str]:
+def scope_env(base: str, head: str, event: str) -> dict[str, str]:
     return {
+        "EVENT_NAME": event,
         "BASE_SHA": base,
         "HEAD_SHA": head,
         "ORACLE_PATH": ORACLE,
@@ -536,9 +593,43 @@ def scope_env(base: str, head: str) -> dict[str, str]:
     }
 
 
-def run_scope(repo: Repo, tmp_path: Path, base: str, head: str, script: str = ""):
+def merge_candidate(repo: Repo, base: str, head: str) -> str | None:
+    """What GitHub stores at refs/pull/N/merge: head merged into base."""
+    try:
+        tree = repo.git("merge-tree", "--write-tree", base, head).splitlines()[0]
+    except subprocess.CalledProcessError:
+        return None
+    return repo.git("commit-tree", tree, "-p", base, "-p", head, "-m", "merge")
+
+
+def run_scope(
+    repo: Repo,
+    tmp_path: Path,
+    base: str,
+    head: str,
+    script: str = "",
+    *,
+    event: str = "pull_request_target",
+    fetched_head: str = "",
+    candidate: str | None = "",
+):
+    """Run the scope step as after the fetch step: refs/oracle-guard/* point at
+    the fetched head and (for pull requests) the merge candidate.
+
+    candidate="" builds the merge of head into base; None leaves it unfetched.
+    The repository also stays checked out at the head, so the 5a77e13 script
+    (which read HEAD) runs against the same fixtures.
+    """
+    repo.git("update-ref", "refs/oracle-guard/head", fetched_head or head)
+    if candidate == "":
+        candidate = merge_candidate(repo, base, head)
+    if candidate:
+        repo.git("update-ref", "refs/oracle-guard/candidate", candidate)
     return run_script(
-        script or step(SCOPE_STEP)["run"], repo.path, tmp_path, scope_env(base, head)
+        script or step(SCOPE_STEP)["run"],
+        repo.path,
+        tmp_path,
+        scope_env(base, head, event),
     )
 
 
@@ -561,7 +652,7 @@ def test_scope_passes_when_repo_has_no_oracle(tmp_path: Path):
     repo, base, head = pr_repo(tmp_path, {}, {"src/app.py": "print(1)\n"})
     code, out, outputs = run_scope(repo, tmp_path, base, head)
     assert code == 0, out
-    assert outputs == {"changed": "false"}
+    assert outputs["changed"] == "false"
     assert "Oracle untouched" in out
 
 
@@ -574,7 +665,7 @@ def test_scope_ignores_non_oracle_and_sibling_paths(tmp_path: Path):
     )
     code, out, outputs = run_scope(repo, tmp_path, base, head)
     assert code == 0, out
-    assert outputs == {"changed": "false"}
+    assert outputs["changed"] == "false"
 
 
 @requires_git
@@ -608,7 +699,9 @@ def test_scope_reports_changed_when_manifest_moves(tmp_path: Path, manifest_only
     repo, base, head = pr_repo(tmp_path, oracle_files(ROWS), head_files)
     code, out, outputs = run_scope(repo, tmp_path, base, head)
     assert code == 0, out
-    assert outputs == {"changed": "true"}
+    assert outputs["changed"] == "true"
+    merge = repo.git("rev-parse", "refs/oracle-guard/candidate")
+    assert outputs["candidate"] == merge, "the manifest is verified on the merge"
 
 
 @requires_git
@@ -622,16 +715,137 @@ def test_scope_diffs_against_the_merge_base_not_the_base_tip(tmp_path: Path):
     assert base != fork
     code, out, outputs = run_scope(repo, tmp_path, base, head)
     assert code == 0, out
-    assert outputs == {"changed": "false"}
+    assert outputs["changed"] == "false"
+
+
+STAGED = "".join(f"line {n}\n" for n in range(1, 11))
 
 
 @requires_git
-def test_scope_fails_when_checkout_is_not_the_event_head(tmp_path: Path):
-    repo, base, head = pr_repo(tmp_path, {}, {"a": "1\n"})
+def test_scope_sees_oracle_changes_that_exist_only_in_the_merge(tmp_path: Path):
+    """Codex G: the base renames a file into the oracle while the PR edits it.
+
+    The PR head never touches the oracle, so a head-vs-merge-base diff says
+    "untouched". The merge result puts the PR's edit inside the oracle, so the
+    merge candidate diff against its own base must catch it.
+    """
+    repo, _, head = pr_repo(
+        tmp_path,
+        {"staging/rows.csv": STAGED, **oracle_files(ROWS)},
+        {"staging/rows.csv": STAGED.replace("line 5", "line FIVE")},
+    )
     repo.git("checkout", "-q", "main")
-    code, out, _ = run_scope(repo, tmp_path, base, head)
+    moved = {**ROWS, f"{ORACLE}moved.csv": STAGED}
+    base = repo.commit({"staging/rows.csv": None, **oracle_files(moved)}, "rename")
+    repo.git("checkout", "-q", "pr")
+    merge = merge_candidate(repo, base, head)
+    assert merge is not None
+    merged = repo.git("cat-file", "blob", f"{merge}:{ORACLE}moved.csv")
+    assert "line FIVE" in merged, "fixture did not carry the edit into the oracle"
+    code, out, outputs = run_scope(repo, tmp_path, base, head, candidate=merge)
+    assert code != 0, out
+    assert "title=Manifest not updated" in out
+    assert "changed" not in outputs
+
+
+@requires_git
+def test_scope_fails_when_fetched_head_is_not_the_event_head(tmp_path: Path):
+    repo, base, head = pr_repo(tmp_path, {}, {"a": "1\n"})
+    code, out, _ = run_scope(repo, tmp_path, base, head, fetched_head=base)
     assert code != 0
     assert "title=Head moved" in out
+
+
+@requires_git
+def test_scope_fails_without_a_merge_candidate(tmp_path: Path):
+    repo, base, head = pr_repo(tmp_path, {}, {"a": "1\n"})
+    code, out, _ = run_scope(repo, tmp_path, base, head, candidate=None)
+    assert code != 0
+    assert "title=No merge candidate" in out
+
+
+@requires_git
+def test_scope_fails_on_a_stale_merge_candidate(tmp_path: Path):
+    """refs/pull/N/merge lags a push: it must merge exactly the event head."""
+    repo, base, old_head = pr_repo(tmp_path, {}, {"a": "1\n"})
+    stale = merge_candidate(repo, base, old_head)
+    head = repo.commit({"a": "2\n"}, "newer push")
+    code, out, _ = run_scope(repo, tmp_path, base, head, candidate=stale)
+    assert code != 0
+    assert "title=Stale merge candidate" in out
+
+
+@requires_git
+def test_scope_merge_group_uses_the_group_head_as_candidate(tmp_path: Path):
+    repo = Repo(tmp_path)
+    base = repo.commit({"README.md": "x\n", **oracle_files(ROWS)}, "base")
+    head = repo.commit(oracle_files({**ROWS, f"{ORACLE}rows.csv": "a,2\n"}), "group")
+    code, out, outputs = run_scope(
+        repo, tmp_path, base, head, event="merge_group", candidate=None
+    )
+    assert code == 0, out
+    assert outputs == {"candidate": head, "changed": "true"}
+
+
+@requires_git
+def test_scope_merge_group_head_must_descend_from_the_base(tmp_path: Path):
+    repo, base, head = pr_repo(tmp_path, {}, {"a": "1\n"})
+    repo.git("checkout", "-q", "main")
+    other = repo.commit({"b": "1\n"}, "base moves")
+    repo.git("checkout", "-q", "pr")
+    code, out, _ = run_scope(
+        repo, tmp_path, other, head, event="merge_group", candidate=None
+    )
+    assert code != 0
+    assert "title=Bad merge group" in out
+    assert base != other
+
+
+GITMODULES = f'[submodule "sub"]\n\tpath = {ORACLE}sub\n\turl = ./sub\n\tignore = all\n'
+
+
+@requires_git
+def test_scope_sees_a_gitlink_hidden_by_submodule_ignore(tmp_path: Path):
+    """Codex D: `.gitmodules` ignore=all must not hide an oracle gitlink move."""
+    repo = Repo(tmp_path)
+    repo.commit({"README.md": "x\n", ".gitmodules": GITMODULES, **oracle_files(ROWS)})
+    gitlink = f"{ORACLE}sub"
+    repo.git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},{gitlink}")
+    repo.git("commit", "-q", "-m", "add submodule")
+    base = repo.git("rev-parse", "HEAD")
+    repo.git("checkout", "-q", "-b", "pr")
+    repo.git("update-index", "--cacheinfo", f"160000,{'2' * 40},{gitlink}")
+    repo.git("commit", "-q", "-m", "move submodule")
+    head = repo.git("rev-parse", "HEAD")
+    code, out, outputs = run_scope(repo, tmp_path, base, head)
+    assert code != 0, out
+    assert "title=Manifest not updated" in out
+    assert "changed" not in outputs
+
+
+EVIL = f"{ORACLE}evil\n::error title=forged::pwned.csv"
+
+
+def forged(out: str) -> list[str]:
+    return [
+        line for line in out.splitlines() if line.startswith("::error title=forged")
+    ]
+
+
+def test_forged_classifier_self_test():
+    assert forged("ok\n::error title=forged::x\n")
+    assert not forged("::error title=Not in manifest::a?::error title=forged::x")
+
+
+@requires_git
+def test_scope_escapes_control_characters_in_paths(tmp_path: Path):
+    """Codex J: a newline in a file name must not start a workflow command."""
+    new_rows = {**ROWS, EVIL: "x\n"}
+    repo, base, head = pr_repo(tmp_path, oracle_files(ROWS), oracle_files(new_rows))
+    code, out, _ = run_scope(repo, tmp_path, base, head)
+    assert code == 0, out
+    assert "evil" in out
+    assert not forged(out), out
 
 
 @requires_git
@@ -640,7 +854,8 @@ def test_scope_fails_when_checkout_is_not_the_event_head(tmp_path: Path):
 )
 def test_scope_fails_closed_on_missing_configuration(tmp_path: Path, field: str):
     repo, base, head = pr_repo(tmp_path, {}, {"a": "1\n"})
-    env = {**scope_env(base, head), field: ""}
+    repo.git("update-ref", "refs/oracle-guard/head", head)
+    env = {**scope_env(base, head, "pull_request_target"), field: ""}
     code, _, outputs = run_script(step(SCOPE_STEP)["run"], repo.path, tmp_path, env)
     assert code != 0
     assert "changed" not in outputs
@@ -654,16 +869,168 @@ def test_scope_fails_closed_on_unknown_base(tmp_path: Path):
     assert "title=No merge base" in out
 
 
+# --- behavioural: scope decision ----------------------------------------------
+
+
+def run_decision(tmp_path: Path, changed: str, script: str = ""):
+    run = script or step(DECISION_STEP)["run"]
+    return run_script(run, tmp_path, tmp_path, {"CHANGED": changed})
+
+
+@pytest.mark.parametrize("changed", ["true", "false"])
+def test_decision_accepts_an_explicit_scope_result(tmp_path: Path, changed: str):
+    code, out, _ = run_decision(tmp_path, changed)
+    assert code == 0, out
+
+
+@pytest.mark.parametrize("changed", ["", "garbage", "TRUE", " true", "true "])
+def test_decision_fails_without_an_explicit_scope_result(tmp_path: Path, changed):
+    """Codex C: an unset or invalid output must not leave the job green."""
+    code, out, _ = run_decision(tmp_path, changed)
+    assert code != 0
+    assert "title=No scope result" in out
+
+
 @requires_git
-def test_scope_harness_observes_an_injected_early_exit(tmp_path: Path):
+def test_scope_early_exit_without_output_fails_the_job(tmp_path: Path):
+    """An `exit 0` before the scope writes `changed` must still fail the job."""
     script = step(SCOPE_STEP)["run"]
     mutated = script.replace("set -euo pipefail\n", "set -euo pipefail\nexit 0\n", 1)
     assert mutated != script
     repo, base, head = pr_repo(
         tmp_path, oracle_files(ROWS), {f"{ORACLE}rows.csv": "a,2\n"}
     )
-    code, _, _ = run_scope(repo, tmp_path, base, head, mutated)
+    code, _, outputs = run_scope(repo, tmp_path, base, head, mutated)
     assert code == 0, "harness failed to observe the injected `exit 0`"
+    assert "changed" not in outputs
+    code, out, _ = run_decision(tmp_path / "decision", outputs.get("changed", ""))
+    assert code != 0, "a scope step that reported nothing left the job green"
+    assert "title=No scope result" in out
+
+
+def test_decision_harness_observes_an_injected_early_exit(tmp_path: Path):
+    script = step(DECISION_STEP)["run"]
+    mutated = "exit 0\n" + script
+    assert run_decision(tmp_path / "a", "")[0] != 0
+    assert run_decision(tmp_path / "b", "", mutated)[0] == 0
+
+
+# --- behavioural: fetch step ----------------------------------------------------
+
+PR_NUMBER = "7"
+QUEUE_REF = "refs/heads/gh-readonly-queue/main/pr-7-abc"
+
+
+def fetch_setup(tmp_path: Path) -> tuple[Repo, Repo, str, str, str]:
+    """An origin holding refs/pull/7/{head,merge} and a clone at the base only."""
+    new_rows = {**ROWS, f"{ORACLE}rows.csv": "a,2\n"}
+    origin, base, head = pr_repo(tmp_path, oracle_files(ROWS), oracle_files(new_rows))
+    merge = merge_candidate(origin, base, head)
+    assert merge is not None
+    origin.git("update-ref", f"refs/pull/{PR_NUMBER}/head", head)
+    origin.git("update-ref", f"refs/pull/{PR_NUMBER}/merge", merge)
+    origin.git("update-ref", QUEUE_REF, head)
+    origin.git("checkout", "-q", "main")
+    origin.git("branch", "-q", "-D", "pr")
+    clone = Repo(tmp_path, "clone", init=False)
+    origin.git("clone", "-q", str(origin.path), str(clone.path))
+    clone.git("checkout", "-q", "--detach", base)
+    return origin, clone, base, head, merge
+
+
+def run_fetch(clone: Repo, tmp_path: Path, **over: str):
+    env = {
+        "EVENT_NAME": "pull_request_target",
+        "PR_NUMBER": PR_NUMBER,
+        "MERGE_GROUP_HEAD_REF": "",
+        "GH_TOKEN": "",
+        "SERVER_URL": "https://github.com",
+        **over,
+    }
+    return run_script(step(FETCH_STEP)["run"], clone.path, tmp_path, env)
+
+
+@requires_git
+def test_fetch_reads_a_fork_pr_without_checking_it_out(tmp_path: Path):
+    """Codex H: the guard needs only objects, so the head is never checked out."""
+    _, clone, base, head, merge = fetch_setup(tmp_path)
+    code, out, _ = run_fetch(clone, tmp_path)
+    assert code == 0, out
+    assert clone.git("rev-parse", "refs/oracle-guard/head") == head
+    assert clone.git("rev-parse", "refs/oracle-guard/candidate") == merge
+    assert clone.git("rev-parse", "HEAD") == base, "the worktree must stay the base"
+    assert (clone.path / ORACLE / "rows.csv").read_text(encoding="utf-8") == "a,1\n"
+    # The rest of the job runs on those objects alone.
+    code, out, outputs = run_script(
+        step(SCOPE_STEP)["run"],
+        clone.path,
+        tmp_path,
+        scope_env(base, head, "pull_request_target"),
+    )
+    assert code == 0, out
+    assert outputs == {"candidate": merge, "changed": "true"}
+    code, out, _ = run_script(
+        step(MANIFEST_STEP)["run"],
+        clone.path,
+        tmp_path,
+        {"CANDIDATE_SHA": merge, "ORACLE_PATH": ORACLE, "MANIFEST_PATH": MANIFEST},
+    )
+    assert code == 0, out
+
+
+@requires_git
+def test_fetch_merge_group_reads_the_queue_head(tmp_path: Path):
+    _, clone, _, head, _ = fetch_setup(tmp_path)
+    code, out, _ = run_fetch(
+        clone,
+        tmp_path,
+        EVENT_NAME="merge_group",
+        PR_NUMBER="",
+        MERGE_GROUP_HEAD_REF=QUEUE_REF,
+    )
+    assert code == 0, out
+    assert clone.git("rev-parse", "refs/oracle-guard/head") == head
+
+
+@requires_git
+def test_fetch_masks_the_token_and_never_prints_it(tmp_path: Path):
+    _, clone, _, _, _ = fetch_setup(tmp_path)
+    token = "s3cr3t-token-value"  # pragma: allowlist secret
+    code, out, _ = run_fetch(clone, tmp_path, GH_TOKEN=token)
+    assert code == 0, out
+    assert "::add-mask::" in out
+    assert token not in out
+    assert "extraheader" not in clone.git("config", "--list", "--local")
+
+
+@requires_git
+@pytest.mark.parametrize(
+    ("over", "title"),
+    [
+        ({"PR_NUMBER": ""}, "Missing event data"),
+        ({"PR_NUMBER": "7 x"}, "Missing event data"),
+        ({"PR_NUMBER": "8"}, "Cannot fetch the pull request"),
+        (
+            {"EVENT_NAME": "merge_group", "MERGE_GROUP_HEAD_REF": ""},
+            "Missing event data",
+        ),
+    ],
+)
+def test_fetch_fails_closed(tmp_path: Path, over, title: str):
+    _, clone, _, _, _ = fetch_setup(tmp_path)
+    code, out, _ = run_fetch(clone, tmp_path, **over)
+    assert code != 0, out
+    assert title in out
+
+
+@requires_git
+def test_fetch_fails_closed_without_a_merge_ref(tmp_path: Path):
+    """No refs/pull/N/merge (a conflicted PR) is a failure, not a head-only pass."""
+    origin, clone, _, _, _ = fetch_setup(tmp_path)
+    origin.git("update-ref", "-d", f"refs/pull/{PR_NUMBER}/merge")
+    code, out, _ = run_fetch(clone, tmp_path)
+    assert code != 0, out
+    assert "title=Cannot fetch the pull request" in out
 
 
 # --- behavioural: manifest step -----------------------------------------------
@@ -671,7 +1038,7 @@ def test_scope_harness_observes_an_injected_early_exit(tmp_path: Path):
 
 def run_manifest(repo: Repo, tmp_path: Path, script: str = ""):
     env = {
-        "HEAD_SHA": repo.git("rev-parse", "HEAD"),
+        "CANDIDATE_SHA": repo.git("rev-parse", "HEAD"),
         "ORACLE_PATH": ORACLE,
         "MANIFEST_PATH": MANIFEST,
     }
@@ -725,6 +1092,26 @@ def test_manifest_fails_closed(tmp_path: Path, mutate, title: str):
 
 
 @requires_git
+@pytest.mark.parametrize("candidate", ["", "HEAD", "not-a-sha"])
+def test_manifest_fails_closed_without_a_candidate(tmp_path: Path, candidate: str):
+    repo = manifest_repo(tmp_path, oracle_files(ROWS))
+    env = {"CANDIDATE_SHA": candidate, "ORACLE_PATH": ORACLE, "MANIFEST_PATH": MANIFEST}
+    code, out, _ = run_script(step(MANIFEST_STEP)["run"], repo.path, tmp_path, env)
+    assert code != 0, out
+    assert "title=No merge candidate" in out
+
+
+@requires_git
+def test_manifest_escapes_control_characters_in_paths(tmp_path: Path):
+    """Codex J: an unlisted file with a newline in its name stays one line."""
+    repo = manifest_repo(tmp_path, {**oracle_files(ROWS), EVIL: "x\n"})
+    code, out, _ = run_manifest(repo, tmp_path)
+    assert code != 0, out
+    assert "title=Not in manifest" in out
+    assert not forged(out), out
+
+
+@requires_git
 def test_manifest_harness_observes_an_injected_early_exit(tmp_path: Path):
     script = step(MANIFEST_STEP)["run"]
     mutated = script.replace("set -euo pipefail\n", "set -euo pipefail\nexit 0\n", 1)
@@ -750,7 +1137,7 @@ def test_manifest_lists_the_oracle_path_literally(tmp_path: Path, oracle: str):
     }
     repo = manifest_repo(tmp_path, files)
     env = {
-        "HEAD_SHA": repo.git("rev-parse", "HEAD"),
+        "CANDIDATE_SHA": repo.git("rev-parse", "HEAD"),
         "ORACLE_PATH": oracle,
         "MANIFEST_PATH": manifest,
     }
@@ -841,8 +1228,22 @@ HEAD = "a" * 40
 RUNS_ENDPOINT = f"repos/o/r/commits/{HEAD}/check-runs"
 
 
-def check_run(name: str, slug: str, conclusion: str | None, run_id: int) -> dict:
-    return {"id": run_id, "name": name, "conclusion": conclusion, "app": {"slug": slug}}
+def check_run(
+    name: str,
+    app_id: int,
+    conclusion: str | None,
+    run_id: int,
+    *,
+    slug: str = SLUG,
+    head_sha: str = HEAD,
+) -> dict:
+    return {
+        "id": run_id,
+        "name": name,
+        "head_sha": head_sha,
+        "conclusion": conclusion,
+        "app": {"id": app_id, "slug": slug},
+    }
 
 
 def run_approval(tmp_path: Path, runs: object, script: str = "", **overrides: str):
@@ -852,7 +1253,7 @@ def run_approval(tmp_path: Path, runs: object, script: str = "", **overrides: st
         "GH_TOKEN": "t",
         "REPO": "o/r",
         "HEAD_SHA": HEAD,
-        "APPROVER_APP_SLUG": SLUG,
+        "APPROVER_APP_ID": str(APP_ID),
         "REQUIRED_CHECK_NAMES": CHECK_NAMES,
         **overrides,
     }
@@ -861,8 +1262,8 @@ def run_approval(tmp_path: Path, runs: object, script: str = "", **overrides: st
 
 APPROVED = {
     "check_runs": [
-        check_run("oracle-audit", SLUG, "success", 1),
-        check_run("cross-model-review", SLUG, "success", 2),
+        check_run("oracle-audit", APP_ID, "success", 1),
+        check_run("cross-model-review", APP_ID, "success", 2),
     ]
 }
 
@@ -892,21 +1293,31 @@ def test_approval_reads_every_page(tmp_path: Path):
     "runs",
     [
         # github-actions can be written by any workflow.
-        [check_run("oracle-audit", "github-actions", "success", 1)],
-        # another App does not count.
-        [check_run("oracle-audit", "other-app", "success", 1)],
+        [
+            check_run(
+                "oracle-audit",
+                GITHUB_ACTIONS_APP_ID,
+                "success",
+                1,
+                slug="github-actions",
+            )
+        ],
+        # another App does not count, even under the approver's slug (Codex E).
+        [check_run("oracle-audit", 9, "success", 1)],
+        # a run for another commit does not count (Codex E).
+        [check_run("oracle-audit", APP_ID, "success", 1, head_sha="b" * 40)],
         # the latest run per name decides.
         [
-            check_run("oracle-audit", SLUG, "success", 1),
-            check_run("oracle-audit", SLUG, "failure", 9),
+            check_run("oracle-audit", APP_ID, "success", 1),
+            check_run("oracle-audit", APP_ID, "failure", 9),
         ],
         # still running.
-        [check_run("oracle-audit", SLUG, None, 1)],
+        [check_run("oracle-audit", APP_ID, None, 1)],
         [],
     ],
 )
 def test_approval_fails_without_a_successful_app_run(tmp_path: Path, runs):
-    review = check_run("cross-model-review", SLUG, "success", 5)
+    review = check_run("cross-model-review", APP_ID, "success", 5)
     code, out, _ = run_approval(tmp_path, {"check_runs": [*runs, review]})
     assert code != 0
     assert "title=Approval missing" in out
@@ -916,8 +1327,15 @@ def test_approval_fails_without_a_successful_app_run(tmp_path: Path, runs):
 @pytest.mark.parametrize(
     ("override", "title"),
     [
-        ({"APPROVER_APP_SLUG": ""}, "No approver App"),
-        ({"APPROVER_APP_SLUG": "github-actions"}, "Approver cannot be github-actions"),
+        ({"APPROVER_APP_ID": ""}, "No approver App"),
+        ({"APPROVER_APP_ID": SLUG}, "Invalid approver App ID"),
+        ({"APPROVER_APP_ID": "0"}, "Invalid approver App ID"),
+        ({"APPROVER_APP_ID": "42 "}, "Invalid approver App ID"),
+        (
+            {"APPROVER_APP_ID": str(GITHUB_ACTIONS_APP_ID)},
+            "Approver cannot be github-actions",
+        ),
+        ({"HEAD_SHA": ""}, "Missing event data"),
         ({"REQUIRED_CHECK_NAMES": " , "}, "No required checks"),
     ],
 )
@@ -956,6 +1374,7 @@ GOOD_FLAGS = {
     "require_last_push_approval": True,
     "dismiss_stale_reviews_on_push": True,
 }
+RULES_ENDPOINT = "repos/o/r/rules/branches/main"
 
 
 def rules_fixtures(
@@ -966,6 +1385,7 @@ def rules_fixtures(
     hide_bypass: bool = False,
     source: str = "Repository",
     enforcement: str | None = "active",
+    guard_id: int = GUARD_APP_ID,
 ) -> dict[str, object]:
     origin = {"ruleset_source_type": source, "ruleset_source": "o", "ruleset_id": 7}
     if source == "Repository":
@@ -993,9 +1413,9 @@ def rules_fixtures(
         ruleset["enforcement"] = enforcement
     endpoint = "repos/o/r/rulesets/7" if source == "Repository" else "orgs/o/rulesets/7"
     return {
-        "repos/o/r/rules/branches/main": rules,
+        RULES_ENDPOINT: rules,
         endpoint: ruleset,
-        f"apps/{SLUG}": {"id": APP_ID, "slug": SLUG},
+        f"apps/{GUARD_SLUG}": {"id": guard_id, "slug": GUARD_SLUG},
     }
 
 
@@ -1007,20 +1427,37 @@ def run_rules(tmp_path: Path, fixtures: dict[str, object], script: str = "", **o
         "APP_MODE": "true",
         "REPO": "o/r",
         "BASE_REF": "refs/heads/main",
-        "APPROVER_APP_SLUG": SLUG,
+        "APPROVER_APP_ID": str(APP_ID),
+        "GUARD_APP_SLUG": GUARD_SLUG,
         "REQUIRED_CHECK_NAMES": CHECK_NAMES,
         **over,
     }
     return run_script(script or step(RULES_STEP)["run"], tmp_path, tmp_path, env)
 
 
+def gh_calls(tmp_path: Path) -> str:
+    log = tmp_path / "fake_gh" / "calls.log"
+    return log.read_text(encoding="utf-8") if log.exists() else ""
+
+
 @requires_jq
-@pytest.mark.parametrize("source", ["Repository", "Organization"])
-def test_rules_pass_for_a_compliant_ruleset(tmp_path: Path, source: str):
-    code, out, _ = run_rules(tmp_path, rules_fixtures(source=source))
+def test_rules_pass_for_a_compliant_repository_ruleset(tmp_path: Path):
+    code, out, _ = run_rules(tmp_path, rules_fixtures())
     assert code == 0, out
-    calls = (tmp_path / "fake_gh" / "calls.log").read_text(encoding="utf-8")
-    assert "--method" not in calls, "the rules check must only read"
+    assert "--method" not in gh_calls(tmp_path), "the rules check must only read"
+
+
+@requires_jq
+def test_rules_do_not_count_org_rulesets(tmp_path: Path):
+    """Codex I: org ruleset bypass actors need Organization administration: write.
+
+    The guard App stays read-only, so an org ruleset never satisfies the gate.
+    """
+    code, out, _ = run_rules(tmp_path, rules_fixtures(source="Organization"))
+    assert code != 0, out
+    assert "title=Org ruleset not counted" in out
+    assert "title=Code-owner review not enforced" in out
+    assert "orgs/" not in gh_calls(tmp_path)
 
 
 @requires_jq
@@ -1050,12 +1487,56 @@ def test_rules_pass_for_a_compliant_ruleset(tmp_path: Path, source: str):
         (rules_fixtures(enforcement="disabled"), "Check not pinned to App"),
         (rules_fixtures(enforcement=None), "Code-owner review not enforced"),
         (rules_fixtures(source="Enterprise"), "Unknown ruleset source"),
-        ({"repos/o/r/rules/branches/main": []}, "Code-owner review not enforced"),
-        ({}, "Cannot read branch rules"),
+        # Codex A: the guard App's key is an Actions secret, so it can't approve.
+        (rules_fixtures(guard_id=APP_ID), "Guard App is the approver App"),
+        (
+            {**rules_fixtures(), RULES_ENDPOINT: []},
+            "Code-owner review not enforced",
+        ),
+        (
+            {k: v for k, v in rules_fixtures().items() if k != RULES_ENDPOINT},
+            "Cannot read branch rules",
+        ),
+        ({}, "Unknown guard App"),
     ],
 )
 def test_rules_fail_closed(tmp_path: Path, fixtures, title: str):
     code, out, _ = run_rules(tmp_path, fixtures)
+    assert code != 0, out
+    assert title in out
+
+
+@requires_jq
+@pytest.mark.parametrize(
+    "pages",
+    [
+        Pages([rules_fixtures()[RULES_ENDPOINT], None]),
+        Pages([None, rules_fixtures()[RULES_ENDPOINT]]),
+        Pages([rules_fixtures()[RULES_ENDPOINT], {"rules": []}]),
+        "",
+    ],
+    ids=["null-last", "null-first", "object-page", "no-pages"],
+)
+def test_rules_fail_closed_on_a_bad_page(tmp_path: Path, pages):
+    """Codex F: a null, non-array or missing page must not be dropped."""
+    code, out, _ = run_rules(tmp_path, {**rules_fixtures(), RULES_ENDPOINT: pages})
+    assert code != 0, out
+    assert "title=Cannot parse branch rules" in out
+
+
+@requires_jq
+@pytest.mark.parametrize(
+    ("over", "title"),
+    [
+        ({"GUARD_APP_SLUG": ""}, "Unknown guard App"),
+        ({"GUARD_APP_SLUG": "other-app"}, "Unknown guard App"),
+        ({"APPROVER_APP_ID": ""}, "Oracle guard misconfigured"),
+        ({"APPROVER_APP_ID": SLUG}, "Oracle guard misconfigured"),
+        ({"BASE_REF": ""}, "Oracle guard misconfigured"),
+    ],
+)
+def test_rules_fail_closed_on_configuration(tmp_path: Path, over, title: str):
+    code, out, _ = run_rules(tmp_path, rules_fixtures(), **over)
     assert code != 0, out
     assert title in out
 
@@ -1078,7 +1559,7 @@ def test_rules_require_the_app_token(tmp_path: Path, override):
     code, out, _ = run_rules(tmp_path, rules_fixtures(), **override)
     assert code != 0
     assert "title=Cannot verify bypass actors" in out
-    assert not (tmp_path / "fake_gh" / "calls.log").exists(), "API called anyway"
+    assert not gh_calls(tmp_path), "API called anyway"
 
 
 @requires_jq

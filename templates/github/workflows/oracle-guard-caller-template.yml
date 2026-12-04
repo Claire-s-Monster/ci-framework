@@ -1,16 +1,20 @@
 # Oracle Guard caller template - CI Framework
-# FALLBACK only. The preferred setup is an org ruleset "Require workflows to
-# pass" that runs reusable-oracle-guard.yml from ci-framework at a pinned ref.
-# Use this stub where org required workflows are not available. See
-# docs/oracle-guard.md for the full adoption standard (ruleset settings, the
-# approver App, CODEOWNERS lines).
+# WEAKER FALLBACK only. The preferred setup is an org ruleset "Require workflows
+# to pass" that runs reusable-oracle-guard.yml from ci-framework at a pinned ref;
+# that is the only mode a pull request cannot tamper with. Use this stub where
+# org required workflows are not available. See docs/oracle-guard.md for the
+# full adoption standard (ruleset settings, the two Apps, CODEOWNERS lines).
 #
 # Save it as .github/workflows/oracle-guard.yml and put that path under CODEOWNERS.
+# This mode rests on code-owner review of the stub: whoever can merge a change to
+# it can disable the guard.
 # pull_request_target is deliberate: GitHub takes this file from the BASE branch,
 # so a pull request cannot rewrite, repoint or delete its own guard. The reusable
-# workflow never executes pull request code (git diff, git cat-file and sha256sum
-# only, persist-credentials: false). Never add a step that runs code from the
-# checkout, and never switch this to plain pull_request.
+# workflow never checks out or executes pull request code (git fetch of objects,
+# git diff, git cat-file and sha256sum only, persist-credentials: false). Never
+# add a step that runs code from the checkout, never switch this to plain
+# pull_request, and never add merge_group: on merge_group GitHub runs the copy of
+# this file in the queued pull request, which that pull request can edit.
 # Until the first release containing reusable-oracle-guard.yml, replace the ref
 # below with a full commit SHA from ci-framework's development branch (not a
 # branch name: a moving ref lets someone else change your verifier).
@@ -18,11 +22,10 @@
 name: Oracle Guard
 
 # No `paths:` filter: a workflow that never triggers leaves a required check
-# pending forever, and a skipped job satisfies one. The guard exits 0 early when
-# nothing under the oracle path changed.
+# pending forever, and a skipped job satisfies one. The guard reports success
+# early when nothing under the oracle path changed.
 on:
   pull_request_target:
-  merge_group:
 
 # Top level grants nothing (OpenSSF Token-Permissions); the job scopes reads.
 permissions: {}
@@ -30,14 +33,17 @@ permissions: {}
 jobs:
   oracle-guard:
     permissions:
-      contents: read  # read the head commit's objects
+      contents: read  # fetch the pull request's objects
       checks: read  # read the approver App's check-runs
     uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-oracle-guard.yml@v5.4.0  # x-release-please-version
     with:
       oracle-path: tests/acceptance/oracle/
       manifest-path: tests/acceptance/oracle/MANIFEST.sha256
-      required-check-names: oracle-audit,cross-model-review  # check-runs the App posts
-      approver-app-slug: ''  # REQUIRED: slug of the dedicated oracle App; empty fails closed when the oracle changes
-    secrets:  # an App with Administration: read, used only to read ruleset bypass actors
-      ORACLE_GUARD_APP_CLIENT_ID: ${{ secrets.ORACLE_GUARD_APP_CLIENT_ID }}
-      ORACLE_GUARD_APP_PRIVATE_KEY: ${{ secrets.ORACLE_GUARD_APP_PRIVATE_KEY }}
+      required-check-names: oracle-audit,cross-model-review  # check-runs the approver App posts
+      approver-app-id: ''  # REQUIRED: numeric App ID of the approver App; empty fails closed when the oracle changes
+    # The read-only GUARD App only. Never pass the approver App's key here, and
+    # never store it as an Actions secret: any same-repository pull request can
+    # read Actions secrets, and the approver key would let it forge approvals.
+    secrets:
+      ORACLE_GUARD_RULES_APP_CLIENT_ID: ${{ secrets.ORACLE_GUARD_RULES_APP_CLIENT_ID }}
+      ORACLE_GUARD_RULES_APP_PRIVATE_KEY: ${{ secrets.ORACLE_GUARD_RULES_APP_PRIVATE_KEY }}

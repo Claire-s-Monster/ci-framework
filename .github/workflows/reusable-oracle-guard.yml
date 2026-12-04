@@ -4,32 +4,41 @@ name: Oracle Guard (Reusable)
 # Guards an oracle catalogue of acceptance-test expected values (#521). The
 # adoption standard, threat model and setup live in docs/oracle-guard.md.
 #
-# Two ways to run it, both from a ref the pull request cannot change:
+# Two ways to run it:
 #   1. Preferred: an org ruleset "Require workflows to pass" that runs this file
-#      from ci-framework at a pinned ref. Inputs are not available in that mode,
-#      so configuration falls back to the ORACLE_GUARD_* variables, then to the
+#      from ci-framework at a pinned ref. This is the only mode a pull request
+#      cannot tamper with. Inputs are not available in that mode, so
+#      configuration falls back to the ORACLE_GUARD_* variables, then to the
 #      defaults below.
-#   2. Fallback: a caller stub on pull_request_target + merge_group
+#   2. Weaker fallback: a caller stub on pull_request_target only
 #      (templates/github/workflows/oracle-guard-caller-template.yml). GitHub reads
-#      a pull_request_target workflow from the base branch.
+#      a pull_request_target workflow from the base branch, so this mode rests on
+#      code-owner review of the stub. The stub has no merge_group trigger: there
+#      the PR's own edited copy would run.
 # A plain pull_request caller is NOT a guard: the PR's own copy of the caller runs,
 # so the PR can repoint or delete it.
 #
 # Rules this file keeps (each is asserted by framework/tests/workflows/test_oracle_guard.py):
-#   - It never executes PR-head code. The head is checked out with
-#     persist-credentials: false and only read through git objects (git diff,
-#     git ls-tree, git cat-file, sha256sum). No script from the repository runs.
+#   - It never executes PR-head code and never checks it out. Only the trusted
+#     base is checked out, with persist-credentials: false. The PR head and its
+#     merge candidate are fetched as git objects and read with git diff,
+#     git ls-tree, git cat-file and sha256sum. No script from the repository runs.
 #   - The gating job always runs: no `on.paths`, no job-level `if:`. A skipped
 #     job satisfies a required check, and a workflow that never triggers leaves
 #     it pending forever. When nothing under the oracle path changed, the scope
-#     step exits 0 and the later steps are skipped at step level.
-#   - Approval comes only from check-runs posted by the approver App on the head
-#     SHA. Commit statuses, labels, marker files and github-actions check-runs
-#     are never consulted, because a workflow can write those itself.
-#   - Every unknown is a failure: a missing approver slug, an unreadable API, a
-#     ruleset whose bypass actors the token cannot see. Only rulesets with
-#     enforcement "active" count.
-#   - The App secrets and the minted token reach only steps that run in
+#     step reports changed=false and the later steps are skipped at step level.
+#     A scope step that reports neither true nor false fails the job.
+#   - Approval comes only from check-runs on the candidate SHA whose numeric
+#     app.id is the approver App. Commit statuses, labels, marker files, app
+#     slugs and github-actions check-runs are never consulted, because a
+#     workflow (or a renamed App) can produce those.
+#   - The approver App's key is never an input to this workflow. The only App
+#     secrets are those of a separate read-only guard App, and the guard fails
+#     if that App is the approver App.
+#   - Every unknown is a failure: a missing approver App ID, an unreadable API,
+#     a bad API page, a ruleset whose bypass actors the token cannot see. Only
+#     repository rulesets with enforcement "active" count.
+#   - The guard App secrets and the minted token reach only steps that run in
 #     runner.temp and never read the checkout.
 
 on:
@@ -50,26 +59,27 @@ on:
       required-check-names:
         description: >-
           Comma-separated check-run names the approver App must post with
-          conclusion success on the head SHA when oracle files change.
+          conclusion success on the candidate SHA when oracle files change.
         required: false
         type: string
         default: 'oracle-audit,cross-model-review'
-      approver-app-slug:
+      approver-app-id:
         description: >-
-          Slug of the dedicated GitHub App that posts the approval check-runs.
-          Empty fails closed whenever oracle files change.
+          Numeric App ID (not the slug, which can be renamed) of the dedicated
+          GitHub App that posts the approval check-runs. Empty fails closed
+          whenever oracle files change.
         required: false
         type: string
         default: ''
     secrets:
-      ORACLE_GUARD_APP_CLIENT_ID:
+      ORACLE_GUARD_RULES_APP_CLIENT_ID:
         description: >-
-          Client ID of a GitHub App with Administration: read (and Organization
-          administration: read for org rulesets), used only to read ruleset bypass
-          actors. Without it the branch-rules check fails closed.
+          Client ID of a read-only guard App (Administration: read only), used
+          only to read repository ruleset bypass actors. It must NOT be the
+          approver App. Without it the branch-rules check fails closed.
         required: false
-      ORACLE_GUARD_APP_PRIVATE_KEY:
-        description: "Private key (PEM) of that App. Required with ORACLE_GUARD_APP_CLIENT_ID."
+      ORACLE_GUARD_RULES_APP_PRIVATE_KEY:
+        description: "Private key (PEM) of the guard App. Required with ORACLE_GUARD_RULES_APP_CLIENT_ID."
         required: false
   # Direct triggers: an org ruleset "Require workflows to pass" runs the file on
   # these events, and they make this repository's own CI exercise the workflow
@@ -103,24 +113,74 @@ jobs:
               ;;
           esac
 
-      # The head is materialised only so git can read its objects. Nothing from it
-      # is executed, and the token is not persisted into .git/config.
-      - name: Check out the head (read only, never executed)
+      # Only the trusted base is checked out. The PR head is never materialised in
+      # the worktree (some checkout versions refuse fork heads under
+      # pull_request_target anyway), and the token is not persisted into .git/config.
+      - name: Check out the base (trusted, read only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
-          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_ref || format('refs/pull/{0}/head', github.event.pull_request.number) }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Resolve oracle changes since the merge base
+      # git fetch writes objects and refs/oracle-guard/* only: no checkout, no
+      # submodules, no hooks from the fetched content. The token is passed for
+      # this one command through GIT_CONFIG_* variables, never written to disk.
+      # refs/pull/N/merge is GitHub's test merge of the head into the current
+      # base: the exact candidate. Its absence (a conflicted PR) fails closed.
+      - name: Fetch the head and merge candidate (objects only, never checked out)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          GH_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            if [[ ! "$MERGE_GROUP_HEAD_REF" =~ ^refs/heads/[^[:space:][:cntrl:]]+$ ]]; then
+              echo "::error title=Missing event data::The merge group head ref is missing or malformed."
+              exit 1
+            fi
+            refspecs=("+$MERGE_GROUP_HEAD_REF:refs/oracle-guard/head")
+          else
+            if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error title=Missing event data::The pull request number is missing or malformed."
+              exit 1
+            fi
+            refspecs=("+refs/pull/$PR_NUMBER/head:refs/oracle-guard/head" "+refs/pull/$PR_NUMBER/merge:refs/oracle-guard/candidate")
+          fi
+          if [ -n "$GH_TOKEN" ]; then
+            auth=$(printf '%s:%s' x-access-token "$GH_TOKEN" | base64 | tr -d '\n')
+            echo "::add-mask::$auth"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.$SERVER_URL/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          fi
+          if ! git fetch --no-tags --no-recurse-submodules --no-write-fetch-head origin "${refspecs[@]}"; then
+            echo "::error title=Cannot fetch the pull request::Could not fetch ${refspecs[*]}. A missing refs/pull/N/merge means GitHub has no merge candidate, usually because of conflicts."
+            exit 1
+          fi
+
+      # Scope is the union of two diffs, both with --ignore-submodules=none so a
+      # .gitmodules `ignore` setting cannot hide a gitlink move:
+      #   - the PR head against its merge base (what the PR itself changed);
+      #   - the exact candidate against its exact base: refs/pull/N/merge against
+      #     its first parent, or the merge-group head against base_sha. This
+      #     catches oracle changes that appear only in the merge result.
+      # Paths are printed through `safe`, so a control character in a file name
+      # cannot start a workflow command.
+      - name: Resolve oracle changes in the head and the merge candidate
         id: scope
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
           ORACLE_PATH: ${{ inputs.oracle-path || vars.ORACLE_GUARD_ORACLE_PATH || 'tests/acceptance/oracle/' }}
           MANIFEST_PATH: ${{ inputs.manifest-path || vars.ORACLE_GUARD_MANIFEST_PATH || 'tests/acceptance/oracle/MANIFEST.sha256' }}
         run: |
           set -euo pipefail
+          safe() { local s="${1//\%/%25}"; printf '%s' "${s//[[:cntrl:]]/?}"; }
           if [ -z "$ORACLE_PATH" ] || [ -z "$MANIFEST_PATH" ]; then
             echo "::error title=Oracle guard misconfigured::oracle-path and manifest-path must both be non-empty."
             exit 1
@@ -129,36 +189,69 @@ jobs:
             echo "::error title=Missing event data::Could not determine the base and head commits of this run."
             exit 1
           fi
-          if ! checked_out=$(git rev-parse --verify HEAD); then
-            echo "::error title=No checkout::Could not resolve the checked-out commit."
+          if ! fetched=$(git rev-parse --verify --quiet "refs/oracle-guard/head^{commit}"); then
+            echo "::error title=No head::The pull request head was not fetched."
             exit 1
           fi
-          if [ "$checked_out" != "$HEAD_SHA" ]; then
-            echo "::error title=Head moved::Checked out $checked_out but the event head is $HEAD_SHA. The newer push triggers its own run."
+          if [ "$fetched" != "$HEAD_SHA" ]; then
+            echo "::error title=Head moved::Fetched $fetched but the event head is $HEAD_SHA. The newer push triggers its own run."
             exit 1
           fi
           if ! merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA"); then
             echo "::error title=No merge base::Could not compute the merge base of $BASE_SHA and $HEAD_SHA."
             exit 1
           fi
-          changed_list="$RUNNER_TEMP/oracle-guard-changed"
-          if ! git --literal-pathspecs diff --no-renames --name-only -z "$merge_base" "$HEAD_SHA" -- "$ORACLE_PATH" "$MANIFEST_PATH" > "$changed_list"; then
-            echo "::error title=Diff failed::Could not diff $merge_base..$HEAD_SHA."
-            exit 1
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            candidate="$HEAD_SHA"
+            candidate_base="$BASE_SHA"
+            if ! git merge-base --is-ancestor "$candidate_base" "$candidate"; then
+              echo "::error title=Bad merge group::The merge group head $candidate does not descend from its base $candidate_base."
+              exit 1
+            fi
+          else
+            if ! candidate=$(git rev-parse --verify --quiet "refs/oracle-guard/candidate^{commit}"); then
+              echo "::error title=No merge candidate::The pull request's merge commit (refs/pull/N/merge) was not fetched."
+              exit 1
+            fi
+            if ! parents=$(git rev-parse "$candidate^@"); then
+              echo "::error title=No merge candidate::Could not read the parents of $candidate."
+              exit 1
+            fi
+            mapfile -t parent_list <<< "$parents"
+            if [ "${#parent_list[@]}" -ne 2 ] || [ "${parent_list[1]}" != "$HEAD_SHA" ]; then
+              echo "::error title=Stale merge candidate::$candidate is not a merge of $HEAD_SHA into the base. GitHub may still be recomputing refs/pull/N/merge; re-run this job."
+              exit 1
+            fi
+            candidate_base="${parent_list[0]}"
           fi
+          changed_list="$RUNNER_TEMP/oracle-guard-changed"
+          : > "$changed_list"
+          for range in "$merge_base $HEAD_SHA" "$candidate_base $candidate"; do
+            read -r from to <<< "$range"
+            if ! git --literal-pathspecs diff --no-renames --ignore-submodules=none --name-only -z "$from" "$to" -- "$ORACLE_PATH" "$MANIFEST_PATH" >> "$changed_list"; then
+              echo "::error title=Diff failed::Could not diff $from..$to."
+              exit 1
+            fi
+          done
+          declare -A counted=()
           manifest_changed=false
           oracle_changed=0
           while IFS= read -r -d '' path; do
+            if [ -n "${counted["$path"]+x}" ]; then
+              continue
+            fi
+            counted["$path"]=1
             if [ "$path" = "$MANIFEST_PATH" ]; then
               manifest_changed=true
             else
               oracle_changed=$((oracle_changed + 1))
-              echo "Oracle file changed: $path"
+              echo "Oracle file changed: $(safe "$path")"
             fi
           done < "$changed_list"
           if [ "$manifest_changed" = false ] && [ "$oracle_changed" -eq 0 ]; then
+            echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=Oracle untouched::Nothing under $ORACLE_PATH changed since the merge base; nothing to guard."
+            echo "::notice title=Oracle untouched::Nothing under $ORACLE_PATH changed in the head or the merge candidate; nothing to guard."
             echo "### Oracle guard: oracle untouched, passed" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -166,30 +259,54 @@ jobs:
             echo "::error title=Manifest not updated::$oracle_changed oracle file(s) changed but $MANIFEST_PATH did not. Regenerate the manifest in the same pull request."
             exit 1
           fi
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "### Oracle guard: $oracle_changed oracle file(s) changed, manifest updated" >> "$GITHUB_STEP_SUMMARY"
 
+      # Every later step is gated on changed == 'true', so a scope step that
+      # exits 0 without an explicit result would leave the job green. Not here.
+      - name: Require an explicit scope result
+        if: ${{ !cancelled() }}
+        env:
+          CHANGED: ${{ steps.scope.outputs.changed }}
+        run: |
+          case "${CHANGED-}" in
+            true | false)
+              echo "Scope result: changed=$CHANGED"
+              ;;
+            *)
+              echo "::error title=No scope result::The scope step reported neither changed=true nor changed=false, so nothing proves the oracle is untouched."
+              exit 1
+              ;;
+          esac
+
       # A convenience check: the PR can regenerate the manifest, so this catches
       # accidents, not attacks. The approval and branch-rules steps are the gate.
-      # Blobs are hashed from git objects, so symlinks and the worktree play no part.
+      # It runs on the merge candidate, the tree that would land. Blobs are hashed
+      # from git objects, so symlinks and the worktree play no part.
       - name: Verify manifest hashes
         if: steps.scope.outputs.changed == 'true'
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          CANDIDATE_SHA: ${{ steps.scope.outputs.candidate }}
           ORACLE_PATH: ${{ inputs.oracle-path || vars.ORACLE_GUARD_ORACLE_PATH || 'tests/acceptance/oracle/' }}
           MANIFEST_PATH: ${{ inputs.manifest-path || vars.ORACLE_GUARD_MANIFEST_PATH || 'tests/acceptance/oracle/MANIFEST.sha256' }}
         run: |
           set -euo pipefail
+          safe() { local s="${1//\%/%25}"; printf '%s' "${s//[[:cntrl:]]/?}"; }
+          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error title=No merge candidate::The scope step did not report the candidate commit."
+            exit 1
+          fi
           prefix="${ORACLE_PATH%/}/"
           manifest_file="$RUNNER_TEMP/oracle-guard-manifest"
           tree_file="$RUNNER_TEMP/oracle-guard-tree"
-          if ! git cat-file blob "$HEAD_SHA:$MANIFEST_PATH" > "$manifest_file" 2>/dev/null; then
-            echo "::error title=Manifest missing::$MANIFEST_PATH is not a file at $HEAD_SHA."
+          if ! git cat-file blob "$CANDIDATE_SHA:$MANIFEST_PATH" > "$manifest_file" 2>/dev/null; then
+            echo "::error title=Manifest missing::$MANIFEST_PATH is not a file at $CANDIDATE_SHA."
             exit 1
           fi
           # A symlink is a blob too (its target text), so check the tree mode.
-          if ! manifest_entry=$(git --literal-pathspecs ls-tree --full-tree "$HEAD_SHA" -- "$MANIFEST_PATH"); then
-            echo "::error title=Tree listing failed::Could not read the mode of $MANIFEST_PATH at $HEAD_SHA."
+          if ! manifest_entry=$(git --literal-pathspecs ls-tree --full-tree "$CANDIDATE_SHA" -- "$MANIFEST_PATH"); then
+            echo "::error title=Tree listing failed::Could not read the mode of $MANIFEST_PATH at $CANDIDATE_SHA."
             exit 1
           fi
           manifest_mode="${manifest_entry%% *}"
@@ -197,8 +314,10 @@ jobs:
             echo "::error title=Manifest not a regular file::$MANIFEST_PATH has mode '$manifest_mode' in git; it must be a regular file."
             exit 1
           fi
-          if ! git ls-tree -r -z --full-tree "$HEAD_SHA" -- "$prefix" > "$tree_file"; then
-            echo "::error title=Tree listing failed::Could not list $prefix at $HEAD_SHA."
+          # ls-tree lists tree entries as stored (gitlinks included, as mode
+          # 160000); submodule ignore settings do not apply to it.
+          if ! git ls-tree -r -z --full-tree "$CANDIDATE_SHA" -- "$prefix" > "$tree_file"; then
+            echo "::error title=Tree listing failed::Could not list $prefix at $CANDIDATE_SHA."
             exit 1
           fi
           entry_re='^([0-9a-f]{64}) [ *](.+)$'
@@ -220,10 +339,10 @@ jobs:
             hash="${BASH_REMATCH[1]}"
             path="${BASH_REMATCH[2]}"
             if [[ "$path" != "$prefix"* ]]; then
-              echo "::error title=Manifest entry outside oracle::$MANIFEST_PATH line $line_no lists $path, which is outside $prefix."
+              echo "::error title=Manifest entry outside oracle::$MANIFEST_PATH line $line_no lists $(safe "$path"), which is outside $prefix."
               bad=1
             elif [ -n "${expected["$path"]+x}" ]; then
-              echo "::error title=Duplicate manifest entry::$path is listed more than once in $MANIFEST_PATH."
+              echo "::error title=Duplicate manifest entry::$(safe "$path") is listed more than once in $MANIFEST_PATH."
               bad=1
             else
               expected["$path"]="$hash"
@@ -238,26 +357,26 @@ jobs:
             read -r mode _ object <<< "$meta"
             seen["$path"]=1
             if [ "$mode" != "100644" ] && [ "$mode" != "100755" ]; then
-              echo "::error title=Not a regular file::$path has mode $mode in git; the oracle may hold regular files only."
+              echo "::error title=Not a regular file::$(safe "$path") has mode $mode in git; the oracle may hold regular files only."
               bad=1
             elif [ -z "${expected["$path"]+x}" ]; then
-              echo "::error title=Not in manifest::$path is not listed in $MANIFEST_PATH."
+              echo "::error title=Not in manifest::$(safe "$path") is not listed in $MANIFEST_PATH."
               bad=1
             else
               if ! actual=$(git cat-file blob "$object" | sha256sum); then
-                echo "::error title=Hash failed::Could not hash $path."
+                echo "::error title=Hash failed::Could not hash $(safe "$path")."
                 exit 1
               fi
               actual="${actual%% *}"
               if [ "$actual" != "${expected["$path"]}" ]; then
-                echo "::error title=Hash mismatch::$path hashes to $actual, but $MANIFEST_PATH says ${expected["$path"]}."
+                echo "::error title=Hash mismatch::$(safe "$path") hashes to $actual, but $MANIFEST_PATH says ${expected["$path"]}."
                 bad=1
               fi
             fi
           done < "$tree_file"
           for path in "${!expected[@]}"; do
             if [ -z "${seen["$path"]+x}" ]; then
-              echo "::error title=Listed but missing::$MANIFEST_PATH lists $path, which does not exist at $HEAD_SHA."
+              echo "::error title=Listed but missing::$MANIFEST_PATH lists $(safe "$path"), which does not exist at $CANDIDATE_SHA."
               bad=1
             fi
           done
@@ -266,25 +385,36 @@ jobs:
           fi
           echo "Manifest matches all ${#expected[@]} oracle file(s)."
 
-      # The gate. Only a check-run whose app.slug is the approver App counts;
-      # github-actions check-runs and commit statuses are ignored because any
-      # workflow can write them. The latest run per name must be a success.
+      # The gate. Only a check-run whose numeric app.id is the approver App and
+      # whose head_sha is the candidate SHA counts: the PR head, or on merge_group
+      # the merge-group head. Slugs can be renamed, and github-actions check-runs
+      # and commit statuses can be written by any workflow, so neither is read.
+      # The latest run per name must be a success.
       - name: Require approver App check-runs
         if: ${{ !cancelled() && steps.scope.outputs.changed == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
-          APPROVER_APP_SLUG: ${{ inputs.approver-app-slug || vars.ORACLE_GUARD_APPROVER_APP_SLUG }}
+          APPROVER_APP_ID: ${{ inputs.approver-app-id || vars.ORACLE_GUARD_APPROVER_APP_ID }}
           REQUIRED_CHECK_NAMES: ${{ inputs.required-check-names || vars.ORACLE_GUARD_REQUIRED_CHECKS || 'oracle-audit,cross-model-review' }}
         run: |
           set -euo pipefail
-          if [ -z "$APPROVER_APP_SLUG" ]; then
-            echo "::error title=No approver App::Oracle files changed but approver-app-slug is empty, so no approval can count. Set approver-app-slug (or the ORACLE_GUARD_APPROVER_APP_SLUG variable)."
+          if [ -z "$APPROVER_APP_ID" ]; then
+            echo "::error title=No approver App::Oracle files changed but approver-app-id is empty, so no approval can count. Set approver-app-id (or the ORACLE_GUARD_APPROVER_APP_ID variable)."
             exit 1
           fi
-          if [ "$APPROVER_APP_SLUG" = "github-actions" ]; then
+          if [[ ! "$APPROVER_APP_ID" =~ ^[1-9][0-9]{0,18}$ ]]; then
+            echo "::error title=Invalid approver App ID::approver-app-id must be the App's numeric ID, not its slug."
+            exit 1
+          fi
+          # 15368 is the github-actions App.
+          if [ "$APPROVER_APP_ID" = "15368" ]; then
             echo "::error title=Approver cannot be github-actions::Any workflow can post github-actions check-runs, so they cannot approve oracle changes."
+            exit 1
+          fi
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error title=Missing event data::Could not determine the commit the approval must be on."
             exit 1
           fi
           names=()
@@ -307,14 +437,14 @@ jobs:
           fi
           missing=0
           for name in "${names[@]}"; do
-            if ! conclusion=$(jq -rs --arg slug "$APPROVER_APP_SLUG" --arg name "$name" '[.[].check_runs[] | select(.name == $name and .app.slug == $slug and .app.slug != "github-actions")] | sort_by(.id) | last | .conclusion // "missing"' "$runs_file"); then
+            if ! conclusion=$(jq -rs --argjson id "$APPROVER_APP_ID" --arg sha "$HEAD_SHA" --arg name "$name" '[.[].check_runs[] | select(.name == $name and .app.id == $id and .head_sha == $sha)] | sort_by(.id) | last | .conclusion // "missing"' "$runs_file"); then
               echo "::error title=Cannot parse check-runs::The check-runs response for $HEAD_SHA is not valid JSON."
               exit 1
             fi
             if [ "$conclusion" = "success" ]; then
-              echo "Approved: '$name' by $APPROVER_APP_SLUG"
+              echo "Approved: '$name' by App $APPROVER_APP_ID"
             else
-              echo "::error title=Approval missing::No successful '$name' check-run from the $APPROVER_APP_SLUG App on $HEAD_SHA (latest: $conclusion)."
+              echo "::error title=Approval missing::No successful '$name' check-run from App $APPROVER_APP_ID on $HEAD_SHA (latest: $conclusion)."
               missing=1
             fi
           done
@@ -323,69 +453,89 @@ jobs:
           fi
 
       # Secrets cannot be tested in `if:`, so only their presence is checked here;
-      # the values are never printed. Every step that sees the App secrets or the
-      # minted token runs in runner.temp, outside the PR checkout.
+      # the values are never printed. Every step that sees the guard App secrets
+      # or the minted token runs in runner.temp, outside the checkout.
       - name: Select token mode
         id: mode
         if: ${{ !cancelled() && steps.scope.outputs.changed == 'true' }}
         working-directory: ${{ runner.temp }}
         env:
-          APP_CLIENT_ID: ${{ secrets.ORACLE_GUARD_APP_CLIENT_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.ORACLE_GUARD_APP_PRIVATE_KEY }}
+          APP_CLIENT_ID: ${{ secrets.ORACLE_GUARD_RULES_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.ORACLE_GUARD_RULES_APP_PRIVATE_KEY }}
         run: |
           if [ -n "$APP_CLIENT_ID" ] && [ -n "$APP_PRIVATE_KEY" ]; then
             echo "app=true" >> "$GITHUB_OUTPUT"
           elif [ -z "$APP_CLIENT_ID" ] && [ -z "$APP_PRIVATE_KEY" ]; then
             echo "app=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::error title=App credentials incomplete::Set both ORACLE_GUARD_APP_CLIENT_ID and ORACLE_GUARD_APP_PRIVATE_KEY, or neither."
+            echo "::error title=App credentials incomplete::Set both ORACLE_GUARD_RULES_APP_CLIENT_ID and ORACLE_GUARD_RULES_APP_PRIVATE_KEY, or neither."
             exit 1
           fi
 
       # Scoped to this repository and to read-only ruleset access (Metadata: read
-      # is implicit). Organization administration is requested only for an
-      # org-owned repository; the action ignores an empty permission input. The
-      # action masks the token, and its post step revokes it.
+      # is implicit). Organization administration is never requested: GitHub
+      # needs it with write access to show org ruleset bypass actors, and the
+      # guard stays read-only, so org rulesets do not count (docs/oracle-guard.md).
+      # The action masks the token, and its post step revokes it.
       - name: Mint GitHub App token
         id: app-token
         if: ${{ !cancelled() && steps.scope.outputs.changed == 'true' && steps.mode.outputs.app == 'true' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
         with:
-          client-id: ${{ secrets.ORACLE_GUARD_APP_CLIENT_ID }}
-          private-key: ${{ secrets.ORACLE_GUARD_APP_PRIVATE_KEY }}
+          client-id: ${{ secrets.ORACLE_GUARD_RULES_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ORACLE_GUARD_RULES_APP_PRIVATE_KEY }}
           permission-administration: read
-          permission-organization-administration: ${{ github.event.repository.owner.type == 'Organization' && 'read' || '' }}
 
       # Fail-closed rules-API check. GET rules/branches works with read access,
-      # but bypass actors are visible only with Administration: read, which
-      # github.token never has, so there is no github.token fallback here.
+      # but bypass actors are visible only to an App token, which github.token
+      # never is, so there is no github.token fallback here.
+      # First, the guard App must not be the approver App: its key is an Actions
+      # secret, readable by any same-repository pull request.
       # Passes only if, on the base branch:
       #   - a pull_request rule has require_code_owner_review,
       #     require_last_push_approval and dismiss_stale_reviews_on_push all true,
-      #     in a ruleset with zero bypass actors; and
+      #     in a repository ruleset with zero bypass actors; and
       #   - every required check name is a required status check pinned to the
-      #     approver App's integration ID, in a ruleset with zero bypass actors.
+      #     approver App's ID, in a repository ruleset with zero bypass actors.
       # A ruleset counts only if its own enforcement reads "active": the rules
       # response carries no enforcement field, so that is checked per ruleset.
+      # Every page of the rules response must be a JSON array.
       - name: Verify branch rules (fail closed)
         if: ${{ !cancelled() && steps.scope.outputs.changed == 'true' }}
         working-directory: ${{ runner.temp }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GUARD_APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           APP_MODE: ${{ steps.mode.outputs.app }}
           REPO: ${{ github.repository }}
           BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
-          APPROVER_APP_SLUG: ${{ inputs.approver-app-slug || vars.ORACLE_GUARD_APPROVER_APP_SLUG }}
+          APPROVER_APP_ID: ${{ inputs.approver-app-id || vars.ORACLE_GUARD_APPROVER_APP_ID }}
           REQUIRED_CHECK_NAMES: ${{ inputs.required-check-names || vars.ORACLE_GUARD_REQUIRED_CHECKS || 'oracle-audit,cross-model-review' }}
         run: |
           set -euo pipefail
           if [ "$APP_MODE" != "true" ] || [ -z "$GH_TOKEN" ]; then
-            echo "::error title=Cannot verify bypass actors::Ruleset bypass actors are visible only to a token with the Administration: read repository permission (plus Organization administration: read for org rulesets), which github.token never has. Pass ORACLE_GUARD_APP_CLIENT_ID and ORACLE_GUARD_APP_PRIVATE_KEY. See docs/oracle-guard.md."
+            echo "::error title=Cannot verify bypass actors::Ruleset bypass actors are visible only to a GitHub App token with Administration: read, which github.token never has. Pass ORACLE_GUARD_RULES_APP_CLIENT_ID and ORACLE_GUARD_RULES_APP_PRIVATE_KEY of a read-only guard App (never the approver App). See docs/oracle-guard.md."
             exit 1
           fi
           echo "::add-mask::$GH_TOKEN"
-          if [ -z "$APPROVER_APP_SLUG" ] || [ -z "$BASE_REF" ]; then
-            echo "::error title=Oracle guard misconfigured::The approver App slug and the base branch must both be known to verify the branch rules."
+          if [[ ! "$APPROVER_APP_ID" =~ ^[1-9][0-9]{0,18}$ ]] || [ -z "$BASE_REF" ]; then
+            echo "::error title=Oracle guard misconfigured::The numeric approver App ID and the base branch must both be known to verify the branch rules."
+            exit 1
+          fi
+          if [[ ! "$GUARD_APP_SLUG" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "::error title=Unknown guard App::The token step did not report the guard App."
+            exit 1
+          fi
+          if ! guard_app_id=$(gh api "apps/$GUARD_APP_SLUG" | jq -r '.id // empty'); then
+            echo "::error title=Unknown guard App::Could not look up the guard App '$GUARD_APP_SLUG'."
+            exit 1
+          fi
+          if [[ ! "$guard_app_id" =~ ^[0-9]+$ ]]; then
+            echo "::error title=Unknown guard App::The guard App '$GUARD_APP_SLUG' has no numeric ID."
+            exit 1
+          fi
+          if [ "$guard_app_id" = "$APPROVER_APP_ID" ]; then
+            echo "::error title=Guard App is the approver App::ORACLE_GUARD_RULES_APP_* belongs to App $guard_app_id, the approver App. That key is an Actions secret any same-repository pull request can read, so it could forge approvals. Use a separate read-only guard App and keep the approver key out of Actions secrets."
             exit 1
           fi
           branch="${BASE_REF#refs/heads/}"
@@ -396,8 +546,8 @@ jobs:
             echo "::error title=Cannot read branch rules::Could not read the rules for $branch. Refusing to pass."
             exit 1
           fi
-          if ! jq -s 'add // []' "$rules_raw" > "$rules_file"; then
-            echo "::error title=Cannot parse branch rules::The rules response for $branch is not valid JSON."
+          if ! jq -s 'if length > 0 and all(.[]; type == "array") then add else error("unexpected rules pages") end' "$rules_raw" > "$rules_file"; then
+            echo "::error title=Cannot parse branch rules::The rules response for $branch is not one or more JSON arrays. Refusing to pass."
             exit 1
           fi
           if ! refs=$(jq -r '[.[] | select(.type == "pull_request" or .type == "required_status_checks") | "\(.ruleset_source_type)|\(.ruleset_source)|\(.ruleset_id)"] | unique | .[]' "$rules_file"); then
@@ -405,20 +555,23 @@ jobs:
             exit 1
           fi
           echo '{}' > "$bypass_file"
-          while IFS='|' read -r origin_type origin id; do
+          while IFS='|' read -r origin_type _ id; do
             if [ -z "$id" ]; then
               continue
             fi
             case "$origin_type" in
               Repository) endpoint="repos/$REPO/rulesets/$id" ;;
-              Organization) endpoint="orgs/$origin/rulesets/$id" ;;
+              Organization)
+                echo "::warning title=Org ruleset not counted::Ruleset $id is an organization ruleset. GitHub shows its bypass actors only with Organization administration: write, and the guard App is read-only, so its rules do not count. Put the oracle protections in a repository ruleset."
+                continue
+                ;;
               *)
                 echo "::error title=Unknown ruleset source::Ruleset $id comes from an unsupported '$origin_type'."
                 exit 1
                 ;;
             esac
             if ! ruleset=$(gh api "$endpoint"); then
-              echo "::error title=Cannot read ruleset::Could not read ruleset $id ($endpoint). The App needs Administration: read (Organization administration: read for org rulesets)."
+              echo "::error title=Cannot read ruleset::Could not read ruleset $id ($endpoint). The guard App needs Administration: read."
               exit 1
             fi
             if ! bypass=$(jq -r 'if (.bypass_actors | type) == "array" then (.bypass_actors | length) else "hidden" end' <<< "$ruleset"); then
@@ -426,7 +579,7 @@ jobs:
               exit 1
             fi
             if [ "$bypass" = "hidden" ]; then
-              echo "::error title=Cannot verify bypass actors::Ruleset $id does not show its bypass actors to this token. Give the App Administration: read (Organization administration: read for org rulesets)."
+              echo "::error title=Cannot verify bypass actors::Ruleset $id does not show its bypass actors to the guard App token. Refusing to pass."
               exit 1
             fi
             # Rules from an evaluate or disabled ruleset are not enforced, so
@@ -442,16 +595,8 @@ jobs:
           bad=0
           good_pr=$(jq -r --slurpfile bypass "$bypass_file" '[.[] | select(.type == "pull_request") | select(.parameters.require_code_owner_review == true and .parameters.require_last_push_approval == true and .parameters.dismiss_stale_reviews_on_push == true) | select($bypass[0][.ruleset_id | tostring] == 0)] | length' "$rules_file")
           if [ "$good_pr" -eq 0 ]; then
-            echo "::error title=Code-owner review not enforced::$branch has no pull_request rule with require_code_owner_review, require_last_push_approval and dismiss_stale_reviews_on_push all true in a ruleset with no bypass actors."
+            echo "::error title=Code-owner review not enforced::$branch has no pull_request rule with require_code_owner_review, require_last_push_approval and dismiss_stale_reviews_on_push all true in an active repository ruleset with no bypass actors."
             bad=1
-          fi
-          if ! app_id=$(gh api "apps/$APPROVER_APP_SLUG" | jq -r '.id // empty'); then
-            echo "::error title=Unknown approver App::Could not look up the App '$APPROVER_APP_SLUG'."
-            exit 1
-          fi
-          if [[ ! "$app_id" =~ ^[0-9]+$ ]]; then
-            echo "::error title=Unknown approver App::The App '$APPROVER_APP_SLUG' has no numeric ID."
-            exit 1
           fi
           IFS=',' read -r -a raw_names <<< "$REQUIRED_CHECK_NAMES"
           for raw in "${raw_names[@]}"; do
@@ -460,13 +605,13 @@ jobs:
             if [ -z "$name" ]; then
               continue
             fi
-            pinned=$(jq -r --slurpfile bypass "$bypass_file" --arg name "$name" --argjson app "$app_id" '[.[] | select(.type == "required_status_checks") | select($bypass[0][.ruleset_id | tostring] == 0) | .parameters.required_status_checks[]? | select(.context == $name and .integration_id == $app)] | length' "$rules_file")
+            pinned=$(jq -r --slurpfile bypass "$bypass_file" --arg name "$name" --argjson app "$APPROVER_APP_ID" '[.[] | select(.type == "required_status_checks") | select($bypass[0][.ruleset_id | tostring] == 0) | .parameters.required_status_checks[]? | select(.context == $name and .integration_id == $app)] | length' "$rules_file")
             if [ "$pinned" -eq 0 ]; then
-              echo "::error title=Check not pinned to App::'$name' is not a required status check pinned to the $APPROVER_APP_SLUG App (integration $app_id) in a ruleset with no bypass actors on $branch."
+              echo "::error title=Check not pinned to App::'$name' is not a required status check pinned to the approver App (integration $APPROVER_APP_ID) in an active repository ruleset with no bypass actors on $branch."
               bad=1
             fi
           done
           if [ "$bad" -ne 0 ]; then
             exit 1
           fi
-          echo "Branch rules on $branch enforce code-owner review and pin the approval checks to $APPROVER_APP_SLUG."
+          echo "Branch rules on $branch enforce code-owner review and pin the approval checks to App $APPROVER_APP_ID."

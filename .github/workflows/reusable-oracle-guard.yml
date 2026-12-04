@@ -36,8 +36,11 @@ name: Oracle Guard (Reusable)
 #     secrets are those of a separate read-only guard App, and the guard fails
 #     if that App is the approver App.
 #   - Every unknown is a failure: a missing approver App ID, an unreadable API,
-#     a bad API page, a ruleset whose bypass actors the token cannot see. Only
-#     repository rulesets with enforcement "active" count.
+#     a bad API page or ruleset. Only repository rulesets with enforcement
+#     "active" count. Bypass actors are attested by the approver App's
+#     check-run, not verified here: GitHub returns bypass_actors only to callers
+#     with write access to the ruleset, and the guard App is read-only. Any
+#     bypass actor the guard can see still fails the job.
 #   - The guard App secrets and the minted token reach only steps that run in
 #     runner.temp and never read the checkout.
 
@@ -75,8 +78,8 @@ on:
       ORACLE_GUARD_RULES_APP_CLIENT_ID:
         description: >-
           Client ID of a read-only guard App (Administration: read only), used
-          only to read repository ruleset bypass actors. It must NOT be the
-          approver App. Without it the branch-rules check fails closed.
+          only to read the base branch's repository rulesets. It must NOT be
+          the approver App. Without it the branch-rules check fails closed.
         required: false
       ORACLE_GUARD_RULES_APP_PRIVATE_KEY:
         description: "Private key (PEM) of the guard App. Required with ORACLE_GUARD_RULES_APP_CLIENT_ID."
@@ -486,20 +489,25 @@ jobs:
           private-key: ${{ secrets.ORACLE_GUARD_RULES_APP_PRIVATE_KEY }}
           permission-administration: read
 
-      # Fail-closed rules-API check. GET rules/branches works with read access,
-      # but bypass actors are visible only to an App token, which github.token
-      # never is, so there is no github.token fallback here.
+      # Fail-closed rules-API check, read with the guard App token only (there
+      # is no github.token fallback).
       # First, the guard App must not be the approver App: its key is an Actions
       # secret, readable by any same-repository pull request.
       # Passes only if, on the base branch:
       #   - a pull_request rule has require_code_owner_review,
       #     require_last_push_approval and dismiss_stale_reviews_on_push all true,
-      #     in a repository ruleset with zero bypass actors; and
+      #     in an active repository ruleset; and
       #   - every required check name is a required status check pinned to the
-      #     approver App's ID, in a repository ruleset with zero bypass actors.
+      #     approver App's ID, in an active repository ruleset.
       # A ruleset counts only if its own enforcement reads "active": the rules
       # response carries no enforcement field, so that is checked per ruleset.
       # Every page of the rules response must be a JSON array.
+      # Bypass actors: GitHub returns bypass_actors only to callers with write
+      # access to the ruleset, and this token is read-only on purpose, so an
+      # absent bypass_actors is expected. The approver App's tooling, which can
+      # read them, refuses to approve while any bypass actor exists, so its
+      # check-run (app.id + candidate SHA) attests "no bypass actors". If
+      # bypass_actors IS visible here, it must be an empty array.
       - name: Verify branch rules (fail closed)
         if: ${{ !cancelled() && steps.scope.outputs.changed == 'true' }}
         working-directory: ${{ runner.temp }}
@@ -514,7 +522,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$APP_MODE" != "true" ] || [ -z "$GH_TOKEN" ]; then
-            echo "::error title=Cannot verify bypass actors::Ruleset bypass actors are visible only to a GitHub App token with Administration: read, which github.token never has. Pass ORACLE_GUARD_RULES_APP_CLIENT_ID and ORACLE_GUARD_RULES_APP_PRIVATE_KEY of a read-only guard App (never the approver App). See docs/oracle-guard.md."
+            echo "::error title=Guard App token missing::The branch rules are read only with a read-only guard App token (Administration: read). Pass ORACLE_GUARD_RULES_APP_CLIENT_ID and ORACLE_GUARD_RULES_APP_PRIVATE_KEY of a read-only guard App (never the approver App). See docs/oracle-guard.md."
             exit 1
           fi
           echo "::add-mask::$GH_TOKEN"
@@ -541,7 +549,7 @@ jobs:
           branch="${BASE_REF#refs/heads/}"
           rules_raw="$RUNNER_TEMP/oracle-guard-rules-raw.json"
           rules_file="$RUNNER_TEMP/oracle-guard-rules.json"
-          bypass_file="$RUNNER_TEMP/oracle-guard-bypass.json"
+          active_file="$RUNNER_TEMP/oracle-guard-active.json"
           if ! gh api --paginate "repos/$REPO/rules/branches/$branch?per_page=100" > "$rules_raw"; then
             echo "::error title=Cannot read branch rules::Could not read the rules for $branch. Refusing to pass."
             exit 1
@@ -554,7 +562,8 @@ jobs:
             echo "::error title=Cannot parse branch rules::Unexpected rules response for $branch."
             exit 1
           fi
-          echo '{}' > "$bypass_file"
+          echo '{}' > "$active_file"
+          bad=0
           while IFS='|' read -r origin_type _ id; do
             if [ -z "$id" ]; then
               continue
@@ -574,28 +583,33 @@ jobs:
               echo "::error title=Cannot read ruleset::Could not read ruleset $id ($endpoint). The guard App needs Administration: read."
               exit 1
             fi
-            if ! bypass=$(jq -r 'if (.bypass_actors | type) == "array" then (.bypass_actors | length) else "hidden" end' <<< "$ruleset"); then
-              echo "::error title=Cannot parse ruleset::Ruleset $id is not valid JSON."
-              exit 1
-            fi
-            if [ "$bypass" = "hidden" ]; then
-              echo "::error title=Cannot verify bypass actors::Ruleset $id does not show its bypass actors to the guard App token. Refusing to pass."
+            # "absent" is expected (write access is needed to see bypass_actors);
+            # anything other than an object with no, null or an array
+            # bypass_actors fails.
+            if ! bypass=$(jq -r 'if type != "object" then error("not an object") elif .bypass_actors == null then "absent" elif (.bypass_actors | type) == "array" then (.bypass_actors | length) else error("bypass_actors is not an array") end' <<< "$ruleset"); then
+              echo "::error title=Cannot parse ruleset::Ruleset $id is not a JSON object whose bypass_actors, if present, is an array."
               exit 1
             fi
             # Rules from an evaluate or disabled ruleset are not enforced, so
-            # they never count: the ruleset is left out of the bypass map.
+            # they never count: the ruleset is left out of the active map.
             enforcement=$(jq -r '.enforcement // "missing"' <<< "$ruleset")
             if [ "$enforcement" != "active" ]; then
               echo "::warning title=Ruleset not enforced::Ruleset $id has enforcement '$enforcement', so its rules do not count."
               continue
             fi
-            jq --arg id "$id" --argjson n "$bypass" '. + {($id): $n}' "$bypass_file" > "$bypass_file.new"
-            mv "$bypass_file.new" "$bypass_file"
+            # Visible bypass actors always fail; never loosen what is observable.
+            if [ "$bypass" != "absent" ] && [ "$bypass" -ne 0 ]; then
+              echo "::error title=Ruleset has bypass actors::Active ruleset $id lists $bypass bypass actor(s), which can skip its rules. Empty its bypass list."
+              bad=1
+              continue
+            fi
+            jq --arg id "$id" '. + {($id): true}' "$active_file" > "$active_file.new"
+            mv "$active_file.new" "$active_file"
           done <<< "$refs"
-          bad=0
-          good_pr=$(jq -r --slurpfile bypass "$bypass_file" '[.[] | select(.type == "pull_request") | select(.parameters.require_code_owner_review == true and .parameters.require_last_push_approval == true and .parameters.dismiss_stale_reviews_on_push == true) | select($bypass[0][.ruleset_id | tostring] == 0)] | length' "$rules_file")
+          echo "- Bypass actors: attested by the approver App check-runs (app.id $APPROVER_APP_ID on the candidate SHA), not verified here. The read-only guard token cannot see \`bypass_actors\`; any it can see must be empty." >> "$GITHUB_STEP_SUMMARY"
+          good_pr=$(jq -r --slurpfile active "$active_file" '[.[] | select(.type == "pull_request") | select(.parameters.require_code_owner_review == true and .parameters.require_last_push_approval == true and .parameters.dismiss_stale_reviews_on_push == true) | select($active[0][.ruleset_id | tostring] == true)] | length' "$rules_file")
           if [ "$good_pr" -eq 0 ]; then
-            echo "::error title=Code-owner review not enforced::$branch has no pull_request rule with require_code_owner_review, require_last_push_approval and dismiss_stale_reviews_on_push all true in an active repository ruleset with no bypass actors."
+            echo "::error title=Code-owner review not enforced::$branch has no pull_request rule with require_code_owner_review, require_last_push_approval and dismiss_stale_reviews_on_push all true in an active repository ruleset without visible bypass actors."
             bad=1
           fi
           IFS=',' read -r -a raw_names <<< "$REQUIRED_CHECK_NAMES"
@@ -605,9 +619,9 @@ jobs:
             if [ -z "$name" ]; then
               continue
             fi
-            pinned=$(jq -r --slurpfile bypass "$bypass_file" --arg name "$name" --argjson app "$APPROVER_APP_ID" '[.[] | select(.type == "required_status_checks") | select($bypass[0][.ruleset_id | tostring] == 0) | .parameters.required_status_checks[]? | select(.context == $name and .integration_id == $app)] | length' "$rules_file")
+            pinned=$(jq -r --slurpfile active "$active_file" --arg name "$name" --argjson app "$APPROVER_APP_ID" '[.[] | select(.type == "required_status_checks") | select($active[0][.ruleset_id | tostring] == true) | .parameters.required_status_checks[]? | select(.context == $name and .integration_id == $app)] | length' "$rules_file")
             if [ "$pinned" -eq 0 ]; then
-              echo "::error title=Check not pinned to App::'$name' is not a required status check pinned to the approver App (integration $APPROVER_APP_ID) in an active repository ruleset with no bypass actors on $branch."
+              echo "::error title=Check not pinned to App::'$name' is not a required status check pinned to the approver App (integration $APPROVER_APP_ID) in an active repository ruleset without visible bypass actors on $branch."
               bad=1
             fi
           done

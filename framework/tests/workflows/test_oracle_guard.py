@@ -49,6 +49,7 @@ GUARD_SLUG = "oracle-guard-rules"
 GUARD_APP_ID = 5151
 GITHUB_ACTIONS_APP_ID = 15368
 CHECK_NAMES = "oracle-audit, cross-model-review"
+BYPASS_DOCS_URL = "https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset"
 RULES_SECRETS = {
     "ORACLE_GUARD_RULES_APP_CLIENT_ID",
     "ORACLE_GUARD_RULES_APP_PRIVATE_KEY",
@@ -458,8 +459,14 @@ def test_doc_covers_the_standard():
         "code-owner review of the stub",
         "Organization administration: write",
         "refs/pull/",
+        "Approver obligations",
+        BYPASS_DOCS_URL,
+        "Bypass actors are attested, not verified, here",
     ):
         assert phrase in text, phrase
+    # The guard no longer claims to verify bypass actors itself.
+    assert "Cannot verify bypass actors" not in text
+    assert "Cannot verify bypass actors" not in WORKFLOW.read_text(encoding="utf-8")
     assert "ORACLE_GUARD_APPROVER_APP_SLUG" not in text
     assert "approver-app-slug" not in text
     assert "(oracle-guard.md)" in DOCS_INDEX.read_text(encoding="utf-8")
@@ -1381,7 +1388,7 @@ def rules_fixtures(
     *,
     flags: dict | None = None,
     integration: int = APP_ID,
-    bypass: tuple[dict, ...] = (),
+    bypass: object = (),
     hide_bypass: bool = False,
     source: str = "Repository",
     enforcement: str | None = "active",
@@ -1408,7 +1415,8 @@ def rules_fixtures(
     ]
     ruleset: dict[str, object] = {"id": 7, "name": "protect"}
     if not hide_bypass:
-        ruleset["bypass_actors"] = list(bypass)
+        # A tuple is a list of actors; anything else is served verbatim.
+        ruleset["bypass_actors"] = list(bypass) if isinstance(bypass, tuple) else bypass
     if enforcement is not None:
         ruleset["enforcement"] = enforcement
     endpoint = "repos/o/r/rulesets/7" if source == "Repository" else "orgs/o/rulesets/7"
@@ -1440,11 +1448,76 @@ def gh_calls(tmp_path: Path) -> str:
     return log.read_text(encoding="utf-8") if log.exists() else ""
 
 
+ATTESTED_LINE = "Bypass actors: attested by the approver App check-runs"
+
+
+def step_summary(tmp_path: Path) -> str:
+    path = tmp_path / "step_summary"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
 @requires_jq
 def test_rules_pass_for_a_compliant_repository_ruleset(tmp_path: Path):
+    """A visible, empty bypass_actors array passes.
+
+    This already passed on ad68579; it now also fails there because the
+    step summary lacked the attestation line.
+    """
     code, out, _ = run_rules(tmp_path, rules_fixtures())
     assert code == 0, out
     assert "--method" not in gh_calls(tmp_path), "the rules check must only read"
+    assert ATTESTED_LINE in step_summary(tmp_path)
+
+
+@requires_jq
+@pytest.mark.parametrize(
+    "fixtures",
+    [rules_fixtures(hide_bypass=True), rules_fixtures(bypass=None)],
+    ids=["absent", "null"],
+)
+def test_rules_pass_when_bypass_actors_are_not_visible(tmp_path: Path, fixtures):
+    """GitHub returns bypass_actors only with write access to the ruleset.
+
+    The read-only guard token never sees it, so absence must not fail: the
+    approver App's check-run attests "no bypass actors" (docs/oracle-guard.md).
+    On ad68579 this failed with "Cannot verify bypass actors".
+    """
+    code, out, _ = run_rules(tmp_path, fixtures)
+    assert code == 0, out
+    assert "title=" not in out
+    assert ATTESTED_LINE in step_summary(tmp_path)
+
+
+@requires_jq
+def test_rules_fail_on_visible_bypass_actors(tmp_path: Path):
+    """A bypass actor the guard can see still fails, with its own error.
+
+    On ad68579 this ruleset was only left out of the count, so the job failed
+    with "Code-owner review not enforced" and never named the bypass actor.
+    """
+    actor = {"actor_type": "RepositoryRole", "actor_id": 5}
+    code, out, _ = run_rules(tmp_path, rules_fixtures(bypass=(actor,)))
+    assert code != 0, out
+    assert "title=Ruleset has bypass actors" in out
+    assert "title=Code-owner review not enforced" in out
+
+
+@requires_jq
+@pytest.mark.parametrize("enforcement", ["evaluate", "disabled", None])
+def test_rules_fail_on_an_inactive_ruleset_with_hidden_bypass(
+    tmp_path: Path, enforcement: str | None
+):
+    """Accepting a hidden bypass list must not let an inactive ruleset count.
+
+    On ad68579 this failed earlier, with "Cannot verify bypass actors", so the
+    enforcement check was never reached.
+    """
+    fixtures = rules_fixtures(hide_bypass=True, enforcement=enforcement)
+    code, out, _ = run_rules(tmp_path, fixtures)
+    assert code != 0, out
+    assert "title=Ruleset not enforced" in out
+    assert "title=Code-owner review not enforced" in out
+    assert "title=Check not pinned to App" in out
 
 
 @requires_jq
@@ -1464,10 +1537,12 @@ def test_rules_do_not_count_org_rulesets(tmp_path: Path):
 @pytest.mark.parametrize(
     ("fixtures", "title"),
     [
-        (rules_fixtures(hide_bypass=True), "Cannot verify bypass actors"),
+        # a visible bypass_actors must be an array (fails differently on ad68579).
+        (rules_fixtures(bypass="hidden"), "Cannot parse ruleset"),
+        (rules_fixtures(bypass={"actor_id": 5}), "Cannot parse ruleset"),
         (
             rules_fixtures(bypass=({"actor_type": "RepositoryRole", "actor_id": 5},)),
-            "Code-owner review not enforced",
+            "Ruleset has bypass actors",
         ),
         (
             rules_fixtures(flags={"require_last_push_approval": False}),
@@ -1558,7 +1633,7 @@ def test_rules_fail_closed_when_ruleset_is_unreadable(tmp_path: Path):
 def test_rules_require_the_app_token(tmp_path: Path, override):
     code, out, _ = run_rules(tmp_path, rules_fixtures(), **override)
     assert code != 0
-    assert "title=Cannot verify bypass actors" in out
+    assert "title=Guard App token missing" in out
     assert not gh_calls(tmp_path), "API called anyway"
 
 

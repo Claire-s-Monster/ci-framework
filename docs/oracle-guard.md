@@ -284,7 +284,8 @@ approver key MUST, before posting any `success` check-run:
       the org endpoint for org rulesets) with the approver App's write-level
       token.
 - [ ] Refuse to approve if any ruleset's `bypass_actors` is missing, unreadable
-      or non-empty.
+      or non-empty (the approver has write access, so a missing value there is
+      an error).
 - [ ] Refuse to approve if any of those rulesets has `enforcement` other than
       `active`.
 - [ ] Post the check-run with `head_sha` set to the exact candidate SHA, and
@@ -378,12 +379,18 @@ is not the approver App. It then calls
 **Bypass actors are attested, not verified, here.** GitHub returns
 `bypass_actors` only to callers with write access to the ruleset
 ([docs](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)),
-so the read-only guard token normally doesn't see it. An absent
-`bypass_actors` is therefore accepted, and the "no bypass actors" guarantee
-comes from the approver App's check-run (see "Approver obligations"). The step
-summary says so on every run. If `bypass_actors` is visible, it must be an
-empty array: an active ruleset with a visible bypass actor fails with
-"Ruleset has bypass actors", and a non-array value fails as unparseable.
+so the read-only guard token normally doesn't see it. The guard handles
+`bypass_actors` in four cases:
+
+- **Absent or `null`**: accepted as not visible to a read-only token. The
+  "no bypass actors" guarantee comes from the approver App's check-run (see
+  "Approver obligations"). The step summary says so on every run.
+- **Empty array**: pass.
+- **Non-empty array**: fail with "Ruleset has bypass actors".
+- **Any other type**: fail with "Cannot parse ruleset" (unparseable).
+
+The `null` case is covered by
+`test_rules_pass_when_bypass_actors_are_not_visible[null]`.
 
 **Org rulesets don't count.** GitHub's REST reference lists
 Organization administration: write as the fine-grained permission for reading

@@ -51,6 +51,8 @@ SCOPE_STEP = "Resolve oracle changes since the merge base"
 MANIFEST_STEP = "Verify manifest hashes"
 APPROVAL_STEP = "Require approver App check-runs"
 RULES_STEP = "Verify branch rules (fail closed)"
+MODE_STEP = "Select token mode"
+MINT_STEP = "Mint GitHub App token"
 EXPR_RE = re.compile(r"\$\{\{")
 
 
@@ -329,6 +331,30 @@ def test_rules_step_has_no_github_token_fallback():
     env = step(RULES_STEP)["env"]
     assert env["GH_TOKEN"] == "${{ steps.app-token.outputs.token }}"
     assert not [v for v in env.values() if "github.token" in str(v)]
+
+
+SECRET_REF_RE = re.compile(r"secrets\.|steps\.app-token\.")
+
+
+def test_app_credentials_stay_out_of_the_checkout():
+    """Only three steps see the App secrets or token, none inside the checkout."""
+    holders = [s["name"] for s in steps() if SECRET_REF_RE.search(json.dumps(s))]
+    assert sorted(holders) == sorted([MODE_STEP, MINT_STEP, RULES_STEP])
+    for name in (MODE_STEP, RULES_STEP):
+        assert step(name).get("working-directory") == "${{ runner.temp }}", name
+    mint = step(MINT_STEP)["with"]
+    assert set(mint) == {
+        "client-id",
+        "private-key",
+        "permission-administration",
+        "permission-organization-administration",
+    }
+    assert mint["permission-administration"] == "read"
+    assert if_matches(
+        mint["permission-organization-administration"],
+        "${{ github.event.repository.owner.type == 'Organization' && 'read' || '' }}",
+    )
+    assert 'echo "::add-mask::$GH_TOKEN"' in step(RULES_STEP)["run"]
 
 
 # --- template, docs, release wiring ------------------------------------------
@@ -686,6 +712,8 @@ def test_manifest_passes_when_every_hash_matches(tmp_path: Path):
             "Duplicate manifest entry",
         ),
         (lambda f: {**f, f"{ORACLE}link.csv": "->rows.csv"}, "Not a regular file"),
+        # a symlink's blob is its target text, which can spell a valid manifest.
+        (lambda f: {**f, MANIFEST: "->" + f[MANIFEST]}, "Manifest not a regular file"),
         (lambda f: {k: v for k, v in f.items() if k != MANIFEST}, "Manifest missing"),
     ],
 )
@@ -706,12 +734,65 @@ def test_manifest_harness_observes_an_injected_early_exit(tmp_path: Path):
     assert run_manifest(repo, tmp_path, mutated)[0] == 0
 
 
+@requires_git
+@pytest.mark.parametrize("oracle", ["tests/x[y]/", "tests/x*/"])
+def test_manifest_lists_the_oracle_path_literally(tmp_path: Path, oracle: str):
+    """Glob characters in oracle-path must not hide files from the coverage check.
+
+    With an empty manifest, a file under the literal directory must be caught,
+    and a sibling the glob would match must not be listed.
+    """
+    manifest = f"{oracle}MANIFEST.sha256"
+    files: dict[str, str | None] = {
+        f"{oracle}rows.csv": "a,1\n",
+        manifest: "",
+        "tests/xy/other.csv": "o\n",
+    }
+    repo = manifest_repo(tmp_path, files)
+    env = {
+        "HEAD_SHA": repo.git("rev-parse", "HEAD"),
+        "ORACLE_PATH": oracle,
+        "MANIFEST_PATH": manifest,
+    }
+    code, out, _ = run_script(step(MANIFEST_STEP)["run"], repo.path, tmp_path, env)
+    assert code != 0, out
+    assert f"title=Not in manifest::{oracle}rows.csv" in out
+    assert "tests/xy/" not in out
+
+
+def doc_manifest_command() -> str:
+    blocks = re.findall(r"```bash\n(.*?)```", DOC.read_text(encoding="utf-8"), re.S)
+    found = [b for b in blocks if f"> {MANIFEST}" in b]
+    assert len(found) == 1, "expected one documented manifest command"
+    return found[0]
+
+
+@requires_git
+def test_doc_manifest_command_hashes_committed_blobs(tmp_path: Path):
+    """A CRLF checkout must still yield a manifest the guard accepts."""
+    repo = Repo(tmp_path)
+    repo.commit({".gitattributes": f"{ORACLE}** text eol=crlf\n", **ROWS})
+    for rel in ROWS:
+        (repo.path / rel).unlink()
+    repo.git("checkout", "--", ".")
+    assert b"\r\n" in (repo.path / f"{ORACLE}rows.csv").read_bytes()
+    code, out, _ = run_script(doc_manifest_command(), repo.path, tmp_path, {})
+    assert code == 0, out
+    repo.git("add", "--", MANIFEST)
+    repo.git("commit", "-q", "-m", "manifest")
+    code, out, _ = run_manifest(repo, tmp_path)
+    assert code == 0, out
+    assert "all 2 oracle file(s)" in out
+
+
 # --- behavioural: stub gh -----------------------------------------------------
 
 FAKE_GH = """#!/usr/bin/env bash
 endpoint=""
+paginate=0
 for arg in "$@"; do
   case "$arg" in
+    --paginate) paginate=1 ;;
     api | -*) ;;
     *) endpoint="$arg" ;;
   esac
@@ -723,20 +804,33 @@ if [ ! -f "$FAKE_GH_DIR/$key.json" ]; then
   echo "fake gh: no fixture for $endpoint" >&2
   exit 1
 fi
+if [ "$paginate" -eq 0 ] && [ -f "$FAKE_GH_DIR/$key.first.json" ]; then
+  cat "$FAKE_GH_DIR/$key.first.json"
+  exit 0
+fi
 cat "$FAKE_GH_DIR/$key.json"
 """
 
 
+class Pages(list[object]):
+    """A paged fixture: the stub serves every page only when --paginate is set."""
+
+
 def fake_gh(tmp_path: Path, fixtures: dict[str, object]) -> dict[str, str]:
-    """Install a stub `gh` serving `fixtures` (endpoint -> JSON or raw str)."""
+    """Install a stub `gh` serving `fixtures` (endpoint -> JSON, raw str or Pages)."""
     directory = tmp_path / "fake_gh"
     directory.mkdir(parents=True)
     gh = directory / "gh"
     gh.write_text(FAKE_GH, encoding="utf-8")
     gh.chmod(0o755)
     for endpoint, body in fixtures.items():
-        text = body if isinstance(body, str) else json.dumps(body)
-        (directory / f"{endpoint.replace('/', '_')}.json").write_text(text)
+        name = endpoint.replace("/", "_")
+        if isinstance(body, Pages):
+            text = "\n".join(json.dumps(page) for page in body)
+            (directory / f"{name}.first.json").write_text(json.dumps(body[0]))
+        else:
+            text = body if isinstance(body, str) else json.dumps(body)
+        (directory / f"{name}.json").write_text(text)
     return {
         "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
         "FAKE_GH_DIR": str(directory),
@@ -781,11 +875,16 @@ def test_approval_passes_with_both_app_check_runs(tmp_path: Path):
 
 @requires_jq
 def test_approval_reads_every_page(tmp_path: Path):
-    pages = "\n".join(
-        json.dumps({"check_runs": [run]}) for run in APPROVED["check_runs"]
-    )
-    code, out, _ = run_approval(tmp_path, pages)
+    pages = Pages({"check_runs": [run]} for run in APPROVED["check_runs"])
+    code, out, _ = run_approval(tmp_path / "paged", pages)
     assert code == 0, out
+    # Without --paginate the stub serves page one only, so the gate must fail.
+    script = step(APPROVAL_STEP)["run"]
+    unpaged = script.replace("gh api --paginate ", "gh api ", 1)
+    assert unpaged != script
+    code, out, _ = run_approval(tmp_path / "unpaged", pages, unpaged)
+    assert code != 0, "the stub served every page without --paginate"
+    assert "title=Approval missing" in out
 
 
 @requires_jq
@@ -866,6 +965,7 @@ def rules_fixtures(
     bypass: tuple[dict, ...] = (),
     hide_bypass: bool = False,
     source: str = "Repository",
+    enforcement: str | None = "active",
 ) -> dict[str, object]:
     origin = {"ruleset_source_type": source, "ruleset_source": "o", "ruleset_id": 7}
     if source == "Repository":
@@ -889,6 +989,8 @@ def rules_fixtures(
     ruleset: dict[str, object] = {"id": 7, "name": "protect"}
     if not hide_bypass:
         ruleset["bypass_actors"] = list(bypass)
+    if enforcement is not None:
+        ruleset["enforcement"] = enforcement
     endpoint = "repos/o/r/rulesets/7" if source == "Repository" else "orgs/o/rulesets/7"
     return {
         "repos/o/r/rules/branches/main": rules,
@@ -943,6 +1045,10 @@ def test_rules_pass_for_a_compliant_ruleset(tmp_path: Path, source: str):
             "Code-owner review not enforced",
         ),
         (rules_fixtures(integration=15368), "Check not pinned to App"),
+        # only an active ruleset is enforced; evaluate/disabled/unknown never count.
+        (rules_fixtures(enforcement="evaluate"), "Code-owner review not enforced"),
+        (rules_fixtures(enforcement="disabled"), "Check not pinned to App"),
+        (rules_fixtures(enforcement=None), "Code-owner review not enforced"),
         (rules_fixtures(source="Enterprise"), "Unknown ruleset source"),
         ({"repos/o/r/rules/branches/main": []}, "Code-owner review not enforced"),
         ({}, "Cannot read branch rules"),

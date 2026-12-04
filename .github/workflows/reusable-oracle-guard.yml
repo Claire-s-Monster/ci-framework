@@ -27,7 +27,10 @@ name: Oracle Guard (Reusable)
 #     SHA. Commit statuses, labels, marker files and github-actions check-runs
 #     are never consulted, because a workflow can write those itself.
 #   - Every unknown is a failure: a missing approver slug, an unreadable API, a
-#     ruleset whose bypass actors the token cannot see.
+#     ruleset whose bypass actors the token cannot see. Only rulesets with
+#     enforcement "active" count.
+#   - The App secrets and the minted token reach only steps that run in
+#     runner.temp and never read the checkout.
 
 on:
   workflow_call:
@@ -184,6 +187,16 @@ jobs:
             echo "::error title=Manifest missing::$MANIFEST_PATH is not a file at $HEAD_SHA."
             exit 1
           fi
+          # A symlink is a blob too (its target text), so check the tree mode.
+          if ! manifest_entry=$(git --literal-pathspecs ls-tree --full-tree "$HEAD_SHA" -- "$MANIFEST_PATH"); then
+            echo "::error title=Tree listing failed::Could not read the mode of $MANIFEST_PATH at $HEAD_SHA."
+            exit 1
+          fi
+          manifest_mode="${manifest_entry%% *}"
+          if [ "$manifest_mode" != "100644" ] && [ "$manifest_mode" != "100755" ]; then
+            echo "::error title=Manifest not a regular file::$MANIFEST_PATH has mode '$manifest_mode' in git; it must be a regular file."
+            exit 1
+          fi
           if ! git ls-tree -r -z --full-tree "$HEAD_SHA" -- "$prefix" > "$tree_file"; then
             echo "::error title=Tree listing failed::Could not list $prefix at $HEAD_SHA."
             exit 1
@@ -310,10 +323,12 @@ jobs:
           fi
 
       # Secrets cannot be tested in `if:`, so only their presence is checked here;
-      # the values are never printed.
+      # the values are never printed. Every step that sees the App secrets or the
+      # minted token runs in runner.temp, outside the PR checkout.
       - name: Select token mode
         id: mode
         if: ${{ !cancelled() && steps.scope.outputs.changed == 'true' }}
+        working-directory: ${{ runner.temp }}
         env:
           APP_CLIENT_ID: ${{ secrets.ORACLE_GUARD_APP_CLIENT_ID }}
           APP_PRIVATE_KEY: ${{ secrets.ORACLE_GUARD_APP_PRIVATE_KEY }}
@@ -327,7 +342,10 @@ jobs:
             exit 1
           fi
 
-      # Scoped to this repository. The action's post step revokes the token.
+      # Scoped to this repository and to read-only ruleset access (Metadata: read
+      # is implicit). Organization administration is requested only for an
+      # org-owned repository; the action ignores an empty permission input. The
+      # action masks the token, and its post step revokes it.
       - name: Mint GitHub App token
         id: app-token
         if: ${{ !cancelled() && steps.scope.outputs.changed == 'true' && steps.mode.outputs.app == 'true' }}
@@ -335,6 +353,8 @@ jobs:
         with:
           client-id: ${{ secrets.ORACLE_GUARD_APP_CLIENT_ID }}
           private-key: ${{ secrets.ORACLE_GUARD_APP_PRIVATE_KEY }}
+          permission-administration: read
+          permission-organization-administration: ${{ github.event.repository.owner.type == 'Organization' && 'read' || '' }}
 
       # Fail-closed rules-API check. GET rules/branches works with read access,
       # but bypass actors are visible only with Administration: read, which
@@ -345,8 +365,11 @@ jobs:
       #     in a ruleset with zero bypass actors; and
       #   - every required check name is a required status check pinned to the
       #     approver App's integration ID, in a ruleset with zero bypass actors.
+      # A ruleset counts only if its own enforcement reads "active": the rules
+      # response carries no enforcement field, so that is checked per ruleset.
       - name: Verify branch rules (fail closed)
         if: ${{ !cancelled() && steps.scope.outputs.changed == 'true' }}
+        working-directory: ${{ runner.temp }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           APP_MODE: ${{ steps.mode.outputs.app }}
@@ -360,6 +383,7 @@ jobs:
             echo "::error title=Cannot verify bypass actors::Ruleset bypass actors are visible only to a token with the Administration: read repository permission (plus Organization administration: read for org rulesets), which github.token never has. Pass ORACLE_GUARD_APP_CLIENT_ID and ORACLE_GUARD_APP_PRIVATE_KEY. See docs/oracle-guard.md."
             exit 1
           fi
+          echo "::add-mask::$GH_TOKEN"
           if [ -z "$APPROVER_APP_SLUG" ] || [ -z "$BASE_REF" ]; then
             echo "::error title=Oracle guard misconfigured::The approver App slug and the base branch must both be known to verify the branch rules."
             exit 1
@@ -404,6 +428,13 @@ jobs:
             if [ "$bypass" = "hidden" ]; then
               echo "::error title=Cannot verify bypass actors::Ruleset $id does not show its bypass actors to this token. Give the App Administration: read (Organization administration: read for org rulesets)."
               exit 1
+            fi
+            # Rules from an evaluate or disabled ruleset are not enforced, so
+            # they never count: the ruleset is left out of the bypass map.
+            enforcement=$(jq -r '.enforcement // "missing"' <<< "$ruleset")
+            if [ "$enforcement" != "active" ]; then
+              echo "::warning title=Ruleset not enforced::Ruleset $id has enforcement '$enforcement', so its rules do not count."
+              continue
             fi
             jq --arg id "$id" --argjson n "$bypass" '. + {($id): $n}' "$bypass_file" > "$bypass_file.new"
             mv "$bypass_file.new" "$bypass_file"

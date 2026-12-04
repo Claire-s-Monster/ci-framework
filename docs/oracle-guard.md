@@ -116,13 +116,20 @@ admins are outside your trust boundary, point the ruleset at a small workflow in
 a central repo that calls `reusable-oracle-guard.yml` at a pinned SHA with
 literal inputs.
 
-The manifest is a plain `sha256sum` listing run from the repository root:
+The manifest is a `sha256sum`-format listing of the **staged blobs**, run from
+the repository root after `git add`-ing the oracle files:
 
 ```bash
 git ls-files -z tests/acceptance/oracle/ \
   | grep -zv '^tests/acceptance/oracle/MANIFEST.sha256$' \
-  | xargs -0 sha256sum > tests/acceptance/oracle/MANIFEST.sha256
+  | while IFS= read -r -d '' f; do
+      printf '%s  %s\n' "$(git cat-file blob ":$f" | sha256sum | cut -d' ' -f1)" "$f"
+    done > tests/acceptance/oracle/MANIFEST.sha256
 ```
+
+The guard hashes committed git blobs, so the manifest must too. Hashing the
+checkout instead (`xargs -0 sha256sum`) breaks under CRLF conversion or any
+smudge filter. Oracle file names must not contain a newline.
 
 ## Setup
 
@@ -169,6 +176,8 @@ cross-model reviewer. Their check-runs are the approval record.
   gate anything.
 - Keep the private key out of the adopting repositories. Only the
   auditor/reviewer tooling holds it.
+- The guard does not re-trigger when the App posts its check-runs. If the guard
+  ran first, re-run its failed job once both check-runs are `success`.
 
 **Bypass-actor reader.** The rules-API check needs a token that can see
 ruleset bypass actors. `github.token` never can. Provide a GitHub App with
@@ -178,6 +187,12 @@ rulesets, as the secrets `ORACLE_GUARD_APP_CLIENT_ID` and
 choice. Without it, every PR that changes the oracle fails with "Cannot verify
 bypass actors". That is intended: the check fails closed instead of passing
 silently.
+
+The minted token requests only Administration: read, plus Organization
+administration: read when the repository is org-owned. So on an org-owned
+repository the App must hold that permission even if every ruleset is a
+repository ruleset, or token minting fails (closed). Every step that sees the
+secrets or the token runs in `runner.temp`, outside the PR checkout.
 
 ### 3. Ruleset settings (no bypass actors)
 
@@ -223,8 +238,11 @@ On every PR that changes the oracle, the guard calls
   `require_last_push_approval` and `dismiss_stale_reviews_on_push` all `true`;
 - each required check name appears in a `required_status_checks` rule with
   `integration_id` equal to the approver App's ID (`GET /apps/{slug}`);
-- the ruleset supplying each of those rules has an **empty** `bypass_actors`
-  list (`GET /repos/{o}/{r}/rulesets/{id}` or `GET /orgs/{org}/rulesets/{id}`).
+- the ruleset supplying each of those rules has `enforcement: active` and an
+  **empty** `bypass_actors` list (`GET /repos/{o}/{r}/rulesets/{id}` or
+  `GET /orgs/{org}/rulesets/{id}`). The rules endpoint documents that it omits
+  `evaluate` and `disabled` rulesets, but its response has no enforcement
+  field, so the guard checks each ruleset itself.
 
 Any API error, unknown ruleset source, or a ruleset response without a visible
 `bypass_actors` array fails the job. There is no `github.token` fallback for

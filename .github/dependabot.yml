@@ -23,8 +23,14 @@ updates:
     # codeql-action init/autobuild/analyze/upload-sarif must run the same
     # version: a split bump fails with "Loaded a configuration file for
     # version X, but running version Y". Bump them in ONE PR.
+    # A group without applies-to covers version updates only, so security
+    # updates need their own group.
     groups:
       codeql-action:
+        patterns:
+          - "github/codeql-action*"
+      codeql-action-security:
+        applies-to: security-updates
         patterns:
           - "github/codeql-action*"
 
@@ -131,6 +137,10 @@ updates:
     open-pull-requests-limit: 5
     groups:
       codeql-action:
+        patterns:
+          - "github/codeql-action*"
+      codeql-action-security:
+        applies-to: security-updates
         patterns:
           - "github/codeql-action*"
 

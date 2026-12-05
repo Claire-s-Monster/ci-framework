@@ -35,11 +35,18 @@ development branch:
 
 ## How this repo wires it
 
-- `.github/workflows/release-tracking.yml` calls fixed mode on
-  `pull_request_target` (closed, branch `development`) and offers a
-  `workflow_dispatch` with a `tag` input to re-run released mode.
-  `pull_request_target` is used only to get a write token on fork and
-  Dependabot PRs; there is no checkout and no PR code runs.
+- `.github/workflows/release-tracking.yml` calls fixed mode on `push` to
+  `development` and offers a `workflow_dispatch` with a `tag` input to re-run
+  released mode. A `resolve` job maps the pushed commit to its merged PR
+  (`GET /repos/{owner}/{repo}/commits/{sha}/pulls`, base `development`) and
+  passes the number as `pr-number`; with no PR (a direct push) it skips with a
+  notice. There is no checkout and no PR code runs.
+- Why `push` and not `pull_request_target`: the earlier trigger only existed to
+  get a write token (`issues: write`) on fork and Dependabot PRs, since a plain
+  `pull_request` token is read-only for them. Since 2026-12-02 GitHub's default
+  Actions policy blocks `pull_request_target` on public repos, so every run
+  ended in `startup_failure`. A `push` run always gets the repository's own
+  token, whoever authored the PR, and runs the base-branch workflow.
 - `.github/workflows/release-please.yml` has a `release-tracking` job, gated on
   `release_created == 'true'`, that passes `tag_name` to released mode in-line.
   A release created by a token does not reliably trigger `release: published`
@@ -54,19 +61,40 @@ Available from the first release after v4.0.0. The caller job needs
 # .github/workflows/release-tracking.yml
 name: Release Tracking
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [development]
 
 jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr-number: ${{ steps.pr.outputs.number }}
+    steps:
+      - id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          number=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" |
+            jq -r '[.[] | select(.merged_at != null and .base.ref == "development")] | first | .number // empty')
+          echo "number=${number}" >> "${GITHUB_OUTPUT}"
+
   fixed:
-    if: github.event.pull_request.merged == true
+    needs: resolve
+    if: needs.resolve.outputs.pr-number != ''
     permissions:
       contents: read
       issues: write
       pull-requests: read
     uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-release-tracking.yml@<tag>
+    with:
+      pr-number: ${{ needs.resolve.outputs.pr-number }}
 ```
+
+Callers that still trigger on a merged `pull_request` event can omit
+`pr-number`; the workflow then reads the event payload.
 
 Released mode, called right after your release is created:
 
@@ -83,7 +111,7 @@ Released mode, called right after your release is created:
       tag: ${{ needs.release.outputs.tag_name }}
 ```
 
-Optional inputs: `development-branch` (default `development`), `fixed-label`,
+Optional inputs: `pr-number` (fixed mode from a `push` caller), `development-branch` (default `development`), `fixed-label`,
 `released-label`.
 
 ## Requirements

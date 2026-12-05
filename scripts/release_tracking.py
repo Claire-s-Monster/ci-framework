@@ -227,6 +227,18 @@ def run_released(gh: Client, tag: str, fixed: str, released: str, server: str) -
     return 0
 
 
+def load_event(gh: Client, pr_number: str, event_path: str) -> dict[str, Any]:
+    """Event payload for fixed mode.
+
+    With ``pr_number`` (a push-triggered caller resolved the merged PR), the PR
+    is fetched from the API; otherwise the pull_request event file is read.
+    """
+    if pr_number:
+        return {"pull_request": gh.request("GET", f"/pulls/{int(pr_number)}")}
+    with open(event_path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
 def main() -> int:
     repo = os.environ["GITHUB_REPOSITORY"]
     gh = GitHub(
@@ -241,8 +253,9 @@ def main() -> int:
     if tag:
         server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
         return run_released(gh, tag, fixed, released, server)
-    with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as fh:
-        event = json.load(fh)
+    event = load_event(
+        gh, os.environ.get("PR_NUMBER") or "", os.environ.get("GITHUB_EVENT_PATH") or ""
+    )
     branch = os.environ.get("DEVELOPMENT_BRANCH") or "development"
     return run_fixed(gh, event, branch, fixed, released)
 

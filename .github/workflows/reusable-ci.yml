@@ -1028,7 +1028,7 @@ jobs:
     # permission `thread-comments` needs to post (#354). Do not re-add one.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: cpp-linter/cpp-linter-action@71cf8e84d4876ee304e3330f314df15b9da49c67  # v2
+      - uses: cpp-linter/cpp-linter-action@f00129419240baeb5d34e89d087f5f013514b309  # v2
         id: linter
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -1238,7 +1238,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd  # v2
+      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda  # v2
 
   js-dep-audit:
     name: "📦 JS/TS Dependency Audit"
@@ -1294,7 +1294,7 @@ jobs:
         continue-on-error: true
       - name: Upload SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4
         with:
           sarif_file: semgrep.sarif
           category: semgrep
@@ -1333,7 +1333,7 @@ jobs:
         with:
           token: ${{ secrets.CI_BOT_TOKEN }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934  # v4
         with:
           languages: ${{ matrix.language }}
           # c-cpp uses build-mode: none so a repo with no C/C++ build system
@@ -1345,8 +1345,8 @@ jobs:
           config-file: ${{ inputs.codeql-config-file }}
           packs: ${{ inputs.codeql-packs }}
       - if: matrix.language != 'c-cpp'
-        uses: github/codeql-action/autobuild@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
-      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
+        uses: github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934  # v4
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934  # v4
         with:
           upload: false
           # Outside the checkout on purpose: a PR must not be able to commit a
@@ -1354,7 +1354,7 @@ jobs:
           output: ${{ runner.temp }}/codeql-results
           category: codeql-${{ matrix.language }}
       - name: Upload CodeQL SARIF
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4
         with:
           # A directory, not a file: analyze names its SARIF after the CodeQL
           # language (cpp.sarif, javascript.sarif), not the matrix alias
@@ -1444,7 +1444,7 @@ jobs:
           results_format: sarif
           publish_results: true
       - name: Upload Scorecard SARIF
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4
         with:
           sarif_file: scorecard.sarif
           category: scorecard

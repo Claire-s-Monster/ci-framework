@@ -334,7 +334,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd  # v2
+      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda  # v2
 
   js-dep-audit:
     name: "📦 JS/TS Dependency Audit"
@@ -382,7 +382,7 @@ jobs:
         continue-on-error: true
       - name: Upload SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4
         with:
           sarif_file: semgrep.sarif
           category: semgrep
@@ -419,7 +419,7 @@ jobs:
         with:
           token: ${{ secrets.CI_BOT_TOKEN }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934  # v4
         with:
           languages: ${{ matrix.language }}
           # c-cpp uses build-mode: none so a repo with no C/C++ build system
@@ -431,14 +431,14 @@ jobs:
           config-file: ${{ inputs.codeql-config-file }}
           packs: ${{ inputs.codeql-packs }}
       - if: matrix.language != 'c-cpp'
-        uses: github/codeql-action/autobuild@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
+        uses: github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934  # v4
       # upload: true uses the native code-scanning path so the aggregate `CodeQL`
       # check reports success instead of `neutral` (issue #222). The upload
       # authenticates via CI_BOT_TOKEN (a PAT with the security_events scope)
       # when set, or falls back to github.token — which now actually reaches
       # this job when the caller grants security-events: write, since the
       # job no longer narrows permissions itself (#306, #352).
-      - uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934  # v4
         continue-on-error: true
         with:
           upload: true
@@ -525,7 +525,7 @@ jobs:
           results_format: sarif
           publish_results: true
       - name: Upload Scorecard SARIF
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066  # v4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4
         with:
           sarif_file: scorecard.sarif
           category: scorecard

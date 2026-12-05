@@ -32,6 +32,10 @@
       "type": "generic"
     },
     {
+      "path": "templates/github/workflows/oracle-guard-caller-template.yml",
+      "type": "generic"
+    },
+    {
       "path": "templates/github/workflows/pixi-lock-refresh-template.yml",
       "type": "generic"
     },

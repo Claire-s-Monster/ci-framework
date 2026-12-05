@@ -117,7 +117,7 @@ shellcheck = "*"
 bc-detect-secrets = "*"
 twine = "*"
 cyclonedx-bom = "*"
-filelock = ">=4.2.1"  # Security floor, issue #301
+filelock = ">=4.3.0"  # Security floor, issue #301 (4.3.0 clears GHSA-v72p-9mx4-gh3c et al.)
 
 # Performance & Analysis
 memory_profiler = "*"

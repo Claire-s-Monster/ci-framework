@@ -124,6 +124,30 @@ Secrets `APP_CLIENT_ID` and `APP_PRIVATE_KEY` are optional (see below).
   enabled on a Dependabot PR once Dependabot pushes an ineligible head.
   Re-enable it manually if intended. If disabling fails the run fails.
 
+### PRs that edit `.github/workflows/`
+
+A PR that edits `.github/workflows/` (for example a `github-actions` ecosystem
+bump) can only be merged by a token with the `workflows` permission.
+`github.token` can never hold it. Auto-merge armed with it is disarmed by GitHub
+shortly after, with this timeline event:
+
+> AutoMergeDisabledEvent, actor `github-actions`, reasonCode
+> `workflow_policy_update_error`: "Tried to create or update workflow without
+> `workflows` permission"
+
+The PR then sits open with green checks. Re-arming with the same token is futile,
+so there is no re-arm job; the workflow instead acts on the cause. The "Detect
+workflow-file changes" step lists the PR files (read-only, no checkout):
+
+- App mode: a second token is minted with `workflows: write` added, only for such
+  PRs. The App must be granted the **Workflows** repository permission, otherwise
+  the mint fails the run.
+- `github.token` mode: auto-merge is not enabled, and the run logs an
+  `Auto-merge not enabled` warning and a step-summary line. Merge the PR by hand,
+  or switch to App mode.
+
+If listing the files fails, the run fails and nothing is armed.
+
 **The template's `@vX.Y.Z` ref only contains this workflow from the release that
 introduced it (v4.4.0 or later).** Before that release the template's ref will
 not resolve.

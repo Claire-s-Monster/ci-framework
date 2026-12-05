@@ -152,6 +152,30 @@ jobs:
             echo "- eligible: \`$eligible\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # A PR that edits .github/workflows/ can only be merged by a token that has
+      # the `workflows` permission. github.token can never hold it, so GitHub
+      # disarms auto-merge armed with it (AutoMergeDisabledEvent, reasonCode
+      # workflow_policy_update_error) and re-arming with the same token cannot
+      # help. Detect such PRs here; read-only, and before the token is minted so
+      # the App token can be scoped to need.
+      - name: Detect workflow-file changes
+        id: files
+        if: steps.decide.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if ! count=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '[.[] | select((.filename | startswith(".github/workflows/")) or ((.previous_filename // "") | startswith(".github/workflows/")))] | length' | awk '{ n += $1 } END { print n + 0 }'); then
+            echo "::error title=Cannot list changed files::Could not list the files of the PR, so it cannot be verified whether it edits .github/workflows/. Refusing to enable auto-merge."
+            exit 1
+          fi
+          if [ "$count" -gt 0 ]; then
+            echo "workflows=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "workflows=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # Secrets cannot be tested in `if:`, so they are passed through env and
       # only their presence is checked; the values are never printed. Runs after
       # an upstream metadata/decide failure so the fail-closed Disarm can use the
@@ -190,13 +214,27 @@ jobs:
       # Never minted after a rejected trigger; still minted after a metadata/decide failure.
       - name: Mint GitHub App token
         id: app-token
-        if: ${{ !cancelled() && steps.trigger.outcome == 'success' && steps.mode.outputs.app == 'true' }}
+        if: ${{ !cancelled() && steps.trigger.outcome == 'success' && steps.mode.outputs.app == 'true' && steps.files.outputs.workflows != 'true' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
+
+      # Same token plus `workflows: write`, minted only for a PR that edits
+      # .github/workflows/ (the App must be granted the Workflows permission).
+      # Without it GitHub disarms the auto-merge when it tries to merge.
+      - name: Mint GitHub App token (workflows)
+        id: app-token-workflows
+        if: ${{ !cancelled() && steps.trigger.outcome == 'success' && steps.mode.outputs.app == 'true' && steps.files.outputs.workflows == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
 
       # Dependabot can rewrite a PR on the same branch (for example a grouped
       # update that gains a semver-major or unknown update). Auto-merge enabled by
@@ -210,7 +248,7 @@ jobs:
       - name: Disarm auto-merge for ineligible update
         if: ${{ !cancelled() && steps.decide.outputs.eligible != 'true' }}
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || steps.app-token-workflows.outputs.token || github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           armed=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')
@@ -232,7 +270,7 @@ jobs:
       - name: Require base-branch status checks
         if: steps.decide.outputs.eligible == 'true'
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || steps.app-token-workflows.outputs.token || github.token }}
           REPO: ${{ github.repository }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
@@ -255,25 +293,31 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || steps.app-token-workflows.outputs.token || github.token }}
         run: |
           if ! gh api --method POST "repos/$REPO/pulls/$PR_NUMBER/reviews" -f event=APPROVE -f commit_id="$HEAD_SHA"; then
             echo "::error title=Approval failed::Could not approve the PR. With github.token, enable Settings > Actions > General > \"Allow GitHub Actions to create and approve pull requests\", or set the approve input to false. With a GitHub App, check that it is installed with Pull requests write permission."
             exit 1
           fi
 
+      - name: "Warn: workflow changes need an App token"
+        if: steps.decide.outputs.eligible == 'true' && steps.files.outputs.workflows == 'true' && steps.mode.outputs.app != 'true'
+        run: |
+          echo "::warning title=Auto-merge not enabled::This PR edits .github/workflows/. github.token has no workflows permission, so GitHub would disarm auto-merge (workflow_policy_update_error). Merge it by hand, or pass APP_CLIENT_ID and APP_PRIVATE_KEY for an App with the Workflows permission."
+          echo "- auto-merge: not enabled (PR edits .github/workflows/, needs an App token with workflows permission)" >> "$GITHUB_STEP_SUMMARY"
+
       - name: "Warn: no push runs after merge"
-        if: steps.decide.outputs.eligible == 'true' && steps.mode.outputs.app != 'true'
+        if: (steps.decide.outputs.eligible == 'true' && (steps.files.outputs.workflows != 'true' || steps.mode.outputs.app == 'true')) && steps.mode.outputs.app != 'true'
         run: |
           echo "::warning title=No push runs after merge::If auto-merge is enabled, the merge will be authored by github-actions[bot], so GitHub will not run push workflows (CI, Security) on the resulting base-branch commit. Store APP_CLIENT_ID and APP_PRIVATE_KEY as Dependabot secrets and pass them to this workflow to make the merge App-authored."
 
       - name: Enable auto-merge
-        if: steps.decide.outputs.eligible == 'true'
+        if: steps.decide.outputs.eligible == 'true' && (steps.files.outputs.workflows != 'true' || steps.mode.outputs.app == 'true')
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           MERGE_METHOD: ${{ inputs.merge-method }}
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || steps.app-token-workflows.outputs.token || github.token }}
         run: |
           if ! gh pr merge --auto --"$MERGE_METHOD" --match-head-commit "$HEAD_SHA" "$PR_URL"; then
             echo "::error title=Auto-merge failed::Could not enable auto-merge. Enable Settings > General > Pull Requests > \"Allow auto-merge\" and add required status checks on the base branch."

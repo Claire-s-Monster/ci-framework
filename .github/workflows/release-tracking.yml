@@ -19,8 +19,11 @@ on:
 permissions:
   contents: read
 
+# One group per commit, not per ref: a per-ref group keeps a single pending
+# run and replaces it when a newer push arrives, which would silently drop the
+# displaced push's tracking. Per-SHA still de-duplicates re-runs of one push.
 concurrency:
-  group: release-tracking-${{ github.ref }}
+  group: release-tracking-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -43,9 +46,13 @@ jobs:
           SHA: ${{ github.sha }}
           BASE: ${{ github.ref_name }}
         run: |
-          number=$(gh api "repos/${REPO}/commits/${SHA}/pulls" |
-            jq -r --arg base "${BASE}" \
-              '[.[] | select(.merged_at != null and .base.ref == $base)] | first | .number // empty')
+          # Two statements, not a pipeline: the default shell has no pipefail,
+          # so a failed `gh api` piped into jq would yield an empty number and
+          # be mistaken for a direct push. Under `bash -e` this aborts instead.
+          pulls=$(gh api "repos/${REPO}/commits/${SHA}/pulls")
+          number=$(jq -r --arg base "${BASE}" \
+            '[.[] | select(.merged_at != null and .base.ref == $base)] | first | .number // empty' \
+            <<<"${pulls}")
           if [ -z "${number}" ]; then
             echo "::notice title=release-tracking::No merged PR found for ${SHA} (direct push); skipping."
           fi

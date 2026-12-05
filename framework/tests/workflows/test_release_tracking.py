@@ -435,6 +435,17 @@ def test_caller_resolves_pr_and_passes_it_to_fixed_mode():
     run = next(s for s in resolve["steps"] if s.get("id") == "pr")["run"]
     assert "commits/${SHA}/pulls" in run
     assert "merged_at != null" in run
+    assert ".base.ref == $base" in run
+    assert 'number=${number}" >> "${GITHUB_OUTPUT}"' in run
+    # No pipeline into jq: without pipefail a failed gh call would look like
+    # a direct push (empty number).
+    assert 'pulls=$(gh api "repos/${REPO}/commits/${SHA}/pulls")' in run
+    assert not any(
+        "gh api" in ln and "|" in ln
+        for ln in run.splitlines()
+        if not ln.lstrip().startswith("#")
+    )
+    assert resolve["outputs"]["pr-number"] == "${{ steps.pr.outputs.number }}"
     assert "${{" not in run
     fixed = doc["jobs"]["fixed"]
     assert fixed["needs"] == "resolve"
@@ -442,9 +453,12 @@ def test_caller_resolves_pr_and_passes_it_to_fixed_mode():
     assert "pr-number != ''" in fixed["if"]
 
 
-def test_caller_serialises_runs_per_ref():
-    group = _caller()["concurrency"]["group"]
-    assert "github.ref" in group
+def test_caller_concurrency_never_drops_a_push():
+    # Per-ref groups keep one pending run and cancel the displaced one, which
+    # would lose that push's tracking. The group must be exactly per-SHA.
+    conc = _caller()["concurrency"]
+    assert conc["group"] == "release-tracking-${{ github.sha }}"
+    assert conc["cancel-in-progress"] is False
 
 
 def test_reusable_accepts_pr_number_input():
@@ -460,7 +474,7 @@ def test_reusable_accepts_pr_number_input():
 def test_load_event_fetches_pr_when_number_given():
     gh = FakeGitHub()
     pr = {"number": 50, "merged": True}
-    gh.request = lambda method, path, body=None: (  # type: ignore[method-assign]
+    gh.request = lambda method, path, body=None: (
         pr if (method, path) == ("GET", "/pulls/50") else None
     )
     assert rt.load_event(gh, "50", "") == {"pull_request": pr}

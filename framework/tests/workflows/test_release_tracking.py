@@ -7,7 +7,7 @@ and swaps to `released` once a tag contains every marker sha. The script is
 loaded here by path and driven with an in-memory GitHub fake.
 reusable-release-tracking.yml inlines it as a `python3 - <<'PY'` heredoc, so a
 test pins the heredoc to the standalone file, and structural tests keep the
-pull_request_target caller free of any checkout.
+push-triggered caller free of any checkout and of pull_request_target.
 """
 
 from __future__ import annotations
@@ -380,20 +380,115 @@ def test_step_passes_inputs_via_env_only():
 # --- structure --------------------------------------------------------------
 
 
-@pytest.mark.parametrize("path", [CALLER, REUSABLE])
-def test_no_checkout_in_pull_request_target_path(path):
-    doc = yaml.safe_load(path.read_text())
-    for job in doc["jobs"].values():
-        for step in job.get("steps", []):
-            assert "actions/checkout" not in str(step.get("uses", ""))
-
-
-def test_caller_triggers_on_pull_request_target_closed_for_development():
+def _caller() -> dict:
+    assert CALLER.is_file(), f"{CALLER} not found"
     doc = yaml.safe_load(CALLER.read_text())
-    trigger = doc.get(True) or doc["on"]
-    prt = trigger["pull_request_target"]
-    assert prt["types"] == ["closed"]
-    assert prt["branches"] == ["development"]
+    assert isinstance(doc, dict) and doc["jobs"], f"{CALLER} did not parse"
+    return doc
+
+
+def _caller_triggers() -> dict:
+    doc = _caller()
+    return doc.get(True) or doc["on"]  # PyYAML parses a bare `on` key as True
+
+
+@pytest.mark.parametrize("path", [CALLER, REUSABLE])
+def test_no_checkout_in_release_tracking_workflows(path):
+    assert path.is_file(), f"{path} not found"
+    doc = yaml.safe_load(path.read_text())
+    steps = [s for job in doc["jobs"].values() for s in job.get("steps", [])]
+    assert steps, f"no steps parsed from {path}"
+    for step in steps:
+        assert "actions/checkout" not in str(step.get("uses", ""))
+
+
+def test_caller_triggers_on_push_to_development():
+    trigger = _caller_triggers()
+    assert trigger["push"]["branches"] == ["development"]
+    assert "workflow_dispatch" in trigger
+
+
+def test_caller_does_not_use_pull_request_target():
+    # GitHub's default policy blocks it on public repos (startup_failure).
+    assert "pull_request_target" not in _caller_triggers()
+    assert "pull_request_target" not in str(_caller()["jobs"])
+
+
+def test_caller_permissions_stay_minimal():
+    doc = _caller()
+    assert doc["permissions"] == {"contents": "read"}
+    fixed = doc["jobs"]["fixed"]
+    assert fixed["permissions"] == {
+        "contents": "read",
+        "issues": "write",
+        "pull-requests": "read",
+    }
+    assert doc["jobs"]["resolve"]["permissions"] == {
+        "contents": "read",
+        "pull-requests": "read",
+    }
+
+
+def test_caller_resolves_pr_and_passes_it_to_fixed_mode():
+    doc = _caller()
+    resolve = doc["jobs"]["resolve"]
+    run = next(s for s in resolve["steps"] if s.get("id") == "pr")["run"]
+    assert "commits/${SHA}/pulls" in run
+    assert "merged_at != null" in run
+    assert ".base.ref == $base" in run
+    assert 'number=${number}" >> "${GITHUB_OUTPUT}"' in run
+    # No pipeline into jq: without pipefail a failed gh call would look like
+    # a direct push (empty number).
+    assert 'pulls=$(gh api "repos/${REPO}/commits/${SHA}/pulls")' in run
+    assert not any(
+        "gh api" in ln and "|" in ln
+        for ln in run.splitlines()
+        if not ln.lstrip().startswith("#")
+    )
+    assert resolve["outputs"]["pr-number"] == "${{ steps.pr.outputs.number }}"
+    assert "${{" not in run
+    fixed = doc["jobs"]["fixed"]
+    assert fixed["needs"] == "resolve"
+    assert fixed["with"]["pr-number"] == "${{ needs.resolve.outputs.pr-number }}"
+    assert "pr-number != ''" in fixed["if"]
+
+
+def test_caller_concurrency_never_drops_a_push():
+    # Per-ref groups keep one pending run and cancel the displaced one, which
+    # would lose that push's tracking. The group must be exactly per-SHA.
+    conc = _caller()["concurrency"]
+    assert conc["group"] == "release-tracking-${{ github.sha }}"
+    assert conc["cancel-in-progress"] is False
+
+
+def test_reusable_accepts_pr_number_input():
+    doc = yaml.safe_load(REUSABLE.read_text())
+    inputs = (doc.get(True) or doc["on"])["workflow_call"]["inputs"]
+    assert inputs["pr-number"]["default"] == ""
+    assert "inputs.pr-number != ''" in doc["jobs"]["track"]["if"]
+
+
+# --- load_event -------------------------------------------------------------
+
+
+def test_load_event_fetches_pr_when_number_given():
+    gh = FakeGitHub()
+    pr = {"number": 50, "merged": True}
+    gh.request = lambda method, path, body=None: (
+        pr if (method, path) == ("GET", "/pulls/50") else None
+    )
+    assert rt.load_event(gh, "50", "") == {"pull_request": pr}
+
+
+def test_load_event_reads_event_file_without_number(tmp_path):
+    path = tmp_path / "event.json"
+    path.write_text('{"pull_request": {"number": 7}}')
+    assert rt.load_event(FakeGitHub(), "", str(path)) == {"pull_request": {"number": 7}}
+
+
+def test_load_event_rejects_non_numeric_pr_number():
+    with pytest.raises(ValueError):
+        rt.load_event(FakeGitHub(), "50/../x", "")
 
 
 def test_release_please_calls_release_tracking_with_tag_name():

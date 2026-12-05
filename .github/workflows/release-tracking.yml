@@ -1,12 +1,13 @@
 ---
 name: Release Tracking
 
-# pull_request_target only to get a write token on fork and Dependabot PRs.
-# No checkout and no PR code runs: the script is the reusable workflow's
-# inline heredoc from the base branch (#394).
+# Fixed mode runs on push to development and maps the pushed commit to its
+# merged PR through the API. pull_request_target is not used: GitHub's default
+# Actions policy blocks it on public repos (every run ended in
+# startup_failure). No checkout and no PR code runs: the script is the reusable
+# workflow's inline heredoc from the base branch (#394).
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [development]
   workflow_dispatch:
     inputs:
@@ -18,14 +19,55 @@ on:
 permissions:
   contents: read
 
+# One group per commit, not per ref: a per-ref group keeps a single pending
+# run and replaces it when a newer push arrives, which would silently drop the
+# displaced push's tracking. Per-SHA still de-duplicates re-runs of one push.
+concurrency:
+  group: release-tracking-${{ github.sha }}
+  cancel-in-progress: false
+
 jobs:
+  resolve:
+    name: Resolve merged PR
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pr-number: ${{ steps.pr.outputs.number }}
+    steps:
+      - name: Find the PR merged by this push
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BASE: ${{ github.ref_name }}
+        run: |
+          # Two statements, not a pipeline: the default shell has no pipefail,
+          # so a failed `gh api` piped into jq would yield an empty number and
+          # be mistaken for a direct push. Under `bash -e` this aborts instead.
+          pulls=$(gh api "repos/${REPO}/commits/${SHA}/pulls")
+          number=$(jq -r --arg base "${BASE}" \
+            '[.[] | select(.merged_at != null and .base.ref == $base)] | first | .number // empty' \
+            <<<"${pulls}")
+          if [ -z "${number}" ]; then
+            echo "::notice title=release-tracking::No merged PR found for ${SHA} (direct push); skipping."
+          fi
+          echo "number=${number}" >> "${GITHUB_OUTPUT}"
+
   fixed:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    needs: resolve
+    if: needs.resolve.outputs.pr-number != ''
     permissions:
       contents: read
       issues: write
       pull-requests: read
     uses: ./.github/workflows/reusable-release-tracking.yml
+    with:
+      pr-number: ${{ needs.resolve.outputs.pr-number }}
 
   released:
     if: github.event_name == 'workflow_dispatch'

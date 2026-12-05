@@ -5,6 +5,56 @@ All notable changes to the CI Framework will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.5.0](https://github.com/Claire-s-Monster/ci-framework/compare/v5.4.0...v5.5.0) (2026-12-05)
+
+
+### 🚀 Features
+
+* **oracle-guard:** add reusable oracle-guard workflow and adoption standard ([d73939a](https://github.com/Claire-s-Monster/ci-framework/commit/d73939a34cbc483becde6e941f7f3eeb5b66c73f)), closes [#521](https://github.com/Claire-s-Monster/ci-framework/issues/521)
+* **oracle-guard:** add secrets-environment input for environment-scoped guard secrets ([1d72b7e](https://github.com/Claire-s-Monster/ci-framework/commit/1d72b7e4a16957838f1f0a7f7af1fef098f0dfdb))
+* **oracle-guard:** reusable oracle-guard workflow and adoption standard ([8995e06](https://github.com/Claire-s-Monster/ci-framework/commit/8995e0658929e279f465193a63a0085c657e71d8))
+* **oracle-guard:** secrets-environment input for environment-scoped guard secrets ([581d53d](https://github.com/Claire-s-Monster/ci-framework/commit/581d53d7973ace90ea086c1f773896a6c0a43b8d))
+
+
+### 🐛 Bug Fixes
+
+* **dependabot:** group codeql-action security updates too ([c2f08e4](https://github.com/Claire-s-Monster/ci-framework/commit/c2f08e4793ecacbb80a0d4009a36c86a01c3d7b7))
+* **deps:** bump filelock to 4.3.3 to clear new GHSA advisories ([3275815](https://github.com/Claire-s-Monster/ci-framework/commit/32758152553c78a77d345c187d5057e0aa160171))
+* **deps:** bump filelock to 4.3.3 to clear new GHSA advisories ([695106d](https://github.com/Claire-s-Monster/ci-framework/commit/695106db85d80196dff52ffcbb38149d405b18c4))
+* **oracle-guard:** address codex review (two-App split, App-ID approvals, merge-candidate scope) ([ad68579](https://github.com/Claire-s-Monster/ci-framework/commit/ad68579077f6425619dcd24ad3b305abe5e0a632))
+* **oracle-guard:** attest bypass actors via approver App (not visible to read-only token) ([879358c](https://github.com/Claire-s-Monster/ci-framework/commit/879358ce90dcf89d9009a2683aa80f063232849a))
+* **oracle-guard:** tighten ruleset, token and manifest checks from review ([5a77e13](https://github.com/Claire-s-Monster/ci-framework/commit/5a77e13f8f34e8d91e8e43f80901863acfba0f05))
+
+
+### 📚 Documentation
+
+* **oracle-guard:** remove same-named repo secrets and keep approver ID out of the environment ([bbff558](https://github.com/Claire-s-Monster/ci-framework/commit/bbff5582c8dc81c76b38fb634ca2aaedb3d3b3f7))
+* **oracle-guard:** state that null bypass_actors is treated as not visible ([572cf7e](https://github.com/Claire-s-Monster/ci-framework/commit/572cf7e886517e0a87520be86c8ddfc4125cb39c))
+
+
+### 🔧 Maintenance
+
+* **deps:** bump all codeql-action steps to v4.39.5 together ([4399cdb](https://github.com/Claire-s-Monster/ci-framework/commit/4399cdbf149ba7d710f8bd822505843a5b673ab3))
+* **deps:** group codeql-action bumps and move all steps to v4.39.5 ([d69cce1](https://github.com/Claire-s-Monster/ci-framework/commit/d69cce1e26afeadef035f96458a5895380066bd3))
+* promote development to main (oracle guard, CodeQL inputs, codeql-action grouping) ([9afd1e9](https://github.com/Claire-s-Monster/ci-framework/commit/9afd1e902ab3b18c59405101863c8f41d70983dc))
+* sync main back to development ([6d4197f](https://github.com/Claire-s-Monster/ci-framework/commit/6d4197f5e7e72c217f9e88d5c77d1aa669004615))
+
+
+### 🧪 Tests
+
+* **oracle-guard:** assert no step or job can continue-on-error ([c5a75d5](https://github.com/Claire-s-Monster/ci-framework/commit/c5a75d5552c7d4a1b471629c7775bfc9009d8451))
+* **oracle-guard:** assert no step or job can continue-on-error ([37574a2](https://github.com/Claire-s-Monster/ci-framework/commit/37574a2f1913909963efc90c0bbb078509a8ba52))
+
+
+### 👷 CI/CD
+
+* **deps:** bump cpp-linter/cpp-linter-action from 2.24.1 to 2.24.2 ([24c3d92](https://github.com/Claire-s-Monster/ci-framework/commit/24c3d92d308ff9c5c93182de663d6846313a2a4c))
+* **deps:** bump cpp-linter/cpp-linter-action from 2.24.1 to 2.24.2 ([5276653](https://github.com/Claire-s-Monster/ci-framework/commit/5276653077d01d4e705f563cd9396eaee185e28e))
+* **deps:** bump EmbarkStudios/cargo-deny-action from 2.1.3 to 2.1.4 ([135e726](https://github.com/Claire-s-Monster/ci-framework/commit/135e72680a547d470dbe1dc5ab34330dc6c791e7))
+* **deps:** bump EmbarkStudios/cargo-deny-action from 2.1.3 to 2.1.4 ([90f2c27](https://github.com/Claire-s-Monster/ci-framework/commit/90f2c277ce253726fe5cb1e44fb96f7cc4652562))
+* **deps:** bump github/codeql-action/upload-sarif ([#520](https://github.com/Claire-s-Monster/ci-framework/issues/520)) ([436e3d3](https://github.com/Claire-s-Monster/ci-framework/commit/436e3d39f508e9976881e59cabf6cedd5df27e97))
+* **deps:** bump github/codeql-action/upload-sarif from 4.39.3 to 4.39.5 ([#515](https://github.com/Claire-s-Monster/ci-framework/issues/515)) ([352c5be](https://github.com/Claire-s-Monster/ci-framework/commit/352c5befee5af5edf0a3e2d95c9bec8f94f09531))
+
 ## [5.4.0](https://github.com/Claire-s-Monster/ci-framework/compare/v5.3.0...v5.4.0) (2026-11-29)
 
 

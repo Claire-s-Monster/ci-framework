@@ -142,6 +142,7 @@ def test_inputs_names_types_and_defaults():
         "manifest-path",
         "required-check-names",
         "approver-app-id",
+        "secrets-environment",
     }
     for spec in inputs.values():
         assert spec["type"] == "string"
@@ -149,6 +150,26 @@ def test_inputs_names_types_and_defaults():
     assert inputs["oracle-path"]["default"] == ORACLE
     assert inputs["manifest-path"]["default"] == MANIFEST
     assert inputs["approver-app-id"]["default"] == ""
+
+
+def test_secrets_environment_input_is_optional_and_empty_by_default():
+    inputs = on_block(load())["workflow_call"]["inputs"]
+    assert "secrets-environment" in inputs
+    spec = inputs["secrets-environment"]
+    assert spec["type"] == "string"
+    assert spec["required"] is False
+    assert spec["default"] == ""
+
+
+def test_job_environment_is_driven_by_secrets_environment_input():
+    gate = job()
+    assert gate, "gating job not found or empty"
+    assert "environment" in gate, "job must declare environment: for env secrets"
+    environment = gate["environment"]
+    assert isinstance(environment, str)
+    assert "inputs.secrets-environment" in environment
+    # Direct triggers carry no inputs: the expression must fall back to ''.
+    assert re.search(r"\|\|\s*''\s*\}\}", environment)
 
 
 def test_secrets_are_the_read_only_guard_app_only():
@@ -420,6 +441,17 @@ def test_template_triggers_and_permissions():
         "required-check-names",
         "approver-app-id",
     }
+
+
+def test_template_and_doc_mention_secrets_environment():
+    template = TEMPLATE.read_text(encoding="utf-8")
+    # Commented example only: the parsed `with` must not set it by default.
+    assert re.search(r"^\s*#\s*secrets-environment:\s*oracle-guard\s*$", template, re.M)
+    caller = next(iter(load(TEMPLATE)["jobs"].values()))
+    assert "secrets-environment" not in caller["with"]
+    doc = DOC.read_text(encoding="utf-8")
+    assert "`secrets-environment`" in doc
+    assert "Environment-scoped secrets" in doc
 
 
 def test_template_pins_reusable_with_release_marker():

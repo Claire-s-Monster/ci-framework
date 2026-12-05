@@ -74,6 +74,14 @@ on:
         required: false
         type: string
         default: ''
+      secrets-environment:
+        description: >-
+          Name of a GitHub deployment environment the job runs in, so
+          environment-scoped ORACLE_GUARD_RULES_* secrets resolve (they take
+          precedence over the caller-passed values). Empty means no environment.
+        required: false
+        type: string
+        default: ''
     secrets:
       ORACLE_GUARD_RULES_APP_CLIENT_ID:
         description: >-
@@ -99,6 +107,8 @@ jobs:
     name: "Oracle Guard"
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Empty (or no inputs on the direct triggers) means no environment.
+    environment: ${{ inputs.secrets-environment || '' }}
     # No job-level `if:`: a skipped job reports success to branch protection.
     permissions:
       contents: read

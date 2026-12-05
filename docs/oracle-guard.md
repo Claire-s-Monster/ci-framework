@@ -173,6 +173,7 @@ It never executes code from the PR. There are no repository scripts, no
 | `manifest-path` | `tests/acceptance/oracle/MANIFEST.sha256` | `sha256sum` format; paths are repository-relative and must sit under `oracle-path`. |
 | `required-check-names` | `oracle-audit,cross-model-review` | Comma-separated check-run names the approver App posts. |
 | `approver-app-id` | empty | **Required.** The approver App's numeric App ID (shown on the App's settings page, or `GET /apps/{slug}` `.id`). Not the slug. Empty fails closed when the oracle changes. |
+| `secrets-environment` | empty | Optional. Name of a deployment environment the job runs in, so environment-scoped `ORACLE_GUARD_RULES_*` secrets resolve. Empty means no environment. See "Environment-scoped secrets". |
 
 The only secrets are the guard App's: `ORACLE_GUARD_RULES_APP_CLIENT_ID` and
 `ORACLE_GUARD_RULES_APP_PRIVATE_KEY` (see the rules-API check).
@@ -316,6 +317,39 @@ guard App:
 Without the guard App, every PR that changes the oracle fails with "Guard App
 token missing". That is intended: the check fails closed instead of passing
 silently.
+
+#### Environment-scoped secrets (recommended for repos where agents open same-repo PRs)
+
+Repository Actions secrets are readable by a `pull_request` workflow that a
+same-repository PR adds. An environment whose deployment branches are limited
+to the protected base branches is not.
+
+1. Create an environment (for example `oracle-guard`). Limit its deployment
+   branches to the protected base branches (`development`, `main`). Add NO
+   required reviewers: they would block every PR.
+2. Store `ORACLE_GUARD_RULES_APP_CLIENT_ID` and
+   `ORACLE_GUARD_RULES_APP_PRIVATE_KEY` in that environment, and pass
+   `secrets-environment: oracle-guard` in the caller stub. Under
+   `pull_request_target` the run's ref is the base branch, so the
+   deployment-branch rule passes; a PR-added workflow cannot enter the
+   environment.
+3. The environment secret takes precedence over a same-named secret the caller
+   passes, but only inside the guard job. Delete any same-named repository or
+   organization Actions secrets and drop the caller's `secrets:` mapping for
+   them: otherwise a same-repository `pull_request` workflow can still read
+   those secrets directly and mint the guard App token.
+4. Do not define `ORACLE_GUARD_APPROVER_APP_ID` as an environment variable in
+   this environment. The job runs in the environment, so an environment
+   variable of that name would override the repository variable and change
+   which App the approver checks accept. Set the approver ID through the
+   repository variable or the `approver-app-id` input only.
+5. Each run adds a deployment entry to the PR.
+6. The org "Require workflows" ruleset mode runs on the PR merge ref, which a
+   branch-restricted environment rejects. Leave `secrets-environment` empty in
+   that mode.
+
+The approver App's key still never goes in an environment or in any secret
+(see "The approver GitHub App").
 
 The minted token requests only Administration: read, scoped to the repository.
 Every step that sees the secrets or the token runs in `runner.temp`, outside

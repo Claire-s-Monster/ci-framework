@@ -166,8 +166,19 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          if ! count=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '[.[] | select((.filename | startswith(".github/workflows/")) or ((.previous_filename // "") | startswith(".github/workflows/")))] | length' | awk '{ n += $1 } END { print n + 0 }'); then
+          # The default Actions shell has no pipefail, so the API call is captured
+          # on its own (a failure there is caught) and only then counted. --jq runs
+          # once per page and prints "<files on page> <workflow files on page>".
+          if ! raw=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '[length, ([.[] | select((.filename | startswith(".github/workflows/")) or ((.previous_filename // "") | startswith(".github/workflows/")))] | length)] | @tsv'); then
             echo "::error title=Cannot list changed files::Could not list the files of the PR, so it cannot be verified whether it edits .github/workflows/. Refusing to enable auto-merge."
+            exit 1
+          fi
+          total=$(printf '%s\n' "$raw" | awk '{ n += $1 } END { print n + 0 }')
+          count=$(printf '%s\n' "$raw" | awk '{ n += $2 } END { print n + 0 }')
+          # The endpoint returns at most 3000 files; a response that large may be
+          # truncated, so it cannot prove the PR leaves .github/workflows/ alone.
+          if [ "$count" -eq 0 ] && [ "$total" -ge 3000 ]; then
+            echo "::error title=Cannot verify changed files::The PR lists $total files, the API maximum of 3000, so the list may be truncated and it cannot be verified whether it edits .github/workflows/. Refusing to enable auto-merge."
             exit 1
           fi
           if [ "$count" -gt 0 ]; then

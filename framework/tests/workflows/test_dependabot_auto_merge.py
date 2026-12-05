@@ -661,9 +661,23 @@ def is_metadata_step(step: dict) -> bool:
     )
 
 
+# gh api turns into a write request with any of these (a field implies POST).
+WRITE_FLAG_RE = re.compile(
+    r"(?<!\S)(?:-X|--method(?:=\S*)?|-f|-F|--field|--raw-field|--input)(?!\S)"
+)
+
+
 def is_file_listing_step(step: dict) -> bool:
-    """The read-only workflow-file detection: runs before the App token exists."""
-    return step.get("id") == "files" and "run" in step and "uses" not in step
+    """The verified read-only workflow-file detection: runs before the App token."""
+    run = str(step.get("run", ""))
+    return (
+        step.get("id") == "files"
+        and "run" in step
+        and "uses" not in step
+        and "gh api" in run
+        and "gh pr" not in run
+        and WRITE_FLAG_RE.search(run) is None
+    )
 
 
 def bare_github_token_steps(step_list: list[dict]) -> list[str]:
@@ -1043,6 +1057,8 @@ def test_detect_step_is_read_only_and_precedes_mint_and_enable():
     assert "previous_filename" in step["run"]
     assert "|| true" not in step["run"]
     assert "::error title=Cannot list changed files" in step["run"]
+    assert WRITE_FLAG_RE.search(step["run"]) is None
+    assert is_file_listing_step(step)
 
 
 def test_workflows_mint_is_scoped_and_only_for_workflow_prs():
@@ -1086,7 +1102,7 @@ while [ "$#" -gt 0 ]; do
   if [ "$1" = "--jq" ]; then expr="$2"; fi
   shift
 done
-exec {jq} "$expr" "$FIXTURE"
+exec {jq} -r "$expr" "$FIXTURE"
 """
 
 
@@ -1111,7 +1127,8 @@ def run_detect(tmp_path: Path, files: list[dict], fail: bool = False):
         "PR_NUMBER": "1",
     }
     proc = subprocess.run(  # noqa: S603
-        [BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", detect_script()],
+        # `bash -e {0}` is the Actions default shell: deliberately no pipefail.
+        [BASH, "--noprofile", "--norc", "-e", "-c", detect_script()],
         env=env,
         capture_output=True,
         text=True,
@@ -1157,6 +1174,40 @@ def test_detect_script_fails_closed_on_api_error(tmp_path: Path):
     assert code != 0
     assert "title=Cannot list changed files" in stdout
     assert outputs == []
+
+
+@requires_gh_sim
+def test_detect_script_refuses_a_response_at_the_3000_file_cap(tmp_path: Path):
+    files = [{"filename": f"src/f{i}.py"} for i in range(3000)]
+    code, stdout, outputs = run_detect(tmp_path, files)
+    assert code != 0
+    assert "title=Cannot verify changed files" in stdout
+    assert outputs == []
+
+
+@requires_gh_sim
+def test_detect_script_flags_workflow_file_inside_a_capped_response(tmp_path: Path):
+    files = [{"filename": f"src/f{i}.py"} for i in range(2999)]
+    files.append({"filename": ".github/workflows/ci.yml"})
+    code, _, outputs = run_detect(tmp_path, files)
+    assert code == 0
+    assert outputs == ["workflows=true"]
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        'gh api --method POST "repos/$REPO/pulls/$PR_NUMBER/files"',
+        'gh api -X PATCH "repos/$REPO/pulls/$PR_NUMBER/files"',
+        'gh api "repos/$REPO/pulls/$PR_NUMBER/files" -f body=x',
+        'gh api "repos/$REPO/pulls/$PR_NUMBER/files" --input x.json',
+        'gh pr merge "$PR_NUMBER" --auto',
+    ],
+)
+def test_file_listing_exemption_rejects_write_requests(run: str):
+    step = {"id": "files", "run": run, "env": {"GH_TOKEN": "${{ github.token }}"}}
+    assert not is_file_listing_step(step)
+    assert bare_github_token_steps([step]) == ["None"]
 
 
 def test_fetch_metadata_is_sha_pinned():

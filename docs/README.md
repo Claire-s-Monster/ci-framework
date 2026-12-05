@@ -46,6 +46,7 @@
 - **[Label Sync](label-sync.md)** - Create the labels Dependabot and the lock refresh apply
 - **[Dependabot Auto-Merge](dependabot-auto-merge.md)** - Reusable workflow that approves and auto-merges Dependabot PRs
 - **[Oracle Guard](oracle-guard.md)** - Reusable workflow and adoption standard that protect an oracle catalogue of acceptance-test expected values
+- **[Branch Policy](branch-policy.md)** - Which branches may open a PR into main, and why fork PRs are rejected
 
 ---
 

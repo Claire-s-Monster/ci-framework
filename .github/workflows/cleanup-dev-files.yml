@@ -112,7 +112,7 @@ jobs:
         # Remote form: this is also a workflow_call workflow, so `./` would
         # resolve against the CALLER's checkout (#262).
         id: token-preflight
-        uses: Claire-s-Monster/ci-framework/.github/actions/verify-ci-bot-token@v5.4.0  # x-release-please-version
+        uses: Claire-s-Monster/ci-framework/.github/actions/verify-ci-bot-token@v5.5.0  # x-release-please-version
         with:
           token: ${{ secrets.CI_BOT_TOKEN }}
           check-code-scanning: 'false'
@@ -218,7 +218,7 @@ jobs:
 
       - name: Setup GPG for signing
         if: steps.branch-check.outputs.exists == 'true'
-        uses: Claire-s-Monster/ci-framework/.github/actions/gpg-signing-setup@v5.4.0  # x-release-please-version
+        uses: Claire-s-Monster/ci-framework/.github/actions/gpg-signing-setup@v5.5.0  # x-release-please-version
         with:
           gpg-private-key: ${{ secrets.CI_BOT_GPG_KEY }}
           gpg-key-id: ${{ secrets.CI_BOT_GPG_KEY_ID }}

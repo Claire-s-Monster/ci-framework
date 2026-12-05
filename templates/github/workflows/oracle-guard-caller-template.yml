@@ -35,7 +35,7 @@ jobs:
     permissions:
       contents: read  # fetch the pull request's objects
       checks: read  # read the approver App's check-runs
-    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-oracle-guard.yml@v5.4.0  # x-release-please-version
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-oracle-guard.yml@v5.5.0  # x-release-please-version
     with:
       oracle-path: tests/acceptance/oracle/
       manifest-path: tests/acceptance/oracle/MANIFEST.sha256

@@ -334,9 +334,17 @@ to the protected base branches is not.
    deployment-branch rule passes; a PR-added workflow cannot enter the
    environment.
 3. The environment secret takes precedence over a same-named secret the caller
-   passes, so the caller's `secrets:` mapping can stay as it is.
-4. Each run adds a deployment entry to the PR.
-5. The org "Require workflows" ruleset mode runs on the PR merge ref, which a
+   passes, but only inside the guard job. Delete any same-named repository or
+   organization Actions secrets and drop the caller's `secrets:` mapping for
+   them: otherwise a same-repository `pull_request` workflow can still read
+   those secrets directly and mint the guard App token.
+4. Do not define `ORACLE_GUARD_APPROVER_APP_ID` as an environment variable in
+   this environment. The job runs in the environment, so an environment
+   variable of that name would override the repository variable and change
+   which App the approver checks accept. Set the approver ID through the
+   repository variable or the `approver-app-id` input only.
+5. Each run adds a deployment entry to the PR.
+6. The org "Require workflows" ruleset mode runs on the PR merge ref, which a
    branch-restricted environment rejects. Leave `secrets-environment` empty in
    that mode.
 

@@ -17,6 +17,7 @@ it can observe an injected `exit 0`, so no test can pass vacuously.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -394,6 +395,46 @@ def test_step_conditions():
         step(MANIFEST_STEP)["env"]["CANDIDATE_SHA"],
         "${{ steps.scope.outputs.candidate }}",
     )
+
+
+def continue_on_error_offenders(job_def: dict) -> list[str]:
+    """Job/steps whose `continue-on-error` is anything but absent or literal false.
+
+    Any string, including a `${{ }}` expression or the text "false", counts: a
+    failing gate must never be able to turn green.
+    """
+    found = []
+    if job_def.get("continue-on-error", False) is not False:
+        found.append("job")
+    for index, entry in enumerate(job_def.get("steps", [])):
+        if entry.get("continue-on-error", False) is not False:
+            found.append(str(entry.get("name", f"step[{index}]")))
+    return found
+
+
+def test_continue_on_error_classifier_self_test():
+    base = {"steps": [{"name": "a", "run": "x"}, {"name": "b", "run": "y"}]}
+    assert continue_on_error_offenders(base) == []
+    explicit = {"continue-on-error": False, "steps": [{"continue-on-error": False}]}
+    assert continue_on_error_offenders(explicit) == []
+    for value in (True, "true", "false", "${{ always() }}", "${{ inputs.x }}"):
+        mutated = copy.deepcopy(base)
+        mutated["steps"][1]["continue-on-error"] = value
+        assert continue_on_error_offenders(mutated) == ["b"], value
+        assert continue_on_error_offenders({**base, "continue-on-error": value}) == [
+            "job"
+        ], value
+
+
+def test_no_step_or_job_can_continue_on_error():
+    job_def = job()
+    gating = [FETCH_STEP, SCOPE_STEP, DECISION_STEP, MANIFEST_STEP, APPROVAL_STEP]
+    gating.append(RULES_STEP)
+    assert job_def, "oracle-guard job not found"
+    assert len(steps()) >= len(gating), "step list is shorter than the gating steps"
+    for name in gating:
+        step(name)
+    assert continue_on_error_offenders(job_def) == []
 
 
 def test_rules_step_has_no_github_token_fallback():

@@ -50,7 +50,10 @@ def test_trigger_is_pull_request_not_target() -> None:
     assert "pull_request" in on
     assert "pull_request_target" not in on
     assert on["pull_request"]["branches"] == ["main"]
-    assert {"opened", "synchronize", "reopened"} <= set(on["pull_request"]["types"])
+    # `edited` re-runs the check when a PR is retargeted to main.
+    assert {"opened", "synchronize", "reopened", "edited"} <= set(
+        on["pull_request"]["types"]
+    )
 
 
 def test_permissions_read_only() -> None:

@@ -73,8 +73,10 @@ history (enforced by the ruleset). And it reads the ruleset back through the
 API and fails closed when it can't prove the settings it can see. Bypass
 actors are the one setting it relies on the approver's attestation for.
 
-Only the org required-workflow mode can't be tampered with from a pull
-request. The `pull_request_target` stub is a weaker fallback: it rests on
+Org required workflows are not available for public repositories, so there the
+`pull_request_target` caller stub is the enforcement path. Where an org has
+required workflows (private and internal repositories), they remain an option
+and are the only mode a pull request cannot tamper with. The stub rests on
 code-owner review of the stub, because anyone who can merge a change to the
 stub can disable the guard for later pull requests.
 
@@ -85,7 +87,8 @@ These are carried into the standard as hard rules:
 1. **The PR could rewrite its own workflow.** The workflow ran from the PR's
    merge ref. The gate code and checksum script were checked out from the base,
    but the PR could still rewrite the jobs and pass. Fix: an org ruleset
-   required workflow, or the `pull_request_target` fallback.
+   required workflow (where available), or the `pull_request_target` caller
+   stub.
 2. **The approval record could be forged.** The "approved SHA" was a commit
    status that the workflow wrote itself, so a rewritten workflow could forge
    it. Fix: approval comes only from a check-run whose numeric `app.id` is the
@@ -204,11 +207,14 @@ smudge filter. Oracle file names must not contain a newline.
 
 ## Setup
 
-### 1. Enforcement: org ruleset (preferred, tamper-proof)
+### 1. Enforcement: org ruleset (private and internal repositories)
 
-Create an **organization ruleset** that targets the adopting repositories and
-their default and release branches. Add the rule **Require workflows to pass
-before merging**, pointing at
+Org rulesets with required workflows are not available for public repositories.
+Public repositories use the caller stub in section 1b.
+
+For a private or internal repository, create an **organization ruleset** that
+targets the adopting repositories and their default and release branches. Add
+the rule **Require workflows to pass before merging**, pointing at
 `Claire-s-Monster/ci-framework/.github/workflows/reusable-oracle-guard.yml`
 pinned to a release tag or full commit SHA, never a branch. This is the only
 mode a pull request cannot tamper with: the workflow file comes from
@@ -216,7 +222,8 @@ ci-framework, not from the PR or its base branch.
 
 **Plan availability is unconfirmed.** Org rulesets with required workflows
 depend on the GitHub plan. The org owner must confirm that the plan supports
-them before relying on this path. Until that is confirmed, use the fallback.
+them before relying on this path. Until that is confirmed, use the caller stub
+(section 1b).
 
 If the repos use a merge queue, the required workflow also runs on
 `merge_group`. The approver App must then post its check-runs on the merge
@@ -226,27 +233,78 @@ Note that the org ruleset that *runs* the workflow is fine at org level. The
 rules the guard *verifies* (code-owner review and the pinned approval checks,
 section 4) must sit in a repository ruleset; see the rules-API check.
 
-### 1b. Enforcement: caller stub (weaker fallback)
+### 1b. Enforcement: caller stub (public repositories)
 
-Where org required workflows aren't available, copy
+This is the enforcement path for public repositories, where org required
+workflows aren't available. It also works anywhere else they aren't. Copy
 `templates/github/workflows/oracle-guard-caller-template.yml` to
 `.github/workflows/oracle-guard.yml`. It triggers on `pull_request_target`
 only (read from the base branch). Then add its check,
 `oracle-guard / Oracle Guard`, as a required status check in the ruleset below.
 
-This mode is weaker than the org ruleset. It rests on code-owner review of the
-stub: anyone who can merge a change to the stub can disable the guard for later
-pull requests, and a required check name can be reported by any workflow. Keep
-the stub under CODEOWNERS with no bypass.
+This mode rests on code-owner review of the stub: anyone who can merge a change
+to the stub can disable the guard for later pull requests, and a required check
+name can be reported by any workflow. Keep the stub under CODEOWNERS with no
+bypass. Because a workflow added by a pull request can report the same check
+name (pinning the check to the GitHub Actions app does not stop this, as that
+workflow also runs as Actions), put the whole `/.github/workflows/` directory
+under CODEOWNERS, not just the stub.
 
 The stub deliberately has no `merge_group` trigger: on `merge_group` GitHub
 runs the copy of the stub inside the queued pull request, which that pull
-request can edit. With a merge queue, use the org ruleset mode.
+request can edit. With a merge queue, use the org ruleset mode (private and
+internal repositories only).
 
 Never change the stub to `pull_request`, never add `paths:` or `merge_group`,
 and never add a step that runs code from the checkout. `pull_request_target`
 has access to secrets, which is safe only because nothing from the PR is
 checked out or executed.
+
+#### Allow `pull_request_target` (public repos)
+
+Since 2026-12-02, GitHub blocks `pull_request_target` in public repositories
+that have no explicit Actions event policy
+([default policy](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)).
+A blocked run ends in `startup_failure` after 0s with no jobs. The run
+annotation reads: "GitHub restricts `pull_request_target` on public
+repositories by default. To allow the event trigger, configure an Actions
+policy." Private and internal repositories are unaffected, and an existing
+applicable event policy is not replaced.
+
+Each adopting public repository adds a repository-level **Restrict events**
+workflow-execution policy that allows `pull_request_target` for the oracle
+guard workflow only:
+
+- **UI:** repository Settings > Actions > Policies.
+- **REST** (API version 2026-03-10; see
+  [Actions policies](https://docs.github.com/en/rest/actions/policies)):
+  `GET` and `POST /repos/{owner}/{repo}/actions/policies`, and `GET`, `PUT`
+  and `DELETE /repos/{owner}/{repo}/actions/policies/{policy_id}`. The same
+  endpoints exist under `/orgs/{org}`.
+- **Fields:** rule type `restrict_action_events`, with `allowed_events`
+  including `pull_request_target`. Set enforcement to `active`. `evaluate`
+  only reports what would happen and does not lift the default block, so a
+  trial in `evaluate` mode still ends in `startup_failure`. Scope the policy
+  with `conditions.workflow_path` (include and exclude globs) to
+  `.github/workflows/oracle-guard.yml`.
+
+Scope it to that one workflow path, not all workflows (`~ALL`). Allowing
+`pull_request_target` everywhere widens the attack surface for every other
+workflow in the repository. This page does not give a full JSON body; take it
+from the REST docs above. Schema points (API version 2026-03-10):
+
+- `allowed_events` is an allow-list for the workflows the policy matches:
+  events not listed are blocked for them. List every event the file triggers
+  on. The template triggers only on `pull_request_target`; if you add another
+  trigger (for example `workflow_dispatch`), add it to `allowed_events` too.
+- Repository-level `conditions` accept only `workflow_path`, with both
+  `include` and `exclude` arrays required (use an empty `exclude`). `~ALL`
+  must appear alone in `include`.
+- Update a policy with `PUT .../actions/policies/{policy_id}` (integer id).
+  Listing returns `{total_count, policies}`.
+
+To confirm, re-run the caller workflow on a pull request. It must not end in
+`startup_failure`; it should start and report `oracle-guard / Oracle Guard`.
 
 ### 2. The approver GitHub App
 
@@ -368,7 +426,7 @@ contain:
     (`dismiss_stale_reviews_on_push`)
 - **Require status checks to pass**, listing `oracle-audit` and
   `cross-model-review` with the source set to the approver App (not "any
-  source"), plus the fallback stub's check if you use it.
+  source"), plus the caller stub's check if you use it.
 - **Bypass list: empty.** No roles, teams, apps or deploy keys. A bypass actor
   turns every rule above into a suggestion. The approver tooling enforces this
   (see "Approver obligations"); the guard cannot see the list.
@@ -386,6 +444,7 @@ Every file that configures the gate is owned by the oracle owners:
 /tests/acceptance/oracle/                  @your-org/oracle-owners
 /tests/acceptance/oracle/MANIFEST.sha256   @your-org/oracle-owners
 /.github/workflows/oracle-guard.yml        @your-org/oracle-owners
+/.github/workflows/                        @your-org/oracle-owners
 /.github/CODEOWNERS                        @your-org/oracle-owners
 ```
 

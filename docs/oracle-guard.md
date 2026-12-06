@@ -245,7 +245,10 @@ only (read from the base branch). Then add its check,
 This mode rests on code-owner review of the stub: anyone who can merge a change
 to the stub can disable the guard for later pull requests, and a required check
 name can be reported by any workflow. Keep the stub under CODEOWNERS with no
-bypass.
+bypass. Because a workflow added by a pull request can report the same check
+name (pinning the check to the GitHub Actions app does not stop this, as that
+workflow also runs as Actions), put the whole `/.github/workflows/` directory
+under CODEOWNERS, not just the stub.
 
 The stub deliberately has no `merge_group` trigger: on `merge_group` GitHub
 runs the copy of the stub inside the queued pull request, which that pull
@@ -441,6 +444,7 @@ Every file that configures the gate is owned by the oracle owners:
 /tests/acceptance/oracle/                  @your-org/oracle-owners
 /tests/acceptance/oracle/MANIFEST.sha256   @your-org/oracle-owners
 /.github/workflows/oracle-guard.yml        @your-org/oracle-owners
+/.github/workflows/                        @your-org/oracle-owners
 /.github/CODEOWNERS                        @your-org/oracle-owners
 ```
 

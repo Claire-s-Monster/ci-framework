@@ -359,7 +359,7 @@ can read it:
       bypass list.
 - [ ] Check it in Settings > Rules > Rulesets after any ruleset change (the UI
       shows the list to admins). For org rulesets the same check is made at org
-      level.
+      level by an organization admin.
 
 No App can verify this with the permissions this design grants. It is
 residual trust that the guard does not verify.

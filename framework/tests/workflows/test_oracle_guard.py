@@ -1560,7 +1560,8 @@ def test_rules_pass_when_bypass_actors_are_not_visible(tmp_path: Path, fixtures)
     """GitHub returns bypass_actors only with write access to the ruleset.
 
     The read-only guard token never sees it, so absence must not fail: the
-    approver App's check-run attests "no bypass actors" (docs/oracle-guard.md).
+    repository owner attests the bypass list is empty and the guard does not
+    verify it (docs/oracle-guard.md, "Owner obligations").
     On ad68579 this failed with "Cannot verify bypass actors".
     """
     code, out, _ = run_rules(tmp_path, fixtures)

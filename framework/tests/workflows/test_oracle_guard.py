@@ -537,6 +537,11 @@ def test_doc_covers_the_standard():
         "Bypass actors are attested, not verified, here",
     ):
         assert phrase in text, phrase
+    # The owner, not the approver App, attests the bypass list (#525).
+    assert "#### Owner obligations" in text
+    assert "write-level token" not in text
+    approver_section = text.split("#### Approver obligations", 1)[1].split("####", 1)[0]
+    assert "bypass_actors" not in approver_section
     # The guard no longer claims to verify bypass actors itself.
     assert "Cannot verify bypass actors" not in text
     assert "Cannot verify bypass actors" not in WORKFLOW.read_text(encoding="utf-8")
@@ -1521,7 +1526,10 @@ def gh_calls(tmp_path: Path) -> str:
     return log.read_text(encoding="utf-8") if log.exists() else ""
 
 
-ATTESTED_LINE = "Bypass actors: attested by the approver App check-runs"
+ATTESTED_LINE = (
+    "Bypass actors: not visible to any token in this design; the repository owner "
+    "attests the bypass list is empty, and it is not verified here."
+)
 
 
 def step_summary(tmp_path: Path) -> str:
@@ -1552,7 +1560,8 @@ def test_rules_pass_when_bypass_actors_are_not_visible(tmp_path: Path, fixtures)
     """GitHub returns bypass_actors only with write access to the ruleset.
 
     The read-only guard token never sees it, so absence must not fail: the
-    approver App's check-run attests "no bypass actors" (docs/oracle-guard.md).
+    repository owner attests the bypass list is empty and the guard does not
+    verify it (docs/oracle-guard.md, "Owner obligations").
     On ad68579 this failed with "Cannot verify bypass actors".
     """
     code, out, _ = run_rules(tmp_path, fixtures)

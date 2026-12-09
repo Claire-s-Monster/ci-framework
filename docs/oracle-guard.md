@@ -14,8 +14,8 @@ It has five parts. Each one covers a gap the others leave open:
 
 1. `reusable-oracle-guard.yml`, run from a ref the pull request cannot change.
 2. A dedicated **approver** GitHub App that posts the approval check-runs. Its
-   key lives only with the auditor and reviewer tooling, which must confirm
-   the ruleset has no bypass actors before every approval.
+   key lives only with the auditor and reviewer tooling. The repository owner,
+   not the App, attests the ruleset has no bypass actors.
 3. A separate, read-only **guard** GitHub App that lets the workflow read the
    branch rules and each ruleset's enforcement.
 4. A repository ruleset that requires code-owner review, with no bypass actors.
@@ -54,12 +54,10 @@ change oracle rows and still get a green merge.
 - **Bypass actors are hidden from read-only tokens.** GitHub returns a
   ruleset's `bypass_actors` only to callers with write access to the ruleset
   ([Get a repository ruleset](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)).
-  The guard App must stay read-only (its key is an Actions secret), so the
-  guard cannot see them. The check moves to the approver App, whose key lives
-  outside Actions: its tooling reads each ruleset with write-level access and
-  refuses to approve while any bypass actor exists or any ruleset is not
-  active. An approver check-run on the candidate SHA therefore attests "no
-  bypass actors".
+  Neither the guard nor the approver can see them with Administration: read.
+  A live probe confirmed it: an Administration: read App token got the ruleset
+  with the field omitted (MementoRC/hb-market-connector Actions run
+  47908008132). The repository owner attests that the list is empty.
 - **File names are attacker-controlled.** A path with a newline could inject a
   workflow command into the log. Every path the guard prints has control
   characters replaced with `?` and `%` escaped, so each diagnostic stays one
@@ -71,7 +69,7 @@ approval only from sources no workflow can write: the approver App's
 check-runs (matched by App ID and the exact candidate SHA) and GitHub review
 history (enforced by the ruleset). And it reads the ruleset back through the
 API and fails closed when it can't prove the settings it can see. Bypass
-actors are the one setting it relies on the approver's attestation for.
+actors are the one setting nobody verifies: the repository owner attests them.
 
 Org required workflows are not available for public repositories, so there the
 `pull_request_target` caller stub is the enforcement path. Where an org has
@@ -311,11 +309,11 @@ To confirm, re-run the caller workflow on a pull request. It must not end in
 Create a dedicated GitHub App, owned by the org, for the oracle auditor and the
 cross-model reviewer. Their check-runs are the approval record.
 
-- **Repository permissions:** Checks: read and write. Metadata: read. Plus
-  Administration as needed to read `bypass_actors`, which GitHub returns only
-  with write access to the ruleset, per
-  [GitHub's docs](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset).
-  Nothing else.
+- **Repository permissions:** Administration: read and Checks: write.
+  Metadata: read. Nothing else. Administration: write is deliberately not
+  granted (owner decision, 2026-12-07), so the approver cannot see
+  `bypass_actors`, which GitHub returns only with write access to the ruleset
+  ([docs](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)).
 - **Install it** only on repositories that adopt the standard.
 - The auditor posts `oracle-audit` and the cross-model reviewer posts
   `cross-model-review` (or whatever names you set in `required-check-names`) on
@@ -334,25 +332,37 @@ cross-model reviewer. Their check-runs are the approval record.
 
 #### Approver obligations
 
-The guard cannot see bypass actors, so the external tooling holding the
-approver key MUST, before posting any `success` check-run:
+The external tooling holding the approver key MUST, before posting any
+`success` check-run:
 
 - [ ] List every rule that applies to the base branch
       (`GET /repos/{o}/{r}/rules/branches/{base}`).
 - [ ] Read each ruleset behind them (`GET /repos/{o}/{r}/rulesets/{id}`, and
-      the org endpoint for org rulesets) with the approver App's write-level
-      token.
-- [ ] Refuse to approve if any ruleset's `bypass_actors` is missing, unreadable
-      or non-empty (the approver has write access, so a missing value there is
-      an error).
+      the org endpoint for org rulesets) with the approver App's
+      Administration: read token, because the rules endpoint does not return
+      `enforcement`.
 - [ ] Refuse to approve if any of those rulesets has `enforcement` other than
       `active`.
 - [ ] Post the check-run with `head_sha` set to the exact candidate SHA, and
       only after the checks above passed for that SHA.
 
-A `success` check-run from the approver App is the guard's only evidence that
-there are no bypass actors. Tooling that skips these steps silently removes
-that protection.
+A `success` check-run from the approver App attests the rules and enforcement
+it read at that SHA. It is NOT evidence about bypass actors. Tooling that
+skips these steps silently removes that protection.
+
+#### Owner obligations
+
+The repository owner holds the bypass-list duty, because no App in this design
+can read it:
+
+- [ ] Keep every ruleset that applies to the protected branches with an empty
+      bypass list.
+- [ ] Check it in Settings > Rules > Rulesets after any ruleset change (the UI
+      shows the list to admins). For org rulesets the same check is made at org
+      level by an organization admin.
+
+No App can verify this with the permissions this design grants. It is
+residual trust that the guard does not verify.
 
 ### 3. The guard GitHub App (read-only)
 
@@ -367,7 +377,7 @@ guard App:
   Assume a PR author can read them; the App must therefore be read-only.
   Giving it write access to see `bypass_actors` would hand a PR author a token
   that can edit or delete the very rulesets the guard checks. That is why the
-  bypass check lives with the approver App instead.
+  bypass list is attested by the repository owner instead.
 - It must not be the approver App. The guard looks up the guard App's ID from
   the minted token (`GET /apps/{slug}`) and fails with "Guard App is the
   approver App" if it equals `approver-app-id`.
@@ -428,8 +438,9 @@ contain:
   `cross-model-review` with the source set to the approver App (not "any
   source"), plus the caller stub's check if you use it.
 - **Bypass list: empty.** No roles, teams, apps or deploy keys. A bypass actor
-  turns every rule above into a suggestion. The approver tooling enforces this
-  (see "Approver obligations"); the guard cannot see the list.
+  turns every rule above into a suggestion. The repository owner attests this
+  (see "Owner obligations"); neither the guard nor the approver can see the
+  list.
 
 Use rulesets, not classic branch protection. Classic protection needs admin to
 read, so the guard can't verify it. Org rulesets may add the same rules on top,
@@ -472,12 +483,13 @@ is not the approver App. It then calls
 **Bypass actors are attested, not verified, here.** GitHub returns
 `bypass_actors` only to callers with write access to the ruleset
 ([docs](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)),
-so the read-only guard token normally doesn't see it. The guard handles
+so the read-only guard token normally doesn't see it. The approver App
+(Administration: read) doesn't see it either. The guard handles
 `bypass_actors` in four cases:
 
 - **Absent or `null`**: accepted as not visible to a read-only token. The
-  "no bypass actors" guarantee comes from the approver App's check-run (see
-  "Approver obligations"). The step summary says so on every run.
+  "no bypass actors" guarantee comes from the repository owner, not from any
+  check-run (see "Owner obligations"). The step summary says so on every run.
 - **Empty array**: pass.
 - **Non-empty array**: fail with "Ruleset has bypass actors".
 - **Any other type**: fail with "Cannot parse ruleset" (unparseable).
@@ -527,6 +539,8 @@ repositories with a stubbed `gh`.
   group head SHA, because the guard checks the candidate SHA it runs on.
 - Org-required workflows on fork PRs may not receive secrets. In that case a
   fork PR that changes the oracle fails closed at the rules check.
-- The approver tooling's bypass and enforcement checks (see "Approver
-  obligations") live outside this repository and must be implemented before
-  adoption; the guard cannot detect tooling that skips them.
+- Resolved (#525): the approver tooling no longer checks bypass actors. The
+  repository owner attests the bypass list is empty (see "Owner obligations").
+  The approver's rules-list, enforcement and `head_sha` checks live outside
+  this repository and must be implemented before adoption; the guard cannot
+  detect tooling that skips them.

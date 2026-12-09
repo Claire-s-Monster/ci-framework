@@ -37,10 +37,10 @@ name: Oracle Guard (Reusable)
 #     if that App is the approver App.
 #   - Every unknown is a failure: a missing approver App ID, an unreadable API,
 #     a bad API page or ruleset. Only repository rulesets with enforcement
-#     "active" count. Bypass actors are attested by the approver App's
-#     check-run, not verified here: GitHub returns bypass_actors only to callers
-#     with write access to the ruleset, and the guard App is read-only. Any
-#     bypass actor the guard can see still fails the job.
+#     "active" count. Bypass actors are attested by the repository owner,
+#     not verified here: GitHub returns bypass_actors only to callers with write
+#     access to the ruleset, and neither the guard App nor the approver App has
+#     it. Any bypass actor the guard can see still fails the job.
 #   - The guard App secrets and the minted token reach only steps that run in
 #     runner.temp and never read the checkout.
 
@@ -514,10 +514,10 @@ jobs:
       # Every page of the rules response must be a JSON array.
       # Bypass actors: GitHub returns bypass_actors only to callers with write
       # access to the ruleset, and this token is read-only on purpose, so an
-      # absent bypass_actors is expected. The approver App's tooling, which can
-      # read them, refuses to approve while any bypass actor exists, so its
-      # check-run (app.id + candidate SHA) attests "no bypass actors". If
-      # bypass_actors IS visible here, it must be an empty array.
+      # absent bypass_actors is expected. The approver App is read-only on
+      # Administration too, so it cannot see them either: the repository owner
+      # attests the bypass list is empty (docs/oracle-guard.md, "Owner
+      # obligations"). If bypass_actors IS visible here, it must be an empty array.
       - name: Verify branch rules (fail closed)
         if: ${{ !cancelled() && steps.scope.outputs.changed == 'true' }}
         working-directory: ${{ runner.temp }}
@@ -616,7 +616,7 @@ jobs:
             jq --arg id "$id" '. + {($id): true}' "$active_file" > "$active_file.new"
             mv "$active_file.new" "$active_file"
           done <<< "$refs"
-          echo "- Bypass actors: attested by the approver App check-runs (app.id $APPROVER_APP_ID on the candidate SHA), not verified here. The read-only guard token cannot see \`bypass_actors\`; any it can see must be empty." >> "$GITHUB_STEP_SUMMARY"
+          echo "- Bypass actors: not visible to any token in this design; the repository owner attests the bypass list is empty, and it is not verified here. Any \`bypass_actors\` the guard can see must be empty." >> "$GITHUB_STEP_SUMMARY"
           good_pr=$(jq -r --slurpfile active "$active_file" '[.[] | select(.type == "pull_request") | select(.parameters.require_code_owner_review == true and .parameters.require_last_push_approval == true and .parameters.dismiss_stale_reviews_on_push == true) | select($active[0][.ruleset_id | tostring] == true)] | length' "$rules_file")
           if [ "$good_pr" -eq 0 ]; then
             echo "::error title=Code-owner review not enforced::$branch has no pull_request rule with require_code_owner_review, require_last_push_approval and dismiss_stale_reviews_on_push all true in an active repository ruleset without visible bypass actors."

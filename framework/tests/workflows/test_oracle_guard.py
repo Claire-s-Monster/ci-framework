@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import cast
 
 import pytest
 import yaml
@@ -517,6 +518,9 @@ def test_doc_covers_the_standard():
         "require_code_owner_review",
         "require_last_push_approval",
         "dismiss_stale_reviews_on_push",
+        "required_approving_review_count",
+        "Required approvals: at least 1",
+        "#540",
         "Bypass list: empty",
         "Administration: read",
         "/.github/CODEOWNERS",
@@ -1458,6 +1462,7 @@ GOOD_FLAGS = {
     "require_code_owner_review": True,
     "require_last_push_approval": True,
     "dismiss_stale_reviews_on_push": True,
+    "required_approving_review_count": 1,
 }
 RULES_ENDPOINT = "repos/o/r/rules/branches/main"
 
@@ -1551,6 +1556,40 @@ def test_rules_pass_for_a_compliant_repository_ruleset(tmp_path: Path):
 
 
 @requires_jq
+def test_rules_pass_with_one_required_approval(tmp_path: Path):
+    """#540: required_approving_review_count == 1 satisfies the rules check."""
+    flags = {"required_approving_review_count": 1}
+    code, out, _ = run_rules(tmp_path, rules_fixtures(flags=flags))
+    assert code == 0, out
+
+
+@requires_jq
+def test_rules_fail_with_zero_required_approvals(tmp_path: Path):
+    """#540: count 0 with all three booleans true must fail.
+
+    GitHub let a sole-code-owner author merge with zero approvals (rule suite
+    5671195839, hb-market-connector #401).
+    """
+    flags = {"required_approving_review_count": 0}
+    code, out, _ = run_rules(tmp_path, rules_fixtures(flags=flags))
+    assert code != 0, out
+    assert "title=Code-owner review not enforced" in out
+    assert "required_approving_review_count" in out
+
+
+@requires_jq
+def test_rules_fail_when_the_approval_count_is_missing(tmp_path: Path):
+    """#540: a missing count is treated as 0."""
+    fixtures = rules_fixtures()
+    rules = cast("list[dict[str, dict[str, object]]]", fixtures[RULES_ENDPOINT])
+    for rule in rules:
+        rule["parameters"].pop("required_approving_review_count", None)
+    code, out, _ = run_rules(tmp_path, fixtures)
+    assert code != 0, out
+    assert "title=Code-owner review not enforced" in out
+
+
+@requires_jq
 @pytest.mark.parametrize(
     "fixtures",
     [rules_fixtures(hide_bypass=True), rules_fixtures(bypass=None)],
@@ -1636,6 +1675,11 @@ def test_rules_do_not_count_org_rulesets(tmp_path: Path):
         ),
         (
             rules_fixtures(flags={"require_code_owner_review": False}),
+            "Code-owner review not enforced",
+        ),
+        # #540: zero required approvals let a sole-code-owner author merge alone.
+        (
+            rules_fixtures(flags={"required_approving_review_count": 0}),
             "Code-owner review not enforced",
         ),
         (rules_fixtures(integration=15368), "Check not pinned to App"),

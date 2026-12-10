@@ -1590,6 +1590,17 @@ def test_rules_fail_when_the_approval_count_is_missing(tmp_path: Path):
 
 
 @requires_jq
+@pytest.mark.parametrize("count", ["0", "1", True, [], None], ids=repr)
+def test_rules_fail_when_the_approval_count_is_not_a_number(tmp_path: Path, count):
+    """#540: jq orders strings, booleans-as-true and arrays above numbers, so a
+    non-numeric count must not satisfy ``>= 1``."""
+    flags = {"required_approving_review_count": count}
+    code, out, _ = run_rules(tmp_path, rules_fixtures(flags=flags))
+    assert code != 0, out
+    assert "title=Code-owner review not enforced" in out
+
+
+@requires_jq
 @pytest.mark.parametrize(
     "fixtures",
     [rules_fixtures(hide_bypass=True), rules_fixtures(bypass=None)],

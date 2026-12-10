@@ -505,8 +505,8 @@ jobs:
       # secret, readable by any same-repository pull request.
       # Passes only if, on the base branch:
       #   - a pull_request rule has require_code_owner_review,
-      #     require_last_push_approval and dismiss_stale_reviews_on_push all true,
-      #     in an active repository ruleset; and
+      #     require_last_push_approval and dismiss_stale_reviews_on_push all true
+      #     and required_approving_review_count >= 1, in an active repository ruleset; and
       #   - every required check name is a required status check pinned to the
       #     approver App's ID, in an active repository ruleset.
       # A ruleset counts only if its own enforcement reads "active": the rules
@@ -617,9 +617,9 @@ jobs:
             mv "$active_file.new" "$active_file"
           done <<< "$refs"
           echo "- Bypass actors: not visible to any token in this design; the repository owner attests the bypass list is empty, and it is not verified here. Any \`bypass_actors\` the guard can see must be empty." >> "$GITHUB_STEP_SUMMARY"
-          good_pr=$(jq -r --slurpfile active "$active_file" '[.[] | select(.type == "pull_request") | select(.parameters.require_code_owner_review == true and .parameters.require_last_push_approval == true and .parameters.dismiss_stale_reviews_on_push == true) | select($active[0][.ruleset_id | tostring] == true)] | length' "$rules_file")
+          good_pr=$(jq -r --slurpfile active "$active_file" '[.[] | select(.type == "pull_request") | select(.parameters.require_code_owner_review == true and .parameters.require_last_push_approval == true and .parameters.dismiss_stale_reviews_on_push == true and ((.parameters.required_approving_review_count | type) == "number" and .parameters.required_approving_review_count >= 1)) | select($active[0][.ruleset_id | tostring] == true)] | length' "$rules_file")
           if [ "$good_pr" -eq 0 ]; then
-            echo "::error title=Code-owner review not enforced::$branch has no pull_request rule with require_code_owner_review, require_last_push_approval and dismiss_stale_reviews_on_push all true in an active repository ruleset without visible bypass actors."
+            echo "::error title=Code-owner review not enforced::$branch has no pull_request rule with require_code_owner_review, require_last_push_approval and dismiss_stale_reviews_on_push all true and required_approving_review_count >= 1 in an active repository ruleset without visible bypass actors."
             bad=1
           fi
           IFS=',' read -r -a raw_names <<< "$REQUIRED_CHECK_NAMES"

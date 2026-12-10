@@ -434,6 +434,13 @@ contain:
     (`require_last_push_approval`)
   - Dismiss stale pull request approvals when new commits are pushed
     (`dismiss_stale_reviews_on_push`)
+  - Required approvals: at least 1 (`required_approving_review_count`)
+
+  GitHub never counts the PR author's own approval, so a code owner who
+  authored a PR cannot satisfy the review. Oracle-path PRs therefore need an
+  author other than the sole code owner (for example the CIFrameworkBot
+  identity), with the code owner approving. With the count at 0, GitHub let a
+  sole-code-owner author merge with zero approvals (#540).
 - **Require status checks to pass**, listing `oracle-audit` and
   `cross-model-review` with the source set to the approver App (not "any
   source"), plus the caller stub's check if you use it.
@@ -472,7 +479,9 @@ is not the approver App. It then calls
 - the response is one or more pages, each a JSON array (a null or non-array
   page fails instead of being dropped);
 - a `pull_request` rule has `require_code_owner_review`,
-  `require_last_push_approval` and `dismiss_stale_reviews_on_push` all `true`;
+  `require_last_push_approval` and `dismiss_stale_reviews_on_push` all `true`,
+  and `required_approving_review_count` of at least 1 (a missing value counts
+  as 0 and fails; #540);
 - each required check name appears in a `required_status_checks` rule with
   `integration_id` equal to `approver-app-id`;
 - the ruleset supplying each of those rules is a **repository** ruleset with

@@ -72,7 +72,9 @@ API and fails closed when it can't prove the settings it can see. Bypass
 actors are the one setting nobody verifies: the repository owner attests them.
 
 Org required workflows are not available for public repositories, so there the
-`pull_request_target` caller stub is the enforcement path. Where an org has
+`pull_request_target` caller stub is the enforcement path, and the only one. The
+caller never checks out or runs PR code. It needs a repository Actions event
+policy (see "Allow pull_request_target (public repos)"). Where an org has
 required workflows (private and internal repositories), they remain an option
 and are the only mode a pull request cannot tamper with. The stub rests on
 code-owner review of the stub, because anyone who can merge a change to the
@@ -273,28 +275,52 @@ Each adopting public repository adds a repository-level **Restrict events**
 workflow-execution policy that allows `pull_request_target` for the oracle
 guard workflow only:
 
-- **UI:** repository Settings > Actions > Policies.
-- **REST** (API version 2026-03-10; see
-  [Actions policies](https://docs.github.com/en/rest/actions/policies)):
-  `GET` and `POST /repos/{owner}/{repo}/actions/policies`, and `GET`, `PUT`
-  and `DELETE /repos/{owner}/{repo}/actions/policies/{policy_id}`. The same
-  endpoints exist under `/orgs/{org}`.
-- **Fields:** rule type `restrict_action_events`, with `allowed_events`
-  including `pull_request_target`. Set enforcement to `active`. `evaluate`
-  only reports what would happen and does not lift the default block, so a
-  trial in `evaluate` mode still ends in `startup_failure`. Scope the policy
-  with `conditions.workflow_path` (include and exclude globs) to
-  `.github/workflows/oracle-guard.yml`.
+- **UI:** repository Settings > Actions (left sidebar) > Policies. Create a
+  policy with a Restrict events protection, target the workflow
+  `.github/workflows/oracle-guard.yml`, and set enforcement to Active.
+- **REST** (see [Actions policies](https://docs.github.com/en/rest/actions/policies)
+  and [controlling workflow execution](https://docs.github.com/en/actions/how-tos/administer/control-workflow-execution)):
+  `POST /repos/{owner}/{repo}/actions/policies` (org equivalent
+  `POST /orgs/{org}/actions/policies`), with headers
+  `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2026-03-10`
+  and a Bearer token. Also `GET` on the same path, and `GET`, `PUT` and
+  `DELETE /repos/{owner}/{repo}/actions/policies/{policy_id}`. Body:
+
+  ```json
+  {
+    "name": "Allow pull_request_target for oracle-guard",
+    "enforcement": "active",
+    "conditions": {
+      "workflow_path": {
+        "include": [".github/workflows/oracle-guard.yml"],
+        "exclude": []
+      }
+    },
+    "rules": [
+      {
+        "type": "restrict_action_events",
+        "parameters": {
+          "allowed_events": ["pull_request_target"]
+        }
+      }
+    ]
+  }
+  ```
+
+  `allowed_events` is an allow-list for the workflows the policy matches: events
+  not listed are blocked for them. List every event the file triggers on; the
+  template has one trigger, `pull_request_target`.
 
 Scope it to that one workflow path, not all workflows (`~ALL`). Allowing
 `pull_request_target` everywhere widens the attack surface for every other
-workflow in the repository. This page does not give a full JSON body; take it
-from the REST docs above. Schema points (API version 2026-03-10):
+workflow in the repository. Schema points (API version 2026-03-10):
 
-- `allowed_events` is an allow-list for the workflows the policy matches:
-  events not listed are blocked for them. List every event the file triggers
-  on. The template triggers only on `pull_request_target`; if you add another
-  trigger (for example `workflow_dispatch`), add it to `allowed_events` too.
+- Set enforcement to `active`. `evaluate` only reports what would happen and
+  does not lift the default block, so a trial in `evaluate` mode still ends in
+  `startup_failure`. Scope the policy with `conditions.workflow_path` (include
+  and exclude globs) to `.github/workflows/oracle-guard.yml`.
+- If you add another trigger to the stub (for example `workflow_dispatch`),
+  add it to `allowed_events` too.
 - Repository-level `conditions` accept only `workflow_path`, with both
   `include` and `exclude` arrays required (use an empty `exclude`). `~ALL`
   must appear alone in `include`.
@@ -303,6 +329,18 @@ from the REST docs above. Schema points (API version 2026-03-10):
 
 To confirm, re-run the caller workflow on a pull request. It must not end in
 `startup_failure`; it should start and report `oracle-guard / Oracle Guard`.
+
+Not yet verified:
+
+- The token permission the policies endpoint needs is not documented. Repo
+  admin is the likely requirement, untested.
+- Whether `workflow_path` matches the caller file only or also the called
+  reusable workflow.
+- The body above is assembled from the documented schema, not copied from a
+  doc example.
+
+These will be confirmed when the first adopter (roth_planner) creates the
+policy and re-runs the caller.
 
 ### 2. The approver GitHub App
 

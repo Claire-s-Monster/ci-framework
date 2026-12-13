@@ -282,8 +282,8 @@ guard workflow only:
   and [controlling workflow execution](https://docs.github.com/en/actions/how-tos/administer/control-workflow-execution)):
   `POST /repos/{owner}/{repo}/actions/policies` (org equivalent
   `POST /orgs/{org}/actions/policies`), with headers
-  `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2026-03-10`
-  and a Bearer token. Also `GET` on the same path, and `GET`, `PUT` and
+  `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2026-03-10`,
+  `Content-Type: application/json` and a Bearer token. Also `GET` on the same path, and `GET`, `PUT` and
   `DELETE /repos/{owner}/{repo}/actions/policies/{policy_id}`. Body:
 
   ```json

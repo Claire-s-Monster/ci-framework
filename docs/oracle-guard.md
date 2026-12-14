@@ -203,6 +203,25 @@ The guard hashes committed git blobs, so the manifest must too. Hashing the
 checkout instead (`xargs -0 sha256sum`) breaks under CRLF conversion or any
 smudge filter. Oracle file names must not contain a newline.
 
+#### Manifest format accepted by the guard
+
+Each line is `<sha256>` plus two spaces (or a space and `*`) plus the path. The
+hash is lowercase hex. Line order does not matter, the final newline is
+optional, CR is stripped and blank lines are skipped. A duplicate path is
+rejected. Paths are repository-relative, start with the oracle path exactly,
+and are not normalised, so `./tests/...` fails.
+
+Every committed file under the oracle path except the manifest must be listed
+and must be a regular file (mode 100644 or 100755). Gitlinks and symlinks are
+rejected, and so is an entry with no matching file. Hashes come from the
+committed blobs on the merge candidate (`git cat-file blob`, not `sha256sum -c`),
+so generate the manifest from staged or committed content, as the recipe does.
+
+A generator such as market-connector's `tests/acceptance/oracle/tools/manifest.py`
+writes a compatible manifest. It skips gitlinks silently, while the guard rejects
+any non-regular file under the oracle path. Keep submodules out of the oracle
+directory; the mismatch fails closed, not open.
+
 ## Setup
 
 ### 1. Enforcement: org ruleset (private and internal repositories)

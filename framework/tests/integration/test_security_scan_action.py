@@ -194,32 +194,10 @@ def safe_function():
         # Verify mock was called
         assert mock_run.called
 
-    @patch("subprocess.run")
-    def test_grype_integration(self, mock_run, temp_project):
-        """Test grype integration and vulnerability detection."""
-        mock_process = MockProcess(returncode=0, stdout="", stderr="")
-        mock_run.return_value = mock_process
-
-        reports_dir = temp_project / "security-reports"
-        reports_dir.mkdir()
-
-        cmd = [
-            "pixi",
-            "exec",
-            "-s",
-            "grype",
-            "grype",
-            f"sbom:{reports_dir / 'sbom.syft.json'}",
-            "-o",
-            "json",
-            "--file",
-            str(reports_dir / "grype-results.json"),
-        ]
-
-        # Simulate execution
-        subprocess.run(cmd, capture_output=True, text=True)
-
-        assert mock_run.called
+    # Grype/syft command construction is asserted against the real action.yml
+    # source in test_wired_action_inputs.py::TestSecurityScanGrype; the former
+    # test_grype_integration built the command itself and only checked its own
+    # mock was called.
 
     @patch("subprocess.run")
     def test_pip_audit_integration(self, mock_run, temp_project):

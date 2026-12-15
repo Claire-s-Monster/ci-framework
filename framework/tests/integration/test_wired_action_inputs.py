@@ -643,18 +643,26 @@ class TestSecurityScanGrype:
         helper = _extract(source, "def _escape_annotation", "class SecurityScanner")
         snippet = _extract(source, "def run_grype(self)", "def run_pip_audit(self)")
         calls: list[list[str]] = []
-        behaviour: dict[str, Any] = {"syft_rc": 0, "grype_rc": 0, "grype_json": None}
+        behaviour: dict[str, Any] = {
+            "syft_rc": 0,
+            "grype_rc": 0,
+            "grype_json": None,
+            # Output files are written independent of the exit code, so a
+            # nonzero rc that still leaves a file behind is exercised.
+            "syft_writes": True,
+            "grype_writes": True,
+        }
 
         def fake_run(cmd, **kwargs):
             calls.append(cmd)
             if "syft" in cmd[3:5]:
                 out = Path(cmd[cmd.index("-o") + 1].split("=", 1)[1])
-                if behaviour["syft_rc"] == 0:
+                if behaviour["syft_writes"]:
                     out.write_text("{}")
                 return types.SimpleNamespace(
                     returncode=behaviour["syft_rc"], stdout="", stderr="syft boom"
                 )
-            if behaviour["grype_rc"] == 0 and behaviour["grype_json"] is not None:
+            if behaviour["grype_writes"] and behaviour["grype_json"] is not None:
                 Path(cmd[cmd.index("--file") + 1]).write_text(
                     json.dumps(behaviour["grype_json"])
                 )
@@ -711,6 +719,42 @@ class TestSecurityScanGrype:
         assert "grype boom" in result["error"]
         assert "--fail-on" not in calls[1]
 
+    def test_grype_nonzero_rc_with_output_present_still_fails(self, harness):
+        fn, stub, _calls, behaviour, tmp_path = harness
+        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        behaviour["grype_rc"] = 2
+        behaviour["grype_json"] = {"matches": []}  # file IS written despite rc 2
+
+        result = fn(stub)
+
+        assert result["success"] is False
+        assert stub.failed_tools == ["grype"]
+        assert stub.tools_executed == []
+
+    def test_syft_nonzero_rc_with_output_present_still_fails(self, harness):
+        fn, stub, calls, behaviour, tmp_path = harness
+        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        behaviour["syft_rc"] = 1  # sbom IS written despite rc 1
+
+        result = fn(stub)
+
+        assert result["success"] is False
+        assert stub.failed_tools == ["grype"]
+        assert len(calls) == 1
+
+    def test_stale_reports_do_not_pass_as_fresh(self, harness):
+        fn, stub, _calls, behaviour, tmp_path = harness
+        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        (stub.reports_dir / "sbom.syft.json").write_text("{}")
+        (stub.reports_dir / "grype-results.json").write_text('{"matches": []}')
+        behaviour["syft_writes"] = False  # rc 0 but syft wrote nothing
+
+        result = fn(stub)
+
+        assert result["success"] is False
+        assert stub.failed_tools == ["grype"]
+        assert "sbom missing" in result["error"]
+
     def test_missing_output_file_marks_failed(self, harness):
         fn, stub, _calls, _behaviour, tmp_path = harness
         (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
@@ -755,6 +799,15 @@ class TestSecurityScanGrype:
         assert by_id["CVE-2024-0001"]["package"] == "libfoo"
         assert by_id["CVE-2024-0002"]["severity"] == "low"
         assert "--config" not in calls[1]
+        assert result["sbom_file"] == str(stub.reports_dir / "sbom.syft.json")
+        # The exact commands the action issues (moved here from a test that
+        # only asserted against its own locally built command).
+        sbom = str(stub.reports_dir / "sbom.syft.json")
+        assert calls[0][:5] == ["pixi", "exec", "-s", "syft", "syft"]
+        assert calls[1] == [
+            "pixi", "exec", "-s", "grype", "grype", f"sbom:{sbom}",
+            "-o", "json", "--file", str(stub.reports_dir / "grype-results.json"),
+        ]  # fmt: skip
 
     def test_grype_yaml_passed_when_present(self, harness):
         fn, stub, calls, behaviour, tmp_path = harness
@@ -772,9 +825,7 @@ class TestSecurityScanGrype:
         snippet = _extract(source, 'ENABLE_SAFETY="', "# config-file must point")
         snippet = re.sub(r"\$\{\{ inputs\.enable-safety \}\}", value, snippet)
 
-        result = subprocess.run(
-            ["bash", "-c", snippet], capture_output=True, text=True
-        )
+        result = subprocess.run(["bash", "-c", snippet], capture_output=True, text=True)
 
         warned = (
             "::warning::enable-safety is deprecated and ignored; "

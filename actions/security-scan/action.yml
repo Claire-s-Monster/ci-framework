@@ -459,6 +459,11 @@ runs:
                     )
 
                 try:
+                    # A reused reports dir may hold outputs from an earlier run;
+                    # drop them so "file exists" below proves THIS run wrote it.
+                    for stale in (sbom_file, output_file):
+                        stale.unlink(missing_ok=True)
+
                     timeout = self.config["timeout_per_tool"]
                     syft_cmd = [
                         "pixi", "exec", "-s", "syft", "syft", "scan",
@@ -525,7 +530,12 @@ runs:
                         })
 
                     self.tools_executed.append("grype")
-                    return {"success": True, "data": data, "findings": findings}
+                    return {
+                        "success": True,
+                        "data": data,
+                        "findings": findings,
+                        "sbom_file": str(sbom_file),
+                    }
 
                 except subprocess.TimeoutExpired:
                     return fail("Timeout")
@@ -832,6 +842,7 @@ runs:
                     "failed_tools": self.failed_tools,
                     "failure_reason": failure_reason,
                     "sarif_file": sarif_file,
+                    "sbom_file": self.results.get("grype", {}).get("sbom_file", ""),
                     "reports_path": str(self.reports_dir)
                 }
 

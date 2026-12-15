@@ -73,6 +73,7 @@ class TestSecurityScanAction:
         tool_inputs = [
             "enable-bandit",
             "enable-safety",
+            "enable-grype",
             "enable-pip-audit",
             "enable-semgrep",
             "enable-trivy",
@@ -88,8 +89,12 @@ class TestSecurityScanAction:
         """Test default tool enablement configuration."""
         # Essential tools should be enabled by default
         assert action_config["inputs"]["enable-bandit"]["default"] == "true"
-        assert action_config["inputs"]["enable-safety"]["default"] == "true"
+        assert action_config["inputs"]["enable-grype"]["default"] == "true"
         assert action_config["inputs"]["enable-pip-audit"]["default"] == "true"
+
+        # enable-safety is kept for backward compatibility but is ignored
+        safety_input = action_config["inputs"]["enable-safety"]
+        assert "deprecated" in safety_input["description"].lower()
 
         # Advanced tools should be disabled by default
         assert action_config["inputs"]["enable-semgrep"]["default"] == "false"
@@ -122,7 +127,7 @@ dependencies = ["requests>=2.0.0"]
 
 [tool.pixi.dependencies]
 bandit = "*"
-safety = "*"
+grype = "*"
 pip-audit = "*"
 """
             (project_path / "pyproject.toml").write_text(pyproject_content)
@@ -189,39 +194,10 @@ def safe_function():
         # Verify mock was called
         assert mock_run.called
 
-    @patch("subprocess.run")
-    def test_safety_integration(self, mock_run, temp_project):
-        """Test safety integration and vulnerability detection."""
-        # Mock safety output with vulnerability
-        safety_output = [
-            {
-                "package": "requests",
-                "installed": "2.0.0",
-                "vulnerability": {"id": 25853, "specs": ["<2.20.0"], "v": "<2.20.0"},
-            }
-        ]
-
-        mock_process = MockProcess(
-            returncode=1, stdout=json.dumps(safety_output), stderr=""
-        )
-        mock_run.return_value = mock_process
-
-        # Test safety command
-        reports_dir = temp_project / "security-reports"
-        reports_dir.mkdir()
-
-        cmd = [
-            "safety",
-            "check",
-            "--json",
-            "--output",
-            str(reports_dir / "safety-results.json"),
-        ]
-
-        # Simulate execution
-        subprocess.run(cmd, capture_output=True, text=True)
-
-        assert mock_run.called
+    # Grype/syft command construction is asserted against the real action.yml
+    # source in test_wired_action_inputs.py::TestSecurityScanGrype; the former
+    # test_grype_integration built the command itself and only checked its own
+    # mock was called.
 
     @patch("subprocess.run")
     def test_pip_audit_integration(self, mock_run, temp_project):
@@ -267,17 +243,17 @@ def safe_function():
                 "fail_on_vulnerabilities": False,
             },
             "medium": {
-                "required_tools": ["bandit", "safety", "pip-audit"],
+                "required_tools": ["bandit", "grype", "pip-audit"],
                 "bandit_severity": "medium",
                 "fail_on_vulnerabilities": True,
             },
             "high": {
-                "required_tools": ["bandit", "safety", "pip-audit", "semgrep"],
+                "required_tools": ["bandit", "grype", "pip-audit", "semgrep"],
                 "bandit_severity": "high",
                 "fail_on_vulnerabilities": True,
             },
             "critical": {
-                "required_tools": ["bandit", "safety", "pip-audit", "semgrep", "trivy"],
+                "required_tools": ["bandit", "grype", "pip-audit", "semgrep", "trivy"],
                 "bandit_severity": "high",
                 "fail_on_vulnerabilities": True,
             },
@@ -400,18 +376,18 @@ class TestSecurityScanBDD:
         """
         Given a project requiring comprehensive security checks
         When security scan runs with 'medium' level
-        Then it should run bandit, safety, and pip-audit
+        Then it should run bandit, grype, and pip-audit
         And it should fail on critical/high vulnerabilities
         """
         config = {
             "bandit_severity": "medium",
             "timeout_per_tool": 120,
             "fail_on_vulnerabilities": True,
-            "required_tools": ["bandit", "safety", "pip-audit"],
+            "required_tools": ["bandit", "grype", "pip-audit"],
         }
 
         assert "bandit" in config["required_tools"]
-        assert "safety" in config["required_tools"]
+        assert "grype" in config["required_tools"]
         assert "pip-audit" in config["required_tools"]
         assert len(config["required_tools"]) == 3
         assert config["fail_on_vulnerabilities"] is True
@@ -427,7 +403,7 @@ class TestSecurityScanBDD:
             "bandit_severity": "high",
             "timeout_per_tool": 300,
             "fail_on_vulnerabilities": True,
-            "required_tools": ["bandit", "safety", "pip-audit", "semgrep"],
+            "required_tools": ["bandit", "grype", "pip-audit", "semgrep"],
         }
 
         assert "semgrep" in config["required_tools"]
@@ -446,7 +422,7 @@ class TestSecurityScanBDD:
             "bandit_severity": "high",
             "timeout_per_tool": 600,
             "fail_on_vulnerabilities": True,
-            "required_tools": ["bandit", "safety", "pip-audit", "semgrep", "trivy"],
+            "required_tools": ["bandit", "grype", "pip-audit", "semgrep", "trivy"],
         }
 
         assert "trivy" in config["required_tools"]
@@ -464,7 +440,7 @@ class TestSecurityScanBDD:
         parallel_config = {
             "parallel": True,
             "max_workers": 3,
-            "tools": ["bandit", "safety", "pip-audit", "semgrep"],
+            "tools": ["bandit", "grype", "pip-audit", "semgrep"],
         }
 
         assert parallel_config["parallel"] is True
@@ -529,7 +505,7 @@ class TestSecurityScanBDD:
         """Test graceful handling of tool failures."""
         # Simulate tool failure scenarios
         failed_tools = ["semgrep"]  # Tool not available
-        successful_tools = ["bandit", "safety", "pip-audit"]
+        successful_tools = ["bandit", "grype", "pip-audit"]
 
         # Test partial success handling
         assert len(successful_tools) > 0

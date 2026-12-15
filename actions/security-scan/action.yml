@@ -54,7 +54,12 @@ inputs:
     default: 'true'
 
   enable-safety:
-    description: 'Enable safety dependency vulnerability scanning'
+    description: 'DEPRECATED and ignored: safety was replaced by grype (#546). Use enable-grype.'
+    required: false
+    default: 'true'
+
+  enable-grype:
+    description: 'Enable syft + grype vulnerability scanning of the installed pixi environment (the environment must be installed before this action runs)'
     required: false
     default: 'true'
 
@@ -205,6 +210,21 @@ runs:
         restore-keys: |
           security-scan-${{ runner.os }}-
 
+    - name: Compute grype DB cache key
+      id: grype-db-date
+      if: inputs.enable-grype == 'true'
+      shell: bash
+      run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache grype vulnerability DB
+      if: inputs.enable-grype == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
+      with:
+        path: ~/.cache/grype/db
+        key: grype-db-${{ runner.os }}-${{ steps.grype-db-date.outputs.date }}
+        restore-keys: |
+          grype-db-${{ runner.os }}-
+
     - name: Execute Security Scans
       id: security-scan
       shell: bash
@@ -228,7 +248,12 @@ runs:
         # literal "$VAR" text further down in this same heredoc, which the
         # quoted delimiter left unresolved (a change-detection-style
         # follow-up security sweep caught this).
-        export CONFIG_FILE FAIL_FAST PROJECT_DIR REPORTS_DIR SECURITY_LEVEL
+        export CONFIG_FILE FAIL_FAST PROJECT_DIR REPORTS_DIR SECURITY_LEVEL PIXI_ENVIRONMENT
+
+        ENABLE_SAFETY="${{ inputs.enable-safety }}"
+        if [[ "$ENABLE_SAFETY" != "true" ]]; then
+          echo "::warning::enable-safety is deprecated and ignored; safety was replaced by grype (#546)"
+        fi
 
         echo "🛡️ Security Scan Action v0.0.1"
         echo "🔒 Security Level: $SECURITY_LEVEL"
@@ -247,7 +272,7 @@ runs:
         mkdir -p "$REPORTS_DIR"
 
         # Install security environment using PIXI
-        echo "📦 Using PIXI environment: $PIXI_ENVIRONMENT (includes bandit, safety, pip-audit)"
+        echo "📦 Using PIXI environment: $PIXI_ENVIRONMENT (includes bandit, grype, pip-audit)"
         pixi install -e "$PIXI_ENVIRONMENT"
 
         # Execute security scans using Python
@@ -281,6 +306,7 @@ runs:
         PROJECT_DIR = os.environ.get("PROJECT_DIR") or "."
         REPORTS_DIR = os.environ.get("REPORTS_DIR") or "security-reports"
         SECURITY_LEVEL = os.environ.get("SECURITY_LEVEL") or "medium"
+        PIXI_ENVIRONMENT = os.environ.get("PIXI_ENVIRONMENT") or "quality-extended"
 
         # Configuration based on security level
         SECURITY_CONFIGS = {
@@ -294,19 +320,19 @@ runs:
                 "bandit_severity": "medium",
                 "timeout_per_tool": 120,
                 "fail_on_vulnerabilities": True,
-                "required_tools": ["bandit", "safety", "pip-audit"]
+                "required_tools": ["bandit", "grype", "pip-audit"]
             },
             "high": {
                 "bandit_severity": "high",
                 "timeout_per_tool": 300,
                 "fail_on_vulnerabilities": True,
-                "required_tools": ["bandit", "safety", "pip-audit", "semgrep"]
+                "required_tools": ["bandit", "grype", "pip-audit", "semgrep"]
             },
             "critical": {
                 "bandit_severity": "high",
                 "timeout_per_tool": 600,
                 "fail_on_vulnerabilities": True,
-                "required_tools": ["bandit", "safety", "pip-audit", "semgrep", "trivy"]
+                "required_tools": ["bandit", "grype", "pip-audit", "semgrep", "trivy"]
             }
         }
 
@@ -410,43 +436,101 @@ runs:
                     self.failed_tools.append("bandit")
                     return {"success": False, "error": str(e)}
 
-            def run_safety(self) -> Dict[str, Any]:
-                """Run safety dependency vulnerability scanning."""
-                print("🔍 Running safety vulnerability scan...")
+            def run_grype(self) -> Dict[str, Any]:
+                """Scan the installed pixi env with syft (SBOM) + grype (vulns)."""
+                print("🔍 Running syft + grype vulnerability scan...")
 
-                output_file = self.reports_dir / "safety-results.json"
+                env_dir = Path(".pixi") / "envs" / PIXI_ENVIRONMENT
+                sbom_file = self.reports_dir / "sbom.syft.json"
+                output_file = self.reports_dir / "grype-results.json"
 
-                try:
-                    cmd = ["safety", "check", "--json", "--output", str(output_file)]
+                def fail(error: str) -> Dict[str, Any]:
+                    self.failed_tools.append("grype")
+                    print(f"::error title=security-scan::grype {_escape_annotation(error)}")
+                    return {"success": False, "error": error}
 
-                    result = subprocess.run(
-                        cmd,
-                        timeout=self.config["timeout_per_tool"],
-                        capture_output=True,
-                        text=True
+                def stderr_head(proc: Any) -> str:
+                    return "\n".join((proc.stderr or "").splitlines()[:20])
+
+                if not env_dir.is_dir():
+                    return fail(
+                        f"pixi env {PIXI_ENVIRONMENT} not installed; "
+                        f"run pixi install -e {PIXI_ENVIRONMENT} before this action"
                     )
 
-                    # Parse results
-                    if output_file.exists():
-                        with open(output_file) as f:
-                            data = json.load(f)
+                try:
+                    timeout = self.config["timeout_per_tool"]
+                    syft_cmd = [
+                        "pixi", "exec", "-s", "syft", "syft", "scan",
+                        f"dir:{env_dir}", "-o", f"syft-json={sbom_file}"
+                    ]
+                    syft = subprocess.run(
+                        syft_cmd, timeout=timeout, capture_output=True, text=True
+                    )
+                    if syft.returncode != 0 or not sbom_file.exists():
+                        return fail(
+                            f"syft failed (rc={syft.returncode}, sbom "
+                            f"{'present' if sbom_file.exists() else 'missing'}): "
+                            f"{stderr_head(syft)}"
+                        )
 
-                        # Count vulnerabilities
-                        vuln_count = len(data) if isinstance(data, list) else 0
-                        self.vulnerabilities["high"] += vuln_count  # Safety vulnerabilities are typically high
+                    # No --fail-on: rc 0 means the scan ran; the severity and
+                    # threshold logic in run_all_scans decides the outcome.
+                    grype_cmd = [
+                        "pixi", "exec", "-s", "grype", "grype", f"sbom:{sbom_file}",
+                        "-o", "json", "--file", str(output_file)
+                    ]
+                    if Path(".grype.yaml").exists():
+                        grype_cmd += ["--config", ".grype.yaml"]
+                    grype = subprocess.run(
+                        grype_cmd, timeout=timeout, capture_output=True, text=True
+                    )
+                    if grype.returncode != 0 or not output_file.exists():
+                        return fail(
+                            f"scan failed (rc={grype.returncode}, results "
+                            f"{'present' if output_file.exists() else 'missing'}): "
+                            f"{stderr_head(grype)}"
+                        )
 
-                        self.tools_executed.append("safety")
-                        return {"success": True, "data": data}
-                    else:
-                        self.failed_tools.append("safety")
-                        return {"success": False, "error": "No output file generated"}
+                    with open(output_file) as f:
+                        data = json.load(f)
+
+                    # grype severity -> action scale (critical/high/medium/low):
+                    # Critical->critical, High->high, Medium->medium, Low->low,
+                    # Negligible->low, Unknown->low (counted, never dropped).
+                    severity_map = {
+                        "critical": "critical",
+                        "high": "high",
+                        "medium": "medium",
+                        "low": "low",
+                        "negligible": "low",
+                        "unknown": "low",
+                    }
+                    findings = []
+                    for match in data.get("matches", []):
+                        vuln = match.get("vulnerability", {})
+                        artifact = match.get("artifact", {})
+                        raw = (vuln.get("severity") or "unknown").lower()
+                        severity = severity_map.get(raw, "low")
+                        self.vulnerabilities[severity] += 1
+                        findings.append({
+                            "id": vuln.get("id"),
+                            "severity": severity,
+                            "grype_severity": raw,
+                            "description": vuln.get("description", ""),
+                            "fix_versions": vuln.get("fix", {}).get("versions", []),
+                            "package": artifact.get("name"),
+                            "version": artifact.get("version"),
+                            "type": artifact.get("type"),
+                        })
+
+                    self.tools_executed.append("grype")
+                    return {"success": True, "data": data, "findings": findings}
 
                 except subprocess.TimeoutExpired:
-                    self.failed_tools.append("safety")
-                    return {"success": False, "error": "Timeout"}
+                    return fail("Timeout")
                 except Exception as e:
-                    self.failed_tools.append("safety")
-                    return {"success": False, "error": str(e)}
+                    return fail(str(e))
 
             def run_pip_audit(self) -> Dict[str, Any]:
                 """Run pip-audit package auditing."""
@@ -657,7 +741,7 @@ runs:
                 # Define scan functions
                 scan_functions = {
                     "bandit": self.run_bandit,
-                    "safety": self.run_safety,
+                    "grype": self.run_grype,
                     "pip-audit": self.run_pip_audit,
                     "semgrep": self.run_semgrep,
                     "trivy": self.run_trivy
@@ -667,8 +751,8 @@ runs:
                 enabled_scans = {}
                 if "${{ inputs.enable-bandit }}" == "true" and "bandit" in self.config["required_tools"]:
                     enabled_scans["bandit"] = scan_functions["bandit"]
-                if "${{ inputs.enable-safety }}" == "true" and "safety" in self.config["required_tools"]:
-                    enabled_scans["safety"] = scan_functions["safety"]
+                if "${{ inputs.enable-grype }}" == "true" and "grype" in self.config["required_tools"]:
+                    enabled_scans["grype"] = scan_functions["grype"]
                 if "${{ inputs.enable-pip-audit }}" == "true" and "pip-audit" in self.config["required_tools"]:
                     enabled_scans["pip-audit"] = scan_functions["pip-audit"]
                 if "${{ inputs.enable-semgrep }}" == "true" and "semgrep" in self.config["required_tools"]:
@@ -758,6 +842,12 @@ runs:
 
         scanner = SecurityScanner(security_level, project_dir, reports_dir)
         result = scanner.run_all_scans()
+
+        # A crashed scanner must be visible even without fail-fast (the step
+        # exits 0 in that case), so annotate every failed tool.
+        for failed in result["failed_tools"]:
+            detail = scanner.results.get(failed, {}).get("error", "no details")
+            print(f"::error title=security-scan::{failed} failed: {_escape_annotation(str(detail))}")
 
         # Set outputs
         print(f"success={str(result['success']).lower()}")

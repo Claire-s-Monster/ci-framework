@@ -513,7 +513,7 @@ class TestSecurityScanConfigFile:
     @pytest.fixture
     def run_bandit(self):
         source = SECURITY_SCAN_YML.read_text()
-        snippet = _extract(source, "def run_bandit(self)", "def run_safety(self)")
+        snippet = _extract(source, "def run_bandit(self)", "def run_grype(self)")
         captured: list[list[str]] = []
 
         def fake_run(cmd, **kwargs):
@@ -611,6 +611,180 @@ class TestSecurityScanConfigFile:
         assert result.returncode == 0, result.stderr
 
 
+# ===== security-scan: grype (replaced safety, #546) =====
+
+
+GRYPE_SAMPLE = {
+    "matches": [
+        {
+            "vulnerability": {
+                "id": "CVE-2024-0001",
+                "severity": "High",
+                "description": "bad thing",
+                "fix": {"versions": ["1.2.4"], "state": "fixed"},
+            },
+            "artifact": {"name": "libfoo", "version": "1.2.3", "type": "conda"},
+        },
+        {
+            "vulnerability": {"id": "CVE-2024-0002", "severity": "Negligible"},
+            "artifact": {"name": "libbar", "version": "0.1", "type": "conda"},
+        },
+    ]
+}
+
+
+class TestSecurityScanGrype:
+    """run_grype: syft -> grype, rc/file checks, severity mapping (#546)."""
+
+    @pytest.fixture
+    def harness(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        source = SECURITY_SCAN_YML.read_text()
+        helper = _extract(source, "def _escape_annotation", "class SecurityScanner")
+        snippet = _extract(source, "def run_grype(self)", "def run_pip_audit(self)")
+        calls: list[list[str]] = []
+        behaviour: dict[str, Any] = {"syft_rc": 0, "grype_rc": 0, "grype_json": None}
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if "syft" in cmd[3:5]:
+                out = Path(cmd[cmd.index("-o") + 1].split("=", 1)[1])
+                if behaviour["syft_rc"] == 0:
+                    out.write_text("{}")
+                return types.SimpleNamespace(
+                    returncode=behaviour["syft_rc"], stdout="", stderr="syft boom"
+                )
+            if behaviour["grype_rc"] == 0 and behaviour["grype_json"] is not None:
+                Path(cmd[cmd.index("--file") + 1]).write_text(
+                    json.dumps(behaviour["grype_json"])
+                )
+            return types.SimpleNamespace(
+                returncode=behaviour["grype_rc"], stdout="", stderr="grype boom"
+            )
+
+        namespace: dict[str, Any] = {
+            "subprocess": types.SimpleNamespace(
+                run=fake_run, TimeoutExpired=subprocess.TimeoutExpired
+            ),
+            "json": json,
+            "Path": Path,
+            "Dict": dict,
+            "Any": object,
+            "PIXI_ENVIRONMENT": "quality-extended",
+        }
+        exec(helper, namespace)  # noqa: S102 - exercising real action.yml source
+        exec(snippet, namespace)  # noqa: S102 - exercising real action.yml source
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        stub = types.SimpleNamespace(
+            reports_dir=reports,
+            config={"timeout_per_tool": 5},
+            failed_tools=[],
+            tools_executed=[],
+            vulnerabilities={"critical": 0, "high": 0, "medium": 0, "low": 0},
+        )
+        return namespace["run_grype"], stub, calls, behaviour, tmp_path
+
+    def test_syft_failure_marks_failed_and_skips_grype(self, harness, capsys):
+        fn, stub, calls, behaviour, tmp_path = harness
+        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        behaviour["syft_rc"] = 1
+
+        result = fn(stub)
+
+        assert result["success"] is False
+        assert stub.failed_tools == ["grype"]
+        assert "syft boom" in result["error"]
+        assert len(calls) == 1 and "syft" in calls[0]
+        assert not any("grype" in c[3:5] for c in calls)
+        assert "::error title=security-scan::grype" in capsys.readouterr().out
+
+    def test_grype_failure_marks_failed(self, harness):
+        fn, stub, calls, behaviour, tmp_path = harness
+        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        behaviour["grype_rc"] = 2
+
+        result = fn(stub)
+
+        assert result["success"] is False
+        assert stub.failed_tools == ["grype"]
+        assert "grype boom" in result["error"]
+        assert "--fail-on" not in calls[1]
+
+    def test_missing_output_file_marks_failed(self, harness):
+        fn, stub, _calls, _behaviour, tmp_path = harness
+        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+
+        result = fn(stub)  # rc 0 but grype wrote nothing
+
+        assert result["success"] is False
+        assert stub.failed_tools == ["grype"]
+
+    def test_missing_env_dir_fails_with_message(self, harness):
+        fn, stub, calls, _behaviour, _tmp = harness
+
+        result = fn(stub)
+
+        assert result["success"] is False
+        assert stub.failed_tools == ["grype"]
+        assert (
+            "pixi env quality-extended not installed; "
+            "run pixi install -e quality-extended before this action"
+        ) in result["error"]
+        assert calls == []
+
+    def test_findings_parsed_with_mapped_severities(self, harness):
+        fn, stub, calls, behaviour, tmp_path = harness
+        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        behaviour["grype_json"] = GRYPE_SAMPLE
+
+        result = fn(stub)
+
+        assert result["success"] is True
+        assert stub.failed_tools == []
+        assert stub.tools_executed == ["grype"]
+        assert stub.vulnerabilities == {
+            "critical": 0,
+            "high": 1,
+            "medium": 0,
+            "low": 1,
+        }
+        by_id = {f["id"]: f for f in result["findings"]}
+        assert by_id["CVE-2024-0001"]["severity"] == "high"
+        assert by_id["CVE-2024-0001"]["fix_versions"] == ["1.2.4"]
+        assert by_id["CVE-2024-0001"]["package"] == "libfoo"
+        assert by_id["CVE-2024-0002"]["severity"] == "low"
+        assert "--config" not in calls[1]
+
+    def test_grype_yaml_passed_when_present(self, harness):
+        fn, stub, calls, behaviour, tmp_path = harness
+        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        (tmp_path / ".grype.yaml").write_text("ignore: []\n")
+        behaviour["grype_json"] = {"matches": []}
+
+        fn(stub)
+
+        assert calls[1][calls[1].index("--config") + 1] == ".grype.yaml"
+
+    @pytest.mark.parametrize("value", ["false", "true"])
+    def test_enable_safety_warning_and_safety_not_run(self, value):
+        source = SECURITY_SCAN_YML.read_text()
+        snippet = _extract(source, 'ENABLE_SAFETY="', "# config-file must point")
+        snippet = re.sub(r"\$\{\{ inputs\.enable-safety \}\}", value, snippet)
+
+        result = subprocess.run(
+            ["bash", "-c", snippet], capture_output=True, text=True
+        )
+
+        warned = (
+            "::warning::enable-safety is deprecated and ignored; "
+            "safety was replaced by grype (#546)"
+        ) in result.stdout
+        assert warned is (value != "true")
+        assert "def run_safety" not in source
+        assert '"safety"' not in source
+
+
 # ===== security-scan: fail-fast =====
 
 
@@ -656,11 +830,11 @@ class TestSecurityScanFailFast:
 
         return types.SimpleNamespace(
             run_bandit=tool("bandit", success=False),
-            run_safety=tool("safety"),
+            run_grype=tool("grype"),
             run_pip_audit=tool("pip-audit"),
             run_semgrep=tool("semgrep"),
             run_trivy=tool("trivy"),
-            config={"required_tools": ["bandit", "safety", "pip-audit"]},
+            config={"required_tools": ["bandit", "grype", "pip-audit"]},
             results={},
             failed_tools=[],
             tools_executed=[],
@@ -675,7 +849,7 @@ class TestSecurityScanFailFast:
 
         run_all_scans(self_stub)
 
-        assert order == ["bandit", "safety", "pip-audit"], order
+        assert order == ["bandit", "grype", "pip-audit"], order
 
     def test_set_stops_after_first_failing_tool(self, run_all_scans):
         """fail-fast=true stops at the first failing scanner instead of aggregating."""

@@ -13,8 +13,14 @@ VULN_SCAN_ENV="${VULN_SCAN_ENV:-default}"
 VULN_SCAN_FAIL_ON="${VULN_SCAN_FAIL_ON:-high}"
 ENV_DIR=".pixi/envs/${VULN_SCAN_ENV}"
 
-if [ ! -d "$ENV_DIR" ]; then
-  pixi install -e "$VULN_SCAN_ENV"
+# Always sync the env (a no-op when it is current): directory existence does
+# not prove a finished install or a match with the lockfile. A failed install
+# means the audit could not run, so it must carry the tool-error marker.
+rc=0
+pixi install -e "$VULN_SCAN_ENV" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "AUDIT_TOOL_ERROR: pixi install -e ${VULN_SCAN_ENV} rc=${rc}"
+  exit "$rc"
 fi
 
 TMP_DIR="$(mktemp -d)"

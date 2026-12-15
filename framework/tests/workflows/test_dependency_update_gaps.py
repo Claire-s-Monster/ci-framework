@@ -371,6 +371,28 @@ def test_audit_step_vuln_scan_present_runs_without_fallback(workflow, tmp_path):
 
 
 @pytest.mark.parametrize("workflow", AUDIT_STEP_SOURCES)
+def test_audit_step_task_name_match_is_exact_not_substring(workflow, tmp_path):
+    proc, output, _summary = run_audit_step(
+        workflow,
+        tmp_path,
+        "ok",
+        audit_task="vuln-scan",
+        fake_tasks="vuln-scan-extra, safety-check",
+    )
+    assert output.strip() == "status=ok", proc.stderr
+    assert "::warning title=vuln-scan task missing::" in proc.stdout
+    assert (tmp_path / "pixi-calls").read_text().splitlines() == [
+        "run -e ci safety-check"
+    ]
+
+
+@pytest.mark.parametrize("workflow", AUDIT_STEP_SOURCES)
+def test_audit_step_scans_the_selected_pixi_environment(workflow):
+    _s, _i, step = find_step(load(workflow), "python-dep-audit", "Run dependency audit")
+    assert step["env"]["VULN_SCAN_ENV"] == "${{ inputs.pixi-environment }}"
+
+
+@pytest.mark.parametrize("workflow", AUDIT_STEP_SOURCES)
 def test_audit_step_explicit_missing_task_has_no_fallback(workflow, tmp_path):
     proc, output, _summary = run_audit_step(
         workflow, tmp_path, "ok", audit_task="custom-audit", fake_tasks="safety-check"

@@ -34,7 +34,7 @@ exit "${FAKE_GRYPE_RC:-0}"
 FAKE_PIXI = """#!/usr/bin/env bash
 echo "pixi $*" >> "$FAKE_LOG"
 mkdir -p ".pixi/envs/$3"
-exit 0
+exit "${FAKE_PIXI_RC:-0}"
 """
 
 
@@ -140,10 +140,25 @@ def test_script_installs_missing_env(tmp_path):
     assert calls[0] == "pixi install -e default"
 
 
+def test_script_syncs_env_even_when_directory_exists(tmp_path):
+    proc, calls = _run_script(tmp_path, with_env=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert calls[0] == "pixi install -e default"
+
+
+def test_pixi_install_failure_is_a_tool_error(tmp_path):
+    proc, calls = _run_script(tmp_path, with_env=True, FAKE_PIXI_RC="4")
+    assert proc.returncode == 4
+    assert "AUDIT_TOOL_ERROR: pixi install -e default rc=4" in proc.stdout.splitlines()
+    assert not any(c.startswith(("syft", "grype")) for c in calls)
+
+
 def test_script_clean_scan_uses_sbom_file_and_defaults(tmp_path):
     proc, calls = _run_script(tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "AUDIT_TOOL_ERROR" not in proc.stdout
+    assert calls[0] == "pixi install -e default"
+    calls = calls[1:]
     assert calls[0].startswith("syft scan dir:.pixi/envs/default -o syft-json=")
     assert calls[1].startswith("grype sbom:")
     assert "--config .grype.yaml -o table --fail-on high" in calls[1]
@@ -154,7 +169,7 @@ def test_script_clean_scan_uses_sbom_file_and_defaults(tmp_path):
 def test_script_honours_env_overrides(tmp_path):
     proc, calls = _run_script(tmp_path, VULN_SCAN_FAIL_ON="critical")
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert calls[1].endswith("--fail-on critical")
+    assert calls[-1].endswith("--fail-on critical")
 
 
 def test_syft_failure_is_a_tool_error(tmp_path):

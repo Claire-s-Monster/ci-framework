@@ -275,18 +275,25 @@ jobs:
         env:
           PIXI_ENV: ${{ inputs.pixi-environment }}
           AUDIT_TASK: ${{ inputs.audit-task }}
+          # vuln-scan.sh scans the env this job installed and selected.
+          VULN_SCAN_ENV: ${{ inputs.pixi-environment }}
         run: |
           # Use the project's audit pixi task (default vuln-scan) if available.
           # status output: ok | skipped | missing-tool | crashed | findings.
           # The default vuln-scan falls back to a legacy safety-check task so
           # consumers that have not adopted vuln-scan yet keep being audited.
+          # Exact task-name match: split the listing into tokens, so a longer
+          # name (e.g. vuln-scan-x) is not mistaken for the task.
+          has_task() {
+            pixi task list -e "$PIXI_ENV" 2>/dev/null | tr -s ', \t' '\n' | grep -qxF -- "$1"
+          }
           if [ "$AUDIT_TASK" = "vuln-scan" ] \
-            && ! pixi task list -e "$PIXI_ENV" 2>/dev/null | grep -qF -- "$AUDIT_TASK" \
-            && pixi task list -e "$PIXI_ENV" 2>/dev/null | grep -qF -- "safety-check"; then
+            && ! has_task "$AUDIT_TASK" \
+            && has_task "safety-check"; then
             echo "::warning title=vuln-scan task missing::No vuln-scan task in env $PIXI_ENV; falling back to the legacy safety-check task. Add a vuln-scan task (syft + grype) to your pixi project (#546)."
             AUDIT_TASK="safety-check"
           fi
-          if pixi task list -e "$PIXI_ENV" 2>/dev/null | grep -qF -- "$AUDIT_TASK"; then
+          if has_task "$AUDIT_TASK"; then
             echo "Running project $AUDIT_TASK task..."
             set -o pipefail
             LOG="${RUNNER_TEMP:-/tmp}/dep-audit.log"

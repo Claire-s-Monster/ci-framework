@@ -6,6 +6,7 @@ These tests should ALL FAIL initially (red phase of TDD)
 """
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -226,8 +227,18 @@ class TestSecurityAuditConfiguration:
 
         required_tools = ["syft", "grype", "bandit", "pip-audit"]
         assert "safety" not in security_commands
+        # Each scanner must be invoked as a command (`pixi exec [-s pkg] tool`),
+        # not merely named in an echo or comment line.
+        executable = [
+            line.strip()
+            for line in security_commands.splitlines()
+            if line.strip() and not line.strip().startswith(("#", "echo"))
+        ]
         for tool in required_tools:
-            assert tool in security_commands
+            pattern = (
+                rf"(?:^|&&\s*|;\s*)pixi exec (?:-s \S+ )?{re.escape(tool)}(?:\s|$)"
+            )
+            assert any(re.search(pattern, line) for line in executable), tool
 
     def test_template_has_no_phantom_sarif_upload(self):
         """Guard against re-introducing a SARIF upload with no producer or no auth.

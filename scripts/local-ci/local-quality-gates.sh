@@ -206,7 +206,7 @@ get_quality_commands() {
                     echo "pytest ruff mypy bandit"
                     ;;
                 full)
-                    echo "pytest ruff mypy bandit vuln-scan pip-audit"
+                    echo "pytest ruff mypy bandit pip-audit"
                     ;;
             esac
             ;;
@@ -232,7 +232,7 @@ get_quality_commands() {
                     echo "pytest ruff mypy bandit"
                     ;;
                 full)
-                    echo "pytest ruff mypy bandit vuln-scan pip-audit"
+                    echo "pytest ruff mypy bandit pip-audit"
                     ;;
             esac
             ;;

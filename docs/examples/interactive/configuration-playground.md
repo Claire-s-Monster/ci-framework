@@ -322,7 +322,6 @@ sphinx-rtd-theme = "*"
 default = {solve-group = "default"}
 audit = {features = ["audit"], no-default-feature = true}
 docs = {features = ["docs"], solve-group = "default"}
-docs = {features = ["docs"], solve-group = "default"}
 
 [tool.pixi.tasks]
 # Testing

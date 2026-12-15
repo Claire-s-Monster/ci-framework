@@ -57,9 +57,10 @@ cd ~/demo-security-scanning
 - Shell injection vulnerabilities
 - Insecure random number generation
 
-**[Visual: Level 2 - Standard Security with safety + pip-audit logos]**
+**[Visual: Level 2 - Standard Security with syft + grype + pip-audit logos]**
 **Level 2 - STANDARD**: Dependency vulnerability scanning
-- Safety database checking against PyUp.io
+- syft builds an SBOM of the pixi environment (conda and Python packages)
+- grype matches that SBOM against vulnerability data
 - pip-audit for Python package vulnerabilities
 - Known CVE detection in dependencies
 - License compliance checking
@@ -175,7 +176,7 @@ def generate_token():
 pixi run security-standard
 ```
 
-**[Visual: Safety and pip-audit running with dependency analysis]**
+**[Visual: syft and grype running with dependency analysis]**
 
 ```
 🔍 Dependency Vulnerability Scan Results:
@@ -323,7 +324,7 @@ pixi run security-critical
 **[Visual: Quick setup guide]**
 
 **Implementation Steps:**
-1. **Add Security Scanning**: `pixi add bandit safety pip-audit`
+1. **Add Security Scanning**: `pixi add bandit pip-audit` (vulnerability scanning uses the `audit` feature: `syft >=1.57`, `grype >=0.122`, run with `pixi run -e audit vuln-scan`)
 2. **Configure Security Levels**: Customize scan depth for your needs
 3. **Enable GitHub Integration**: Automatic SARIF report generation
 4. **Set Up Automated Remediation**: Let the framework fix common issues

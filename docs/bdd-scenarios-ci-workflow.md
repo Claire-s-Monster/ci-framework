@@ -14,7 +14,7 @@ The workflow template implements a 6-stage pipeline:
 1. **change-detection** → Identifies affected modules
 2. **quick-checks** → Critical lint (F,E9), syntax validation (<2 min)
 3. **comprehensive-tests** → Full test suite execution
-4. **security-audit** → Safety, bandit, vulnerability scanning
+4. **security-audit** → vuln-scan (syft + grype), bandit, vulnerability scanning
 5. **performance-check** → Benchmark execution and regression detection
 6. **summary** → Consolidated reporting and artifact management
 
@@ -102,7 +102,7 @@ Feature: Comprehensive Security Scanning
   Scenario: Vulnerability detection and reporting
     Given I have security audit configured
     When the security stage executes
-    Then it should run safety for dependency vulnerabilities
+    Then it should run vuln-scan (syft + grype) for dependency vulnerabilities
     And it should run bandit for code security issues
     And it should run pip-audit for package vulnerabilities
     And results should be consolidated in SARIF format

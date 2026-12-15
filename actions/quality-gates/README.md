@@ -107,7 +107,7 @@ jobs:
 ### Extended (≤10 minutes)
 - All essential checks
 - Security scanning (Bandit)
-- Dependency audit (Safety)
+- Dependency audit (`pixi run -e audit vuln-scan`, syft + grype)
 - Code complexity analysis
 
 ### Full (≤15 minutes)

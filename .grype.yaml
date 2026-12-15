@@ -1,0 +1,11 @@
+# Grype configuration for scripts/vuln-scan.sh (#546).
+#
+# POLICY: every `ignore` entry MUST carry
+#   - the vulnerability id (CVE / GHSA),
+#   - the affected package,
+#   - the reason: conda-forge backport | CPE mismatch | not applicable,
+#   - a review-by date after which the entry is re-evaluated or removed.
+# Entries without all four are rejected in review. Prefer fixing the
+# dependency over ignoring the finding.
+check-for-app-update: false
+ignore: []

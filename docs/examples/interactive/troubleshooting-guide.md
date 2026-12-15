@@ -168,7 +168,7 @@ poetry run pytest && poetry run ruff check src/
 1. **Vulnerability in dependencies**
    ```bash
    # Error message example:
-   Safety check failed: 1 vulnerability found
+   vuln-scan: findings at or above VULN_SCAN_FAIL_ON (exit 2)
    Package: requests==2.25.0
    Vulnerability: CVE-2023-32681
    ```
@@ -999,7 +999,7 @@ env:
    assert user.is_authenticated  # nosec
    ```
 
-2. **Safety/pip-audit false positives**
+2. **grype/pip-audit false positives**
    ```bash
    # Warning: Vulnerability in development dependency
    ```
@@ -1043,11 +1043,9 @@ enable_sarif = true  # optional — enables SARIF upload for Security tab
 [tool.ci-framework.security-scan.bandit]
 exclude_paths = ["tests/**", "scripts/**"]
 skip_checks = ["B101"]
-
-[tool.ci-framework.security-scan.safety]
-ignore_dev_deps = true
-ignore_ids = ["12345"]  # Specific vulnerability IDs to ignore
 ```
+
+Dependency vulnerability ignores live in `.grype.yaml` at the repo root, not in `pyproject.toml`.
 
 </details>
 

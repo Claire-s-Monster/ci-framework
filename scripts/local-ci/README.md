@@ -114,7 +114,7 @@ monorepo-ci --sequential --tier full --reports
 
 ### Extended Tier (< 10 minutes)
 - **Essential** + Security scans
-- **Security**: Bandit, safety checks
+- **Security**: Bandit, vuln-scan (syft + grype) checks
 - **Timeout**: 600 seconds
 
 ### Full Tier (< 15 minutes)

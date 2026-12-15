@@ -168,7 +168,7 @@ pixi run performance     # New performance monitoring
 1. **"Smart Change Detection**: This documentation-only change now skips expensive tests, running in 30 seconds instead of 8 minutes."
 
 **[Visual: Security scan results]**
-2. **"Automated Security Scanning**: We're now scanning for vulnerabilities with bandit, safety, and pip-audit - something we didn't have before."
+2. **"Automated Security Scanning**: We're now scanning for vulnerabilities with bandit, syft + grype, and pip-audit - something we didn't have before."
 
 **[Visual: Performance benchmarks]**
 3. **"Performance Monitoring**: Automated benchmarking establishes baselines and will alert us to regressions."

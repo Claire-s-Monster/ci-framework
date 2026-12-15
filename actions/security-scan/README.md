@@ -259,7 +259,7 @@ The action generates several artifacts:
 ```yaml
 - name: Pre-install Security Tools
   run: |
-    pip install bandit pip-audit
+    pixi exec -s syft -s grype syft version
     pixi exec -s syft -s grype grype --version
     # For semgrep: pip install semgrep
     # For trivy: see installation steps in action

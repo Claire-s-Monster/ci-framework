@@ -224,7 +224,8 @@ class TestSecurityAuditConfiguration:
         tool_steps = [step for step in steps if "run" in step]
         security_commands = " ".join([step["run"] for step in tool_steps])
 
-        required_tools = ["safety", "bandit", "pip-audit"]
+        required_tools = ["syft", "grype", "bandit", "pip-audit"]
+        assert "safety" not in security_commands
         for tool in required_tools:
             assert tool in security_commands
 

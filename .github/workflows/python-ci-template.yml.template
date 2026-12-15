@@ -104,7 +104,7 @@ jobs:
 
       - name: Run Security Audit
         run: |
-          pixi exec safety check
+          pixi exec -s syft syft scan dir:.pixi/envs/default -o syft-json=sbom.json && pixi exec -s grype grype sbom:sbom.json --fail-on high
           pixi exec bandit -r . -x ./.pixi,./.venv,./build,./dist,./tests
           pixi exec pip-audit
 

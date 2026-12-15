@@ -8,7 +8,7 @@ After following this guide, your project will have:
 
 - ✅ **Cross-platform testing** (Python 3.11-3.12 × ubuntu/macos)
 - ✅ **Quality gates** (tests, linting, security, type checking)
-- ✅ **Security scanning** (bandit, safety, CodeQL)
+- ✅ **Security scanning** (bandit, syft + grype, CodeQL)
 - ✅ **Performance monitoring** (benchmark tracking)
 - ✅ **Smart CI optimization** (change-based execution)
 
@@ -175,7 +175,7 @@ If everything is working, you should see:
 | Change Detection | Analyzes what files changed to optimize testing | ~10s |
 | Quick Checks | Runs fast linting for immediate feedback | ~30s |
 | Comprehensive Tests | Runs full test suite across Python 3.11-3.12 on ubuntu/macos | ~2-5min |
-| Security Audit | Scans for vulnerabilities with bandit, safety, CodeQL | ~1-3min |
+| Security Audit | Scans for vulnerabilities with bandit, syft + grype, CodeQL | ~1-3min |
 | Performance Check | Runs benchmarks and checks for regressions | ~1-2min |
 | Summary | Aggregates results and generates reports | ~15s |
 

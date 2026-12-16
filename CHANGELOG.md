@@ -5,6 +5,62 @@ All notable changes to the CI Framework will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.6.0](https://github.com/Claire-s-Monster/ci-framework/compare/v5.5.0...v5.6.0) (2026-12-16)
+
+
+### 🚀 Features
+
+* **security:** replace safety-check with a syft+grype vuln-scan of the pixi env ([#546](https://github.com/Claire-s-Monster/ci-framework/issues/546)) ([130d924](https://github.com/Claire-s-Monster/ci-framework/commit/130d92475887bd0f4a14a835bd0691cb943b3169))
+* **security:** replace safety-check with a syft+grype vuln-scan of the pixi env ([#546](https://github.com/Claire-s-Monster/ci-framework/issues/546)) ([39bcf93](https://github.com/Claire-s-Monster/ci-framework/commit/39bcf9387e18cccdb42ae75311681a35750b7aad))
+
+
+### 🐛 Bug Fixes
+
+* **branch-policy:** reject fork PRs that use an allowed branch name ([#537](https://github.com/Claire-s-Monster/ci-framework/issues/537)) ([d5f34fb](https://github.com/Claire-s-Monster/ci-framework/commit/d5f34fbe58d392adb9e9d1fa293ddb3a8ecece9d))
+* **dependabot-auto-merge:** re-arm eligible PRs whose auto-merge was disarmed ([#536](https://github.com/Claire-s-Monster/ci-framework/issues/536)) ([78e0b4b](https://github.com/Claire-s-Monster/ci-framework/commit/78e0b4b40ab64b31ba9fcd4c28e7ac8d74b87226))
+* **oracle-guard:** require a numeric required_approving_review_count &gt;= 1 ([4e67582](https://github.com/Claire-s-Monster/ci-framework/commit/4e675827397be5d65a9ecc16772f32b9586383e5))
+* **oracle-guard:** require at least one approving review in the rules check ([6668b4c](https://github.com/Claire-s-Monster/ci-framework/commit/6668b4c7c9b32af30b161d2f887bd063b6706a4e))
+* **oracle-guard:** require at least one approving review in the rules check ([c49ff3a](https://github.com/Claire-s-Monster/ci-framework/commit/c49ff3aa80083b98c2dd8e59836a9de5ee2ff976)), closes [#540](https://github.com/Claire-s-Monster/ci-framework/issues/540)
+* **release-tracking:** move off pull_request_target to push on development ([#535](https://github.com/Claire-s-Monster/ci-framework/issues/535)) ([a26169a](https://github.com/Claire-s-Monster/ci-framework/commit/a26169a1528cfe69190fcc312a07a6b97b719ebf))
+* **security-scan:** address review on grype scan, apply ruff format ([#546](https://github.com/Claire-s-Monster/ci-framework/issues/546)) ([ed58ab0](https://github.com/Claire-s-Monster/ci-framework/commit/ed58ab05dcd7be375db2ee40096554008742031b))
+* **security-scan:** address Sourcery review on vuln-scan ([#546](https://github.com/Claire-s-Monster/ci-framework/issues/546)) ([18382b3](https://github.com/Claire-s-Monster/ci-framework/commit/18382b3abd2e9406ed4389d1030a5df6c4a524ba))
+* **security-scan:** replace safety with syft + grype ([#546](https://github.com/Claire-s-Monster/ci-framework/issues/546)) ([8afdb95](https://github.com/Claire-s-Monster/ci-framework/commit/8afdb953bb112c7e0d4d86cb58c3f034752f7cf0))
+* **security-scan:** replace safety with syft + grype ([#546](https://github.com/Claire-s-Monster/ci-framework/issues/546)) ([b9c03f5](https://github.com/Claire-s-Monster/ci-framework/commit/b9c03f5846fce429f128f85da8f20f4c849386dd))
+
+
+### 📚 Documentation
+
+* **oracle-guard:** add Content-Type header to event-policy REST bullet ([180834c](https://github.com/Claire-s-Monster/ci-framework/commit/180834cf7b25273326664ef156638c4f4af02f0c))
+* **oracle-guard:** add event-policy REST body and unverified points ([193a642](https://github.com/Claire-s-Monster/ci-framework/commit/193a6422696bcdd421117ae74d1159116b61f181))
+* **oracle-guard:** caller stub is the public-repo path; document the pull_request_target event policy ([84824b9](https://github.com/Claire-s-Monster/ci-framework/commit/84824b9de4f3fdd69a2b8b3c06fbaf149be111ab))
+* **oracle-guard:** document the manifest format the guard accepts ([e978be4](https://github.com/Claire-s-Monster/ci-framework/commit/e978be429d53807da9a4205044802ccff3b405a4))
+* **oracle-guard:** document the manifest format the guard accepts ([#525](https://github.com/Claire-s-Monster/ci-framework/issues/525)) ([e83c184](https://github.com/Claire-s-Monster/ci-framework/commit/e83c184c82b3c06e55e5f9c0aa4904afb6f2a342))
+* **oracle-guard:** event-policy REST body and unverified points ([#525](https://github.com/Claire-s-Monster/ci-framework/issues/525)) ([fddeafe](https://github.com/Claire-s-Monster/ci-framework/commit/fddeafe8e3ecf1cee13e57a3be3763caa5d6f8cd))
+* **oracle-guard:** make the caller stub the public-repo path and document the pull_request_target event policy ([5913301](https://github.com/Claire-s-Monster/ci-framework/commit/5913301993f17fefb9f294cb776e25dedd075187)), closes [#525](https://github.com/Claire-s-Monster/ci-framework/issues/525)
+* **oracle-guard:** move the bypass-list duty from the approver App to the repo owner ([b8f88fd](https://github.com/Claire-s-Monster/ci-framework/commit/b8f88fd4026c397caf1805e7a7712f24f75ced06))
+* **oracle-guard:** move the bypass-list duty from the approver App to the repo owner ([77a230b](https://github.com/Claire-s-Monster/ci-framework/commit/77a230b33387d0a79f2970257a57c51834e9a91a)), closes [#525](https://github.com/Claire-s-Monster/ci-framework/issues/525)
+* **oracle-guard:** name the org admin for org bypass checks, fix stale test docstring ([6fe9d2f](https://github.com/Claire-s-Monster/ci-framework/commit/6fe9d2f1390756e1247739f73db6c8812fad9e4b))
+* **oracle-guard:** own the whole workflows directory in CODEOWNERS ([b12dd4c](https://github.com/Claire-s-Monster/ci-framework/commit/b12dd4c185676e72a857f1928f6fa28439a91560))
+
+
+### 🔧 Maintenance
+
+* **release:** promote development to main for v5.6.0 ([55aaa79](https://github.com/Claire-s-Monster/ci-framework/commit/55aaa794ba6c4ae9126c4c3c523bc62cf4850f28))
+* **secrets:** refresh detect-secrets baseline line numbers ([#546](https://github.com/Claire-s-Monster/ci-framework/issues/546)) ([c07d9c3](https://github.com/Claire-s-Monster/ci-framework/commit/c07d9c3175d3804f9ba6a312c0b6e336f1a47960))
+* sync main back to development ([f02163a](https://github.com/Claire-s-Monster/ci-framework/commit/f02163af367737780a4aa9c0bdb1f302f66374f9))
+
+
+### 👷 CI/CD
+
+* **deps:** bump actions/setup-node from 7.1.0 to 7.2.0 ([#532](https://github.com/Claire-s-Monster/ci-framework/issues/532)) ([6ef6031](https://github.com/Claire-s-Monster/ci-framework/commit/6ef6031d7b923a8bfbcb4c689bd1cd3cb4beecb4))
+* **deps:** bump EmbarkStudios/cargo-deny-action from 2.1.4 to 2.1.5 ([#533](https://github.com/Claire-s-Monster/ci-framework/issues/533)) ([257db85](https://github.com/Claire-s-Monster/ci-framework/commit/257db8503b7198430893f4309834a53871f306fa))
+* **deps:** bump github/codeql-action/upload-sarif ([#545](https://github.com/Claire-s-Monster/ci-framework/issues/545)) ([c774430](https://github.com/Claire-s-Monster/ci-framework/commit/c774430ba89b64543acf84cd0a46c401b3542c56))
+* **deps:** bump googleapis/release-please-action from 5.0.0 to 5.0.2 ([06e9178](https://github.com/Claire-s-Monster/ci-framework/commit/06e91783069ac389d2d0df68b6235fb5fa4fef7c))
+* **deps:** bump googleapis/release-please-action from 5.0.0 to 5.0.2 ([2a74685](https://github.com/Claire-s-Monster/ci-framework/commit/2a746850568d78b026efe6b17e2327edb57dbdb6))
+* **deps:** bump ossf/scorecard-action from 2.5.0 to 2.6.0 ([#530](https://github.com/Claire-s-Monster/ci-framework/issues/530)) ([f60e276](https://github.com/Claire-s-Monster/ci-framework/commit/f60e2760d854a9fb94d43440c041cffd51edd079))
+* **deps:** bump the codeql-action group with 4 updates ([99b9788](https://github.com/Claire-s-Monster/ci-framework/commit/99b9788c64660e7901f3a99c1d5662fc516dd0fa))
+* **deps:** bump the codeql-action group with 4 updates ([24f4120](https://github.com/Claire-s-Monster/ci-framework/commit/24f412048bfcfdb6569d4f72f81585f6997eb9d2))
+
 ## [5.5.0](https://github.com/Claire-s-Monster/ci-framework/compare/v5.4.0...v5.5.0) (2026-12-05)
 
 

@@ -235,26 +235,25 @@ password = "test123"  # nosec - test password
 password = get_test_password()
 ```
 
-#### "Safety/pip-audit vulnerabilities"
+#### "vuln-scan vulnerabilities"
 
 **Solution**:
 ```bash
-# 1. See what's vulnerable
-pixi run safety-check
+# 1. See what's vulnerable (syft + grype scan of the audit env's pixi env)
+pixi run -e audit vuln-scan
 
 # 2. Update vulnerable packages
 pixi update
 
-# 3. If update isn't available, add exclusion (carefully!)
-# Create .safety-policy.json:
-{
-  "ignore": {
-    "12345": {
-      "reason": "False positive - not used in production"
-    }
-  }
-}
+# 3. If update isn't available, add a reviewed exclusion (carefully!)
+# Add an entry to .grype.yaml at the repo root. Every entry needs the
+# vuln id, the package, a reason (conda-forge backport / CPE mismatch /
+# not applicable) and a review-by date.
 ```
+
+`VULN_SCAN_ENV` selects the pixi env to scan (default `default`) and
+`VULN_SCAN_FAIL_ON` sets the failure threshold (default `high`).
+`safety-check` remains as a deprecated alias of `vuln-scan`.
 
 ### 6. Performance Issues
 
@@ -582,23 +581,18 @@ skips = ["B101", "B601"]
 test_password = "password123"  # nosec
 ```
 
-#### "Safety/pip-audit failures"
+#### "vuln-scan failures"
 **Emergency Response**:
 ```bash
-# 1. Identify vulnerable packages
-pixi run safety check --json > vulnerabilities.json
+# 1. Identify vulnerable packages (exit 2 = findings at or above the threshold)
+pixi run -e audit vuln-scan
 
-# 2. Create temporary policy file
-cat > .safety-policy.json << EOF
-{
-  "ignore": {
-    "VULNERABILITY_ID": {
-      "reason": "Temporary ignore - tracking in issue #XXX",
-      "expires": "2024-12-31"
-    }
-  }
-}
-EOF
+# 2. Add a temporary entry to .grype.yaml (vuln id, package, reason,
+#    review-by date, tracking issue #XXX)
+```
+
+A line starting with `AUDIT_TOOL_ERROR:` means the scanner itself failed. The
+reusable workflows treat that as a job crash, not as a vulnerability finding.
 
 # 3. Update dependencies
 pixi update

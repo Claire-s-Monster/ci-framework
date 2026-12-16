@@ -1,11 +1,15 @@
 # Oracle Guard caller template - CI Framework
-# WEAKER FALLBACK only. The preferred setup is an org ruleset "Require workflows
-# to pass" that runs reusable-oracle-guard.yml from ci-framework at a pinned ref;
-# that is the only mode a pull request cannot tamper with. Use this stub where
-# org required workflows are not available. See docs/oracle-guard.md for the
-# full adoption standard (ruleset settings, the two Apps, CODEOWNERS lines).
+# This stub is the enforcement path for public repositories, where org "Require
+# workflows to pass" rulesets are not available. Private/internal repos in orgs
+# that have them can use that ruleset instead (it runs reusable-oracle-guard.yml
+# from ci-framework at a pinned ref). See docs/oracle-guard.md for the full
+# adoption standard (ruleset settings, the two Apps, CODEOWNERS lines).
 #
 # Save it as .github/workflows/oracle-guard.yml and put that path under CODEOWNERS.
+# Public repos: since 2026-12-02 GitHub blocks pull_request_target unless the repo
+# has an Actions event policy allowing it. Add one scoped to this file path only,
+# or every run ends in startup_failure. See docs/oracle-guard.md, "Allow
+# pull_request_target (public repos)".
 # This mode rests on code-owner review of the stub: whoever can merge a change to
 # it can disable the guard.
 # pull_request_target is deliberate: GitHub takes this file from the BASE branch,

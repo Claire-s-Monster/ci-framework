@@ -14,8 +14,8 @@ It has five parts. Each one covers a gap the others leave open:
 
 1. `reusable-oracle-guard.yml`, run from a ref the pull request cannot change.
 2. A dedicated **approver** GitHub App that posts the approval check-runs. Its
-   key lives only with the auditor and reviewer tooling, which must confirm
-   the ruleset has no bypass actors before every approval.
+   key lives only with the auditor and reviewer tooling. The repository owner,
+   not the App, attests the ruleset has no bypass actors.
 3. A separate, read-only **guard** GitHub App that lets the workflow read the
    branch rules and each ruleset's enforcement.
 4. A repository ruleset that requires code-owner review, with no bypass actors.
@@ -54,12 +54,10 @@ change oracle rows and still get a green merge.
 - **Bypass actors are hidden from read-only tokens.** GitHub returns a
   ruleset's `bypass_actors` only to callers with write access to the ruleset
   ([Get a repository ruleset](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)).
-  The guard App must stay read-only (its key is an Actions secret), so the
-  guard cannot see them. The check moves to the approver App, whose key lives
-  outside Actions: its tooling reads each ruleset with write-level access and
-  refuses to approve while any bypass actor exists or any ruleset is not
-  active. An approver check-run on the candidate SHA therefore attests "no
-  bypass actors".
+  Neither the guard nor the approver can see them with Administration: read.
+  A live probe confirmed it: an Administration: read App token got the ruleset
+  with the field omitted (MementoRC/hb-market-connector Actions run
+  47908008132). The repository owner attests that the list is empty.
 - **File names are attacker-controlled.** A path with a newline could inject a
   workflow command into the log. Every path the guard prints has control
   characters replaced with `?` and `%` escaped, so each diagnostic stays one
@@ -71,10 +69,14 @@ approval only from sources no workflow can write: the approver App's
 check-runs (matched by App ID and the exact candidate SHA) and GitHub review
 history (enforced by the ruleset). And it reads the ruleset back through the
 API and fails closed when it can't prove the settings it can see. Bypass
-actors are the one setting it relies on the approver's attestation for.
+actors are the one setting nobody verifies: the repository owner attests them.
 
-Only the org required-workflow mode can't be tampered with from a pull
-request. The `pull_request_target` stub is a weaker fallback: it rests on
+Org required workflows are not available for public repositories, so there the
+`pull_request_target` caller stub is the enforcement path, and the only one. The
+caller never checks out or runs PR code. It needs a repository Actions event
+policy (see "Allow pull_request_target (public repos)"). Where an org has
+required workflows (private and internal repositories), they remain an option
+and are the only mode a pull request cannot tamper with. The stub rests on
 code-owner review of the stub, because anyone who can merge a change to the
 stub can disable the guard for later pull requests.
 
@@ -85,7 +87,8 @@ These are carried into the standard as hard rules:
 1. **The PR could rewrite its own workflow.** The workflow ran from the PR's
    merge ref. The gate code and checksum script were checked out from the base,
    but the PR could still rewrite the jobs and pass. Fix: an org ruleset
-   required workflow, or the `pull_request_target` fallback.
+   required workflow (where available), or the `pull_request_target` caller
+   stub.
 2. **The approval record could be forged.** The "approved SHA" was a commit
    status that the workflow wrote itself, so a rewritten workflow could forge
    it. Fix: approval comes only from a check-run whose numeric `app.id` is the
@@ -202,13 +205,35 @@ The guard hashes committed git blobs, so the manifest must too. Hashing the
 checkout instead (`xargs -0 sha256sum`) breaks under CRLF conversion or any
 smudge filter. Oracle file names must not contain a newline.
 
+#### Manifest format accepted by the guard
+
+Each line is `<sha256>` plus two spaces (or a space and `*`) plus the path. The
+hash is lowercase hex. Line order does not matter, the final newline is
+optional, CR is stripped and blank lines are skipped. A duplicate path is
+rejected. Paths are repository-relative, start with the oracle path exactly,
+and are not normalised, so `./tests/...` fails.
+
+Every committed file under the oracle path except the manifest must be listed
+and must be a regular file (mode 100644 or 100755). Gitlinks and symlinks are
+rejected, and so is an entry with no matching file. Hashes come from the
+committed blobs on the merge candidate (`git cat-file blob`, not `sha256sum -c`),
+so generate the manifest from staged or committed content, as the recipe does.
+
+A generator such as market-connector's `tests/acceptance/oracle/tools/manifest.py`
+writes a compatible manifest. It skips gitlinks silently, while the guard rejects
+any non-regular file under the oracle path. Keep submodules out of the oracle
+directory; the mismatch fails closed, not open.
+
 ## Setup
 
-### 1. Enforcement: org ruleset (preferred, tamper-proof)
+### 1. Enforcement: org ruleset (private and internal repositories)
 
-Create an **organization ruleset** that targets the adopting repositories and
-their default and release branches. Add the rule **Require workflows to pass
-before merging**, pointing at
+Org rulesets with required workflows are not available for public repositories.
+Public repositories use the caller stub in section 1b.
+
+For a private or internal repository, create an **organization ruleset** that
+targets the adopting repositories and their default and release branches. Add
+the rule **Require workflows to pass before merging**, pointing at
 `Claire-s-Monster/ci-framework/.github/workflows/reusable-oracle-guard.yml`
 pinned to a release tag or full commit SHA, never a branch. This is the only
 mode a pull request cannot tamper with: the workflow file comes from
@@ -216,7 +241,8 @@ ci-framework, not from the PR or its base branch.
 
 **Plan availability is unconfirmed.** Org rulesets with required workflows
 depend on the GitHub plan. The org owner must confirm that the plan supports
-them before relying on this path. Until that is confirmed, use the fallback.
+them before relying on this path. Until that is confirmed, use the caller stub
+(section 1b).
 
 If the repos use a merge queue, the required workflow also runs on
 `merge_group`. The approver App must then post its check-runs on the merge
@@ -226,38 +252,125 @@ Note that the org ruleset that *runs* the workflow is fine at org level. The
 rules the guard *verifies* (code-owner review and the pinned approval checks,
 section 4) must sit in a repository ruleset; see the rules-API check.
 
-### 1b. Enforcement: caller stub (weaker fallback)
+### 1b. Enforcement: caller stub (public repositories)
 
-Where org required workflows aren't available, copy
+This is the enforcement path for public repositories, where org required
+workflows aren't available. It also works anywhere else they aren't. Copy
 `templates/github/workflows/oracle-guard-caller-template.yml` to
 `.github/workflows/oracle-guard.yml`. It triggers on `pull_request_target`
 only (read from the base branch). Then add its check,
 `oracle-guard / Oracle Guard`, as a required status check in the ruleset below.
 
-This mode is weaker than the org ruleset. It rests on code-owner review of the
-stub: anyone who can merge a change to the stub can disable the guard for later
-pull requests, and a required check name can be reported by any workflow. Keep
-the stub under CODEOWNERS with no bypass.
+This mode rests on code-owner review of the stub: anyone who can merge a change
+to the stub can disable the guard for later pull requests, and a required check
+name can be reported by any workflow. Keep the stub under CODEOWNERS with no
+bypass. Because a workflow added by a pull request can report the same check
+name (pinning the check to the GitHub Actions app does not stop this, as that
+workflow also runs as Actions), put the whole `/.github/workflows/` directory
+under CODEOWNERS, not just the stub.
 
 The stub deliberately has no `merge_group` trigger: on `merge_group` GitHub
 runs the copy of the stub inside the queued pull request, which that pull
-request can edit. With a merge queue, use the org ruleset mode.
+request can edit. With a merge queue, use the org ruleset mode (private and
+internal repositories only).
 
 Never change the stub to `pull_request`, never add `paths:` or `merge_group`,
 and never add a step that runs code from the checkout. `pull_request_target`
 has access to secrets, which is safe only because nothing from the PR is
 checked out or executed.
 
+#### Allow `pull_request_target` (public repos)
+
+Since 2026-12-02, GitHub blocks `pull_request_target` in public repositories
+that have no explicit Actions event policy
+([default policy](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)).
+A blocked run ends in `startup_failure` after 0s with no jobs. The run
+annotation reads: "GitHub restricts `pull_request_target` on public
+repositories by default. To allow the event trigger, configure an Actions
+policy." Private and internal repositories are unaffected, and an existing
+applicable event policy is not replaced.
+
+Each adopting public repository adds a repository-level **Restrict events**
+workflow-execution policy that allows `pull_request_target` for the oracle
+guard workflow only:
+
+- **UI:** repository Settings > Actions (left sidebar) > Policies. Create a
+  policy with a Restrict events protection, target the workflow
+  `.github/workflows/oracle-guard.yml`, and set enforcement to Active.
+- **REST** (see [Actions policies](https://docs.github.com/en/rest/actions/policies)
+  and [controlling workflow execution](https://docs.github.com/en/actions/how-tos/administer/control-workflow-execution)):
+  `POST /repos/{owner}/{repo}/actions/policies` (org equivalent
+  `POST /orgs/{org}/actions/policies`), with headers
+  `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2026-03-10`,
+  `Content-Type: application/json` and a Bearer token. Also `GET` on the same path, and `GET`, `PUT` and
+  `DELETE /repos/{owner}/{repo}/actions/policies/{policy_id}`. Body:
+
+  ```json
+  {
+    "name": "Allow pull_request_target for oracle-guard",
+    "enforcement": "active",
+    "conditions": {
+      "workflow_path": {
+        "include": [".github/workflows/oracle-guard.yml"],
+        "exclude": []
+      }
+    },
+    "rules": [
+      {
+        "type": "restrict_action_events",
+        "parameters": {
+          "allowed_events": ["pull_request_target"]
+        }
+      }
+    ]
+  }
+  ```
+
+  `allowed_events` is an allow-list for the workflows the policy matches: events
+  not listed are blocked for them. List every event the file triggers on; the
+  template has one trigger, `pull_request_target`.
+
+Scope it to that one workflow path, not all workflows (`~ALL`). Allowing
+`pull_request_target` everywhere widens the attack surface for every other
+workflow in the repository. Schema points (API version 2026-03-10):
+
+- Set enforcement to `active`. `evaluate` only reports what would happen and
+  does not lift the default block, so a trial in `evaluate` mode still ends in
+  `startup_failure`. Scope the policy with `conditions.workflow_path` (include
+  and exclude globs) to `.github/workflows/oracle-guard.yml`.
+- If you add another trigger to the stub (for example `workflow_dispatch`),
+  add it to `allowed_events` too.
+- Repository-level `conditions` accept only `workflow_path`, with both
+  `include` and `exclude` arrays required (use an empty `exclude`). `~ALL`
+  must appear alone in `include`.
+- Update a policy with `PUT .../actions/policies/{policy_id}` (integer id).
+  Listing returns `{total_count, policies}`.
+
+To confirm, re-run the caller workflow on a pull request. It must not end in
+`startup_failure`; it should start and report `oracle-guard / Oracle Guard`.
+
+Not yet verified:
+
+- The token permission the policies endpoint needs is not documented. Repo
+  admin is the likely requirement, untested.
+- Whether `workflow_path` matches the caller file only or also the called
+  reusable workflow.
+- The body above is assembled from the documented schema, not copied from a
+  doc example.
+
+These will be confirmed when the first adopter (roth_planner) creates the
+policy and re-runs the caller.
+
 ### 2. The approver GitHub App
 
 Create a dedicated GitHub App, owned by the org, for the oracle auditor and the
 cross-model reviewer. Their check-runs are the approval record.
 
-- **Repository permissions:** Checks: read and write. Metadata: read. Plus
-  Administration as needed to read `bypass_actors`, which GitHub returns only
-  with write access to the ruleset, per
-  [GitHub's docs](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset).
-  Nothing else.
+- **Repository permissions:** Administration: read and Checks: write.
+  Metadata: read. Nothing else. Administration: write is deliberately not
+  granted (owner decision, 2026-12-07), so the approver cannot see
+  `bypass_actors`, which GitHub returns only with write access to the ruleset
+  ([docs](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)).
 - **Install it** only on repositories that adopt the standard.
 - The auditor posts `oracle-audit` and the cross-model reviewer posts
   `cross-model-review` (or whatever names you set in `required-check-names`) on
@@ -276,25 +389,37 @@ cross-model reviewer. Their check-runs are the approval record.
 
 #### Approver obligations
 
-The guard cannot see bypass actors, so the external tooling holding the
-approver key MUST, before posting any `success` check-run:
+The external tooling holding the approver key MUST, before posting any
+`success` check-run:
 
 - [ ] List every rule that applies to the base branch
       (`GET /repos/{o}/{r}/rules/branches/{base}`).
 - [ ] Read each ruleset behind them (`GET /repos/{o}/{r}/rulesets/{id}`, and
-      the org endpoint for org rulesets) with the approver App's write-level
-      token.
-- [ ] Refuse to approve if any ruleset's `bypass_actors` is missing, unreadable
-      or non-empty (the approver has write access, so a missing value there is
-      an error).
+      the org endpoint for org rulesets) with the approver App's
+      Administration: read token, because the rules endpoint does not return
+      `enforcement`.
 - [ ] Refuse to approve if any of those rulesets has `enforcement` other than
       `active`.
 - [ ] Post the check-run with `head_sha` set to the exact candidate SHA, and
       only after the checks above passed for that SHA.
 
-A `success` check-run from the approver App is the guard's only evidence that
-there are no bypass actors. Tooling that skips these steps silently removes
-that protection.
+A `success` check-run from the approver App attests the rules and enforcement
+it read at that SHA. It is NOT evidence about bypass actors. Tooling that
+skips these steps silently removes that protection.
+
+#### Owner obligations
+
+The repository owner holds the bypass-list duty, because no App in this design
+can read it:
+
+- [ ] Keep every ruleset that applies to the protected branches with an empty
+      bypass list.
+- [ ] Check it in Settings > Rules > Rulesets after any ruleset change (the UI
+      shows the list to admins). For org rulesets the same check is made at org
+      level by an organization admin.
+
+No App can verify this with the permissions this design grants. It is
+residual trust that the guard does not verify.
 
 ### 3. The guard GitHub App (read-only)
 
@@ -309,7 +434,7 @@ guard App:
   Assume a PR author can read them; the App must therefore be read-only.
   Giving it write access to see `bypass_actors` would hand a PR author a token
   that can edit or delete the very rulesets the guard checks. That is why the
-  bypass check lives with the approver App instead.
+  bypass list is attested by the repository owner instead.
 - It must not be the approver App. The guard looks up the guard App's ID from
   the minted token (`GET /apps/{slug}`) and fails with "Guard App is the
   approver App" if it equals `approver-app-id`.
@@ -366,12 +491,20 @@ contain:
     (`require_last_push_approval`)
   - Dismiss stale pull request approvals when new commits are pushed
     (`dismiss_stale_reviews_on_push`)
+  - Required approvals: at least 1 (`required_approving_review_count`)
+
+  GitHub never counts the PR author's own approval, so a code owner who
+  authored a PR cannot satisfy the review. Oracle-path PRs therefore need an
+  author other than the sole code owner (for example the CIFrameworkBot
+  identity), with the code owner approving. With the count at 0, GitHub let a
+  sole-code-owner author merge with zero approvals (#540).
 - **Require status checks to pass**, listing `oracle-audit` and
   `cross-model-review` with the source set to the approver App (not "any
-  source"), plus the fallback stub's check if you use it.
+  source"), plus the caller stub's check if you use it.
 - **Bypass list: empty.** No roles, teams, apps or deploy keys. A bypass actor
-  turns every rule above into a suggestion. The approver tooling enforces this
-  (see "Approver obligations"); the guard cannot see the list.
+  turns every rule above into a suggestion. The repository owner attests this
+  (see "Owner obligations"); neither the guard nor the approver can see the
+  list.
 
 Use rulesets, not classic branch protection. Classic protection needs admin to
 read, so the guard can't verify it. Org rulesets may add the same rules on top,
@@ -386,6 +519,7 @@ Every file that configures the gate is owned by the oracle owners:
 /tests/acceptance/oracle/                  @your-org/oracle-owners
 /tests/acceptance/oracle/MANIFEST.sha256   @your-org/oracle-owners
 /.github/workflows/oracle-guard.yml        @your-org/oracle-owners
+/.github/workflows/                        @your-org/oracle-owners
 /.github/CODEOWNERS                        @your-org/oracle-owners
 ```
 
@@ -402,7 +536,9 @@ is not the approver App. It then calls
 - the response is one or more pages, each a JSON array (a null or non-array
   page fails instead of being dropped);
 - a `pull_request` rule has `require_code_owner_review`,
-  `require_last_push_approval` and `dismiss_stale_reviews_on_push` all `true`;
+  `require_last_push_approval` and `dismiss_stale_reviews_on_push` all `true`,
+  and `required_approving_review_count` of at least 1 (a missing value counts
+  as 0 and fails; #540);
 - each required check name appears in a `required_status_checks` rule with
   `integration_id` equal to `approver-app-id`;
 - the ruleset supplying each of those rules is a **repository** ruleset with
@@ -413,12 +549,13 @@ is not the approver App. It then calls
 **Bypass actors are attested, not verified, here.** GitHub returns
 `bypass_actors` only to callers with write access to the ruleset
 ([docs](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)),
-so the read-only guard token normally doesn't see it. The guard handles
+so the read-only guard token normally doesn't see it. The approver App
+(Administration: read) doesn't see it either. The guard handles
 `bypass_actors` in four cases:
 
 - **Absent or `null`**: accepted as not visible to a read-only token. The
-  "no bypass actors" guarantee comes from the approver App's check-run (see
-  "Approver obligations"). The step summary says so on every run.
+  "no bypass actors" guarantee comes from the repository owner, not from any
+  check-run (see "Owner obligations"). The step summary says so on every run.
 - **Empty array**: pass.
 - **Non-empty array**: fail with "Ruleset has bypass actors".
 - **Any other type**: fail with "Cannot parse ruleset" (unparseable).
@@ -468,6 +605,8 @@ repositories with a stubbed `gh`.
   group head SHA, because the guard checks the candidate SHA it runs on.
 - Org-required workflows on fork PRs may not receive secrets. In that case a
   fork PR that changes the oracle fails closed at the rules check.
-- The approver tooling's bypass and enforcement checks (see "Approver
-  obligations") live outside this repository and must be implemented before
-  adoption; the guard cannot detect tooling that skips them.
+- Resolved (#525): the approver tooling no longer checks bypass actors. The
+  repository owner attests the bypass list is empty (see "Owner obligations").
+  The approver's rules-list, enforcement and `head_sha` checks live outside
+  this repository and must be implemented before adoption; the guard cannot
+  detect tooling that skips them.

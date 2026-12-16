@@ -4,7 +4,7 @@
 
 ## Overview
 
-The Security Scan Action provides comprehensive security vulnerability detection through a progressive 4-level security system. It integrates multiple specialized security tools (bandit, safety, pip-audit, semgrep, Trivy) with unified SARIF reporting and automated remediation guidance.
+The Security Scan Action provides comprehensive security vulnerability detection through a progressive 4-level security system. It integrates multiple specialized security tools (bandit, syft + grype, pip-audit, semgrep, Trivy) with unified SARIF reporting and automated remediation guidance.
 
 ## Action Metadata
 
@@ -25,7 +25,7 @@ The Security Scan Action provides comprehensive security vulnerability detection
     security-level: 'medium'
     enable-sarif: 'true'
     enable-bandit: 'true'
-    enable-safety: 'true'
+    enable-grype: 'true'
 ```
 
 ## API Reference
@@ -41,7 +41,7 @@ The Security Scan Action provides comprehensive security vulnerability detection
 
 **Security Level Characteristics:**
 - **Low**: Basic bandit analysis, non-blocking vulnerabilities
-- **Medium**: Bandit + safety + pip-audit, fail on vulnerabilities
+- **Medium**: Bandit + syft + grype + pip-audit, fail on vulnerabilities
 - **High**: Add semgrep pattern analysis, comprehensive detection
 - **Critical**: Add Trivy + SBOM generation, enterprise-grade scanning
 
@@ -102,8 +102,14 @@ The Security Scan Action provides comprehensive security vulnerability detection
 - **Default**: `'true'`
 - **Type**: String (boolean)
 
+#### `enable-grype`
+- **Description**: Enable syft + grype scanning of the installed pixi environment (`.pixi/envs/<env>`, run through `pixi exec`). Requires the environment to be installed first.
+- **Required**: No
+- **Default**: `'true'`
+- **Type**: String (boolean)
+
 #### `enable-safety`
-- **Description**: Enable safety dependency vulnerability scanning
+- **Description**: **Deprecated and ignored** (replaced by `enable-grype`, #546). Setting it to a non-default value emits a warning.
 - **Required**: No
 - **Default**: `'true'`
 - **Type**: String (boolean)
@@ -189,7 +195,7 @@ The Security Scan Action provides comprehensive security vulnerability detection
 #### `tools-executed`
 - **Description**: List of security tools that were executed (comma-separated)
 - **Type**: String
-- **Example**: `'bandit,safety,pip-audit'`
+- **Example**: `'bandit,grype,pip-audit'`
 
 #### `failed-tools`
 - **Description**: List of security tools that failed (comma-separated)
@@ -242,9 +248,7 @@ severity_level = "medium"
 exclude_paths = ["**/tests/**", "**/test_**"]
 skip_checks = ["B101"]  # Allow assert statements
 
-# Safety configuration
-[tool.ci-framework.security-scan.safety]
-ignore_ids = ["12345"]  # Ignore specific vulnerability IDs
+# Dependency vulnerability ignores (syft + grype) live in .grype.yaml at the repo root
 
 # Semgrep configuration
 [tool.ci-framework.security-scan.semgrep]
@@ -267,17 +271,17 @@ SECURITY_CONFIGS = {
         "timeout_per_tool": 60
     },
     "medium": {
-        "required_tools": ["bandit", "safety", "pip-audit"],
+        "required_tools": ["bandit", "grype", "pip-audit"],
         "fail_on_vulnerabilities": True,
         "timeout_per_tool": 120
     },
     "high": {
-        "required_tools": ["bandit", "safety", "pip-audit", "semgrep"],
+        "required_tools": ["bandit", "grype", "pip-audit", "semgrep"],
         "fail_on_vulnerabilities": True,
         "timeout_per_tool": 300
     },
     "critical": {
-        "required_tools": ["bandit", "safety", "pip-audit", "semgrep", "trivy"],
+        "required_tools": ["bandit", "grype", "pip-audit", "semgrep", "trivy"],
         "fail_on_vulnerabilities": True,
         "timeout_per_tool": 600
     }
@@ -343,12 +347,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Basic Security (Bandit + Safety)
+      - name: Basic Security (Bandit + syft/grype)
         uses: ./actions/security-scan
         with:
           security-level: 'medium'
           enable-bandit: 'true'
-          enable-safety: 'true'
+          enable-grype: 'true'
           enable-pip-audit: 'false'
           enable-semgrep: 'false'
           enable-trivy: 'false'
@@ -437,11 +441,12 @@ jobs:
 - **Output**: JSON reports with severity levels and confidence scores
 - **SARIF**: Native support for GitHub Security integration
 
-### Safety (Dependency Vulnerability Database)
-- **Purpose**: Check Python packages against known vulnerabilities
-- **Database**: PyUp.io vulnerability database
-- **Detects**: Known CVEs in installed packages
-- **Output**: JSON reports with CVE details and remediation advice
+### syft + grype (Dependency Vulnerability Scanning)
+- **Purpose**: Check the installed pixi environment (`.pixi/envs/<env>`) against known vulnerabilities. syft builds an SBOM covering conda-meta (native packages such as openssl, libcurl, zlib) and Python dist-info; grype matches that SBOM against vulnerability data.
+- **Run**: through `pixi exec -s syft -s grype`, both from conda-forge
+- **Ignores**: `.grype.yaml` at the repo root (vuln id, package, reason, review-by date)
+- **Output**: `grype-results.json`
+- **Why not safety**: it crashes (TypeError) in any env that contains httpx2. **Why not pip-audit alone**: it only matches PyPI names and misses native conda packages.
 
 ### pip-audit (Package Auditing)
 - **Purpose**: Audit Python packages for known vulnerabilities
@@ -510,7 +515,7 @@ jobs:
         with:
           # Higher security level if dependencies changed
           security-level: ${{ needs.changes.outputs.deps-changed == 'true' && 'high' || 'medium' }}
-          enable-safety: ${{ needs.changes.outputs.deps-changed == 'true' && 'true' || 'false' }}
+          enable-grype: ${{ needs.changes.outputs.deps-changed == 'true' && 'true' || 'false' }}
           enable-pip-audit: ${{ needs.changes.outputs.deps-changed == 'true' && 'true' || 'false' }}
 ```
 
@@ -558,7 +563,8 @@ jobs:
 # Manual tool installation
 - name: Install Security Tools
   run: |
-    pip install bandit safety pip-audit
+    pip install bandit pip-audit
+    # syft + grype run through pixi exec (no pip install)
     # For Semgrep
     pip install semgrep
     # For Trivy (Ubuntu)
@@ -591,8 +597,7 @@ jobs:
 [tool.ci-framework.security-scan.bandit]
 skip_checks = ["B101", "B601"]  # Skip assert and shell checks
 
-[tool.ci-framework.security-scan.safety]
-ignore_ids = ["12345", "67890"]  # Ignore specific CVEs
+# Dependency CVE ignores go in .grype.yaml at the repo root (vuln id, package, reason, review-by date)
 ```
 
 ### Performance Optimization
@@ -640,7 +645,7 @@ ignore_ids = ["12345", "67890"]  # Ignore specific CVEs
 | Tool | Typical Runtime | Resource Usage |
 |------|----------------|----------------|
 | Bandit | 10-60s | Low CPU, <500MB RAM |
-| Safety | 5-30s | Network dependent |
+| syft + grype | Not measured | Network dependent (grype vulnerability data) |
 | pip-audit | 10-45s | Network dependent |
 | Semgrep | 30s-5min | Medium CPU, <1GB RAM |
 | Trivy | 1-10min | High CPU, <2GB RAM |

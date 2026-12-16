@@ -5,6 +5,9 @@
 # Ensures PRs to main only come from approved source branches.
 # This enforces the workflow: feature → development → main
 #
+# The head branch must also live in this repository: fork PRs are rejected
+# even when their branch name is allowed (see docs/branch-policy.md).
+#
 # Allowed sources for PRs to main:
 # - development branch
 # - release-please branches (release-please--branches--*)
@@ -16,7 +19,7 @@ name: Branch Policy
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited]
 
 # Top level grants no write (OpenSSF Token-Permissions, #359); writes are job-scoped.
 permissions:
@@ -30,8 +33,18 @@ jobs:
       - name: Check source branch
         env:
           HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
         run: |
           echo "PR source branch: $HEAD_REF"
+          echo "PR source repository: $HEAD_REPO"
+
+          # A fork can reuse an allowed branch name (e.g. development), so the
+          # branch name alone proves nothing: the head must be this repository.
+          if [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            echo "::error::PRs to main must come from a branch in $BASE_REPO, not from fork '$HEAD_REPO'"
+            exit 1
+          fi
 
           # Allowed patterns for PRs to main
           ALLOWED_PATTERNS=(

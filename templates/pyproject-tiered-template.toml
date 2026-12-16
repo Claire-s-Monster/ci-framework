@@ -78,9 +78,23 @@ yamllint = "*"
 actionlint = "*"
 # Add project-specific dev tools here
 
+# Vulnerability scanning of installed pixi envs: syft SBOM scanned by grype (#546)
+[tool.pixi.feature.audit.dependencies]
+syft = ">=1.57"
+grype = ">=0.122"
+
+[tool.pixi.feature.audit.tasks]
+# Requires scripts/vuln-scan.sh and .grype.yaml copied from ci-framework.
+# Copy scripts/vuln-scan.sh from ci-framework into your repo. Tunables:
+# VULN_SCAN_ENV (env to scan, default `default`), VULN_SCAN_FAIL_ON (default `high`).
+vuln-scan = "bash scripts/vuln-scan.sh"
+
 [tool.pixi.environments]
 # Basic runtime environment
 default = {solve-group = "default"}
+
+# Vulnerability scan tooling only (syft + grype), isolated from the scanned envs
+audit = { features = ["audit"], no-default-feature = true }
 
 # Quality gate environments (tiered approach)
 quality = {features = ["quality"], solve-group = "default"}
@@ -137,8 +151,8 @@ emergency-fix = "pixi run lint-fix && pixi run format && pixi run test"
 # Security Scanning
 security-scan = "pixi run -e quality-extended security-scan-impl"
 security-scan-impl = "bandit -r {{ source_path }} --severity-level high -x {{ test_path }}"
-safety-check = "pixi run -e quality-extended safety-check-impl"
-safety-check-impl = "pip-audit --verbose"
+# DEPRECATED alias kept so callers that still name `safety-check` keep working.
+safety-check = "echo 'DEPRECATED: safety-check is an alias of vuln-scan (#546); switch to vuln-scan' >&2 && pixi run -e audit vuln-scan"
 complexity-check = "pixi run -e quality-extended complexity-check-impl"
 complexity-check-impl = "radon cc {{ source_path }} --min B"
 dead-code-check = "pixi run -e quality-extended dead-code-check-impl"

@@ -43,7 +43,7 @@ Modern software development requires **security by design** rather than security
 
 **Purpose**: Comprehensive validation for integration points
 **When to Use**: Pull requests, pre-merge validation, CI pipelines
-**Tools**: bandit, safety, pip-audit
+**Tools**: bandit, syft + grype, pip-audit
 
 #### Configuration Pattern
 ```yaml
@@ -59,7 +59,7 @@ Modern software development requires **security by design** rather than security
 
 #### Implementation Details
 - **Bandit**: Full AST security analysis (medium+ severity)
-- **Safety**: Dependency vulnerability database checks
+- **syft + grype**: Dependency vulnerability checks of the pixi env (`pixi run -e audit vuln-scan`)
 - **pip-audit**: Package vulnerability scanning
 - **Thresholds**: Fail on critical/high vulnerabilities
 - **Reporting**: SARIF integration with GitHub Security
@@ -68,7 +68,7 @@ Modern software development requires **security by design** rather than security
 
 **Purpose**: Comprehensive security validation for releases
 **When to Use**: Release branches, deployment validation, security audits
-**Tools**: bandit, safety, pip-audit, semgrep
+**Tools**: bandit, syft + grype, pip-audit, semgrep
 
 #### Configuration Pattern
 ```yaml
@@ -85,7 +85,7 @@ Modern software development requires **security by design** rather than security
 
 #### Implementation Details
 - **Bandit**: Complete security analysis (all severities)
-- **Safety**: Enhanced vulnerability checks with advisories
+- **syft + grype**: Enhanced vulnerability checks, including native conda packages in the pixi env
 - **pip-audit**: Comprehensive package security audit
 - **Semgrep**: Pattern-based security rule detection
 - **Reporting**: Detailed security reports with remediation guidance
@@ -169,38 +169,26 @@ import json
 data = json.loads(trusted_data)  # Safe serialization
 ```
 
-### Safety (Dependency Vulnerability Scanner)
+### syft + grype (Dependency Vulnerability Scanner)
 
-#### Configuration Patterns
-```json
-{
-  "safety_policy": {
-    "ignore": {
-      "12345": {
-        "reason": "False positive in development environment",
-        "expires": "2024-12-31"
-      }
-    },
-    "continue_on_error": false,
-    "audit_and_monitor": true
-  }
-}
-```
+safety was dropped (it crashes with a TypeError in any env that contains httpx2). pip-audit alone was not sufficient because it only matches PyPI names and misses native conda packages.
+
+#### Configuration Pattern
+Ignores live in `.grype.yaml` at the repo root. Every entry needs a vuln id, a package, a reason (conda-forge backport / CPE mismatch / not applicable) and a review-by date.
 
 #### Integration Strategy
 ```yaml
-# Comprehensive dependency scanning
+# Dependency vulnerability scan of the installed pixi env
 - name: Dependency Security Audit
   run: |
-    # Basic vulnerability check
-    safety check --json --output safety-results.json
+    # Default env (VULN_SCAN_ENV=default), fail on high (VULN_SCAN_FAIL_ON=high)
+    pixi run -e audit vuln-scan
 
-    # Policy-based checking with custom rules
-    safety check --policy-file .safety-policy.json
-
-    # SBOM-based scanning for supply chain
-    safety check --requirements requirements-all.txt
+    # Scan another env, fail only on critical
+    VULN_SCAN_ENV=ci VULN_SCAN_FAIL_ON=critical pixi run -e audit vuln-scan
 ```
+
+Exit codes: `0` clean, `2` findings at or above the threshold. A scanner failure prints a line starting with `AUDIT_TOOL_ERROR:`; the reusable workflows treat that as a crash that fails the job, not as findings.
 
 ### pip-audit (Package Security Auditing)
 
@@ -486,7 +474,7 @@ class SecurityMetrics:
   # Custom parallel execution
   strategy:
     matrix:
-      tool: [bandit, safety, pip-audit, semgrep]
+      tool: [bandit, grype, pip-audit, semgrep]
   steps:
     - name: ${{ matrix.tool }} Security Scan
       run: |
@@ -494,8 +482,8 @@ class SecurityMetrics:
           "bandit")
             bandit -r src/ --format json --output bandit-${{ github.run_id }}.json
             ;;
-          "safety")
-            safety check --json --output safety-${{ github.run_id }}.json
+          "grype")
+            pixi run -e audit vuln-scan
             ;;
           "pip-audit")
             pip-audit --format json --output pip-audit-${{ github.run_id }}.json
@@ -523,7 +511,7 @@ class SecurityMetrics:
 - name: Dependency Security Scan
   if: steps.changes.outputs.dependencies-changed == 'true'
   run: |
-    safety check --continue-on-error
+    pixi run -e audit vuln-scan
     pip-audit --desc
 ```
 
@@ -544,7 +532,6 @@ class SecurityMetrics:
   with:
     path: |
       bandit-baseline.json
-      safety-baseline.json
     key: security-baselines-${{ hashFiles('src/**/*.py') }}
 ```
 
@@ -599,7 +586,7 @@ bandit -r src/ --severity-level high --confidence-level high
 
 # Dependency check
 echo "Checking dependencies..."
-safety check --short-report
+pixi run -e audit vuln-scan
 
 # Pattern-based checks
 echo "Running security pattern detection..."
@@ -758,10 +745,9 @@ bandit -r src/ --baseline bandit-baseline.json
 # Solution: Graduated remediation
 
 # Focus on critical vulnerabilities first
-safety check --severity critical
+VULN_SCAN_FAIL_ON=critical pixi run -e audit vuln-scan
 
-# Use policy file for managed exceptions
-safety check --policy-file .safety-policy.json
+# Use .grype.yaml for managed exceptions (vuln id, package, reason, review-by date)
 ```
 
 #### 3. Performance Issues
@@ -800,7 +786,8 @@ jobs:
       - name: Assess Vulnerability Impact
         run: |
           # Check if vulnerability affects our code
-          safety check --vulnerability-id ${{ github.event.inputs.cve-id }}
+          # Scan, then look up ${{ github.event.inputs.cve-id }} in the grype output
+          pixi run -e audit vuln-scan
 
           # Generate impact assessment
           python scripts/vulnerability_impact.py \
@@ -813,7 +800,7 @@ jobs:
           pip-audit --fix --vulnerability-id ${{ github.event.inputs.cve-id }}
 
           # Verify fix
-          safety check
+          pixi run -e audit vuln-scan
 
           # Emergency deployment if critical
           if [[ "${{ steps.assess.outputs.severity }}" == "CRITICAL" ]]; then

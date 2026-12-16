@@ -119,6 +119,8 @@ SECURITY_TOOL_MARKERS = (
     "pip-audit",
     "detect-secrets",
     "safety",
+    "vuln-scan",
+    "grype",
     "trufflehog",
     "gitleaks",
     "semgrep",
@@ -135,6 +137,7 @@ DIRECT_SCANNER_COMMANDS = (
     "npm audit",
     "pip-audit",
     "safety",
+    "grype",
     "semgrep",
     "trufflehog",
 )
@@ -142,7 +145,7 @@ DIRECT_SCANNER_COMMANDS = (
 # A scanner name only counts in *command position*: the start of a logical line,
 # or straight after a `|`, `&&`, `||`, `;` or `(`, optionally behind `sudo`.
 # Matching anywhere in the body would classify the dependency-audit steps' own
-# `echo "::notice::No safety-check pixi task found"` as a scanner invocation.
+# `echo "::notice::No vuln-scan pixi task found"` as a scanner invocation.
 DIRECT_SCANNER_RE = re.compile(
     r"(?:^|[|&;(])\s*(?:sudo\s+)?(?:"
     + "|".join(re.escape(command) for command in DIRECT_SCANNER_COMMANDS)
@@ -602,8 +605,8 @@ def test_classifier_flags_a_pixi_task_scanner():
 @pytest.mark.parametrize(
     ("line", "expected"),
     [
-        ("pixi run -e ci safety-check", "safety-check"),
-        ('pixi run -e "$PIXI_ENV" safety-check', "safety-check"),
+        ("pixi run -e ci vuln-scan", "vuln-scan"),
+        ('pixi run -e "$PIXI_ENV" vuln-scan', "vuln-scan"),
         ('pixi run -e "$PIXI_ENV" "$AUDIT_TASK"', "$AUDIT_TASK"),
         ("pixi run --environment ${PIXI_ENV} ${TASK}", "${TASK}"),
         ("pixi run safety-check", "safety-check"),
@@ -655,7 +658,7 @@ def test_variable_task_resolves_through_env_and_input_default():
             inputs:
               audit-task:
                 type: string
-                default: safety-check
+                default: vuln-scan
         jobs:
           j:
             steps:
@@ -703,7 +706,7 @@ def test_classifier_ignores_a_notice_mentioning_a_scanner():
           fake-job:
             steps:
               - name: Say something
-                run: echo "::notice::No safety-check pixi task found"
+                run: echo "::notice::No vuln-scan pixi task found"
                 continue-on-error: true
         """
     )

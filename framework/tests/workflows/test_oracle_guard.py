@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import cast
 
 import pytest
 import yaml
@@ -517,6 +518,9 @@ def test_doc_covers_the_standard():
         "require_code_owner_review",
         "require_last_push_approval",
         "dismiss_stale_reviews_on_push",
+        "required_approving_review_count",
+        "Required approvals: at least 1",
+        "#540",
         "Bypass list: empty",
         "Administration: read",
         "/.github/CODEOWNERS",
@@ -537,6 +541,11 @@ def test_doc_covers_the_standard():
         "Bypass actors are attested, not verified, here",
     ):
         assert phrase in text, phrase
+    # The owner, not the approver App, attests the bypass list (#525).
+    assert "#### Owner obligations" in text
+    assert "write-level token" not in text
+    approver_section = text.split("#### Approver obligations", 1)[1].split("####", 1)[0]
+    assert "bypass_actors" not in approver_section
     # The guard no longer claims to verify bypass actors itself.
     assert "Cannot verify bypass actors" not in text
     assert "Cannot verify bypass actors" not in WORKFLOW.read_text(encoding="utf-8")
@@ -1453,6 +1462,7 @@ GOOD_FLAGS = {
     "require_code_owner_review": True,
     "require_last_push_approval": True,
     "dismiss_stale_reviews_on_push": True,
+    "required_approving_review_count": 1,
 }
 RULES_ENDPOINT = "repos/o/r/rules/branches/main"
 
@@ -1521,7 +1531,10 @@ def gh_calls(tmp_path: Path) -> str:
     return log.read_text(encoding="utf-8") if log.exists() else ""
 
 
-ATTESTED_LINE = "Bypass actors: attested by the approver App check-runs"
+ATTESTED_LINE = (
+    "Bypass actors: not visible to any token in this design; the repository owner "
+    "attests the bypass list is empty, and it is not verified here."
+)
 
 
 def step_summary(tmp_path: Path) -> str:
@@ -1543,6 +1556,51 @@ def test_rules_pass_for_a_compliant_repository_ruleset(tmp_path: Path):
 
 
 @requires_jq
+def test_rules_pass_with_one_required_approval(tmp_path: Path):
+    """#540: required_approving_review_count == 1 satisfies the rules check."""
+    flags = {"required_approving_review_count": 1}
+    code, out, _ = run_rules(tmp_path, rules_fixtures(flags=flags))
+    assert code == 0, out
+
+
+@requires_jq
+def test_rules_fail_with_zero_required_approvals(tmp_path: Path):
+    """#540: count 0 with all three booleans true must fail.
+
+    GitHub let a sole-code-owner author merge with zero approvals (rule suite
+    5671195839, hb-market-connector #401).
+    """
+    flags = {"required_approving_review_count": 0}
+    code, out, _ = run_rules(tmp_path, rules_fixtures(flags=flags))
+    assert code != 0, out
+    assert "title=Code-owner review not enforced" in out
+    assert "required_approving_review_count" in out
+
+
+@requires_jq
+def test_rules_fail_when_the_approval_count_is_missing(tmp_path: Path):
+    """#540: a missing count is treated as 0."""
+    fixtures = rules_fixtures()
+    rules = cast("list[dict[str, dict[str, object]]]", fixtures[RULES_ENDPOINT])
+    for rule in rules:
+        rule["parameters"].pop("required_approving_review_count", None)
+    code, out, _ = run_rules(tmp_path, fixtures)
+    assert code != 0, out
+    assert "title=Code-owner review not enforced" in out
+
+
+@requires_jq
+@pytest.mark.parametrize("count", ["0", "1", True, [], None], ids=repr)
+def test_rules_fail_when_the_approval_count_is_not_a_number(tmp_path: Path, count):
+    """#540: jq orders strings, booleans-as-true and arrays above numbers, so a
+    non-numeric count must not satisfy ``>= 1``."""
+    flags = {"required_approving_review_count": count}
+    code, out, _ = run_rules(tmp_path, rules_fixtures(flags=flags))
+    assert code != 0, out
+    assert "title=Code-owner review not enforced" in out
+
+
+@requires_jq
 @pytest.mark.parametrize(
     "fixtures",
     [rules_fixtures(hide_bypass=True), rules_fixtures(bypass=None)],
@@ -1552,7 +1610,8 @@ def test_rules_pass_when_bypass_actors_are_not_visible(tmp_path: Path, fixtures)
     """GitHub returns bypass_actors only with write access to the ruleset.
 
     The read-only guard token never sees it, so absence must not fail: the
-    approver App's check-run attests "no bypass actors" (docs/oracle-guard.md).
+    repository owner attests the bypass list is empty and the guard does not
+    verify it (docs/oracle-guard.md, "Owner obligations").
     On ad68579 this failed with "Cannot verify bypass actors".
     """
     code, out, _ = run_rules(tmp_path, fixtures)
@@ -1627,6 +1686,11 @@ def test_rules_do_not_count_org_rulesets(tmp_path: Path):
         ),
         (
             rules_fixtures(flags={"require_code_owner_review": False}),
+            "Code-owner review not enforced",
+        ),
+        # #540: zero required approvals let a sole-code-owner author merge alone.
+        (
+            rules_fixtures(flags={"required_approving_review_count": 0}),
             "Code-owner review not enforced",
         ),
         (rules_fixtures(integration=15368), "Check not pinned to App"),

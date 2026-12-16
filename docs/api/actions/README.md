@@ -23,7 +23,7 @@ The CI Framework provides a comprehensive suite of GitHub Actions designed to wo
 #### 2. [Security Scan Action](security-scan.md)
 **Purpose**: Comprehensive security vulnerability detection
 **Use case**: Identify security issues before they reach production
-**Tools**: Bandit, safety, pip-audit, semgrep, Trivy
+**Tools**: Bandit, syft + grype, pip-audit, semgrep, Trivy
 
 ```yaml
 - uses: ./actions/security-scan

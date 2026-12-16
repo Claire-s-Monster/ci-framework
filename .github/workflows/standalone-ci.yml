@@ -304,24 +304,24 @@ jobs:
         working-directory: ${{ env.PACKAGE_PATH }}
         run: |
           pixi run -e quality-extended security-scan
-      - name: "Run pip-audit (dependency vulnerabilities)"
+      - name: "Run vuln-scan (syft + grype, installed pixi env)"
         working-directory: ${{ env.PACKAGE_PATH }}
         run: |
-          pixi run -e quality-extended safety-check
+          pixi run -e audit vuln-scan
       - name: "Automated License Compliance Scanning"
         if: github.event_name == 'pull_request'
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5
         with:
           allow-licenses: ${{ env.ALLOWED_LICENSES }}
       - name: "Initialize CodeQL"
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934  # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3  # v4
         with:
           languages: 'python'
           # codeql-action reads empty optional inputs as unset, so '' is a no-op.
           config-file: ${{ env.CODEQL_CONFIG_FILE }}
           packs: ${{ env.CODEQL_PACKS }}
       - name: "Perform CodeQL Analysis"
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934  # v4
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3  # v4
 
   # ==========================================================================
   # Job 6: Performance Analysis

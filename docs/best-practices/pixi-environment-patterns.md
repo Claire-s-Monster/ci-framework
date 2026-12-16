@@ -85,9 +85,8 @@ quality = { depends-on = ["test", "lint", "typecheck"] }
 
 ```toml
 [tool.pixi.feature.quality-extended.dependencies]
-# Security scanning
+# Security scanning (dependency vuln-scan lives in the audit feature: syft + grype)
 bandit = ">=1.7.0"
-safety = ">=2.0.0"
 pip-audit = ">=2.6.0"
 
 # Advanced code analysis
@@ -287,7 +286,7 @@ quality = { depends-on = ["test", "lint", "typecheck"] }
 [tool.pixi.tasks]
 # TIER 2: Extended Validation
 security = "pixi run -e quality-extended security-impl"
-security-impl = "bandit -r framework/ && safety check"
+security-impl = "bandit -r framework/ && pixi run -e audit vuln-scan"
 complexity = "pixi run -e quality-extended complexity-impl"
 complexity-impl = "radon cc framework/ --min B"
 

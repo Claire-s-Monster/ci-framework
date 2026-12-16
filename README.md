@@ -124,7 +124,7 @@ jobs:
 
 **Security Tools Integrated:**
 - **bandit** - AST-based Python security analysis
-- **safety** - Dependency vulnerability scanning
+- **syft + grype** - SBOM and vulnerability scanning of the installed pixi environment (`pixi run -e audit vuln-scan`)
 - **pip-audit** - Package auditing for known CVEs
 - **semgrep** - Pattern-based security detection
 - **Trivy** - Container scanning and SBOM generation
@@ -391,7 +391,6 @@ pytest-benchmark = "*"  # For performance benchmarking
 # Security scanning
 detect-secrets = "*"
 bandit = "*"
-safety = "*"
 
 [tool.pixi.feature.quality.tasks]
 # REQUIRED: Standard task names used by CI workflows
@@ -684,7 +683,7 @@ ci-framework/
 - **Dedicated bot account**: Isolated CI identity with minimal required permissions
 - **GPG-signed commits**: All automated commits cryptographically verified
 - **Organization secrets**: Centralized secure credential management
-- **Multi-layer security scanning**: bandit, safety, pip-audit, semgrep, Trivy
+- **Multi-layer security scanning**: bandit, syft + grype, pip-audit, semgrep, Trivy
 - **SARIF integration**: Upload security findings to GitHub Security tab
 - **SBOM generation**: Software Bill of Materials for supply chain security
 

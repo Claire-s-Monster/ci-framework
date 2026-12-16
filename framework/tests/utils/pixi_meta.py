@@ -45,9 +45,19 @@ PIXI_RUN_TASK_RE = re.compile(
 
 
 def load_tasks() -> dict:
-    """Load the [tool.pixi.tasks] table from pyproject.toml."""
-    data = tomllib.loads(PYPROJECT.read_text())
-    return data["tool"]["pixi"]["tasks"]
+    """Load the [tool.pixi.tasks] table from pyproject.toml.
+
+    Tasks declared under `[tool.pixi.feature.<name>.tasks]` are merged in:
+    `vuln-scan` lives in the `audit` feature because that env has
+    no-default-feature and so cannot see the base task table (#546). Base
+    tasks win on a name clash.
+    """
+    pixi = tomllib.loads(PYPROJECT.read_text())["tool"]["pixi"]
+    tasks: dict = {}
+    for feature in (pixi.get("feature") or {}).values():
+        tasks.update(feature.get("tasks") or {})
+    tasks.update(pixi["tasks"])
+    return tasks
 
 
 def task_cmd(task: dict | str) -> str | None:

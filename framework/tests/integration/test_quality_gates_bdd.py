@@ -42,7 +42,7 @@ class TestQualityGatesBDD:
         Given a project with quality tiers configured
         When I run quality gates with tier "extended"
         Then essential tier + security checks should execute
-        And security scans (bandit, safety, pip-audit) should run
+        And security scans (bandit, grype, pip-audit) should run
         And execution time should be ≤ 5 minutes
         And all critical violations must fail the pipeline
         """

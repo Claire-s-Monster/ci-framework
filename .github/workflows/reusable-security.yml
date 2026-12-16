@@ -3,7 +3,7 @@
 # REUSABLE SECURITY SCANNING - Multi-Language Dependency & Code Security
 # ============================================================================
 # Auto-detects languages and runs appropriate security scans:
-# - Dependency audits (pixi safety-check, cargo-audit, cargo-deny, npm audit)
+# - Dependency audits (pixi vuln-scan, cargo-audit, cargo-deny, npm audit)
 # - SAST (Semgrep; CodeQL only when `codeql: true`, see below)
 # - Secret scanning (TruffleHog)
 # - Security posture (OpenSSF Scorecard)
@@ -51,11 +51,20 @@ on:
       pixi-environment:
         description: >-
           Pixi environment the Python dependency audit installs and runs
-          `safety-check` in. An exit code of 127 (tool not installed) skips the
-          audit with a warning instead of failing.
+          the `audit-task` pixi task in. An exit code of 127 (tool not
+          installed) skips the audit with a warning instead of failing.
         required: false
         type: string
         default: 'ci'
+      audit-task:
+        description: >-
+          Name of the pixi task the Python dependency audit job runs in
+          pixi-environment. If the task does not exist the audit is skipped.
+          The default `vuln-scan` falls back to a legacy `safety-check` task
+          with a warning when `vuln-scan` is not defined (#546).
+        required: false
+        type: string
+        default: 'vuln-scan'
       languages:
         description: "Comma-separated languages to check (auto-detect if empty)"
         required: false
@@ -265,25 +274,42 @@ jobs:
         id: audit
         env:
           PIXI_ENV: ${{ inputs.pixi-environment }}
+          AUDIT_TASK: ${{ inputs.audit-task }}
+          # vuln-scan.sh scans the env this job installed and selected.
+          VULN_SCAN_ENV: ${{ inputs.pixi-environment }}
         run: |
-          # Use the project's safety-check pixi task if available.
+          # Use the project's audit pixi task (default vuln-scan) if available.
           # status output: ok | skipped | missing-tool | crashed | findings.
-          if pixi task list -e "$PIXI_ENV" 2>/dev/null | grep -qF -- safety-check; then
-            echo "Running project safety-check task..."
+          # The default vuln-scan falls back to a legacy safety-check task so
+          # consumers that have not adopted vuln-scan yet keep being audited.
+          # Exact task-name match: split the listing into tokens, so a longer
+          # name (e.g. vuln-scan-x) is not mistaken for the task.
+          has_task() {
+            pixi task list -e "$PIXI_ENV" 2>/dev/null | tr -s ', \t' '\n' | grep -qxF -- "$1"
+          }
+          if [ "$AUDIT_TASK" = "vuln-scan" ] \
+            && ! has_task "$AUDIT_TASK" \
+            && has_task "safety-check"; then
+            echo "::warning title=vuln-scan task missing::No vuln-scan task in env $PIXI_ENV; falling back to the legacy safety-check task. Add a vuln-scan task (syft + grype) to your pixi project (#546)."
+            AUDIT_TASK="safety-check"
+          fi
+          if has_task "$AUDIT_TASK"; then
+            echo "Running project $AUDIT_TASK task..."
             set -o pipefail
             LOG="${RUNNER_TEMP:-/tmp}/dep-audit.log"
             rc=0
             # pipefail makes the pipeline status the audit task's own exit code.
-            pixi run -e "$PIXI_ENV" safety-check 2>&1 | tee "$LOG" || rc=$?
+            pixi run -e "$PIXI_ENV" "$AUDIT_TASK" 2>&1 | tee "$LOG" || rc=$?
             if [ "$rc" -eq 0 ]; then
               echo "status=ok" >> "$GITHUB_OUTPUT"
             elif [ "$rc" -eq 127 ]; then
               # 127 = command not found: the audit tool is not installed, which
               # is a setup gap, not a vulnerability finding.
-              echo "::warning title=Audit tool missing::The audit tool for safety-check is not installed in env $PIXI_ENV (exit 127); skipping dependency audit."
+              echo "::warning title=Audit tool missing::The audit tool for task '$AUDIT_TASK' is not installed in env $PIXI_ENV (exit 127); skipping dependency audit."
               echo "status=missing-tool" >> "$GITHUB_OUTPUT"
-            elif [ "$rc" -gt 128 ] || grep -qF 'Traceback (most recent call last)' "$LOG"; then
-              # A Python traceback, or an exit above 128 (killed by a signal,
+            elif [ "$rc" -gt 128 ] || grep -qF 'Traceback (most recent call last)' "$LOG" || grep -q '^AUDIT_TOOL_ERROR:' "$LOG"; then
+              # A Python traceback, an AUDIT_TOOL_ERROR marker (syft/grype failed
+              # as tools, vuln-scan.sh), or an exit above 128 (killed by a signal,
               # e.g. 139 segfault, 137 SIGKILL/OOM), means the audit tool itself
               # crashed, so the audit did not complete; that is not a finding.
               echo "::error title=Dependency audit tool crashed::The dependency audit did not complete because the audit tool crashed (traceback or killed by signal, exit $rc); this is not a vulnerability finding. Check the audit tool and its dependencies."
@@ -295,8 +321,8 @@ jobs:
               exit "$rc"
             fi
           else
-            echo "::notice::No safety-check pixi task found — skipping dependency audit"
-            echo "Add a safety-check task to your pixi environment to enable auditing"
+            echo "::notice::No $AUDIT_TASK pixi task found — skipping dependency audit"
+            echo "Add a $AUDIT_TASK task to your pixi environment to enable auditing"
             echo "status=skipped" >> "$GITHUB_OUTPUT"
           fi
         continue-on-error: true
@@ -334,7 +360,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda  # v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa  # v2
 
   js-dep-audit:
     name: "📦 JS/TS Dependency Audit"
@@ -382,7 +408,7 @@ jobs:
         continue-on-error: true
       - name: Upload SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3  # v4
         with:
           sarif_file: semgrep.sarif
           category: semgrep
@@ -419,7 +445,7 @@ jobs:
         with:
           token: ${{ secrets.CI_BOT_TOKEN }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934  # v4
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3  # v4
         with:
           languages: ${{ matrix.language }}
           # c-cpp uses build-mode: none so a repo with no C/C++ build system
@@ -431,14 +457,14 @@ jobs:
           config-file: ${{ inputs.codeql-config-file }}
           packs: ${{ inputs.codeql-packs }}
       - if: matrix.language != 'c-cpp'
-        uses: github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934  # v4
+        uses: github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3  # v4
       # upload: true uses the native code-scanning path so the aggregate `CodeQL`
       # check reports success instead of `neutral` (issue #222). The upload
       # authenticates via CI_BOT_TOKEN (a PAT with the security_events scope)
       # when set, or falls back to github.token — which now actually reaches
       # this job when the caller grants security-events: write, since the
       # job no longer narrows permissions itself (#306, #352).
-      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934  # v4
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3  # v4
         continue-on-error: true
         with:
           upload: true
@@ -459,7 +485,7 @@ jobs:
           fetch-depth: 0
       - name: TruffleHog scan
         id: trufflehog
-        uses: trufflesecurity/trufflehog@d232362a64a09a9e7d58267b8f5acef00ae90e23  # v3.100.0
+        uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71  # v3.100.1
         with:
           extra_args: --only-verified
         continue-on-error: true
@@ -519,13 +545,13 @@ jobs:
         with:
           persist-credentials: false
       # Pinned to v2.5.0: v2.6.0 image manifest 404s on ghcr (ossf/scorecard-action#1752). Restore v2.6.x once fixed.
-      - uses: ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e  # v2.5.0
+      - uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5  # v2.6.0
         with:
           results_file: scorecard.sarif
           results_format: sarif
           publish_results: true
       - name: Upload Scorecard SARIF
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3  # v4
         with:
           sarif_file: scorecard.sarif
           category: scorecard

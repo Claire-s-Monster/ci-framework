@@ -127,9 +127,13 @@ jobs:
         run: |
           pixi install --locked -e quality-extended || exit 1
           ls -la .pixi
-      - name: "Run pip-audit (dependency vulnerabilities)"
+      - name: "Install Audit Dependencies (syft + grype)"
         run: |
-          pixi run -e quality-extended safety-check
+          pixi install --locked -e audit || exit 1
+          pixi install --locked -e default || exit 1
+      - name: "Run vuln-scan (syft + grype, installed pixi env)"
+        run: |
+          pixi run -e audit vuln-scan
       - name: "Run Bandit (static analysis)"
         run: |
           pixi run -e quality-extended security-scan
@@ -140,11 +144,11 @@ jobs:
         run: |
           pixi run -e dev detect-secrets
       - name: "Initialize CodeQL"
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934  # v4
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3  # v4
         with:
           languages: python
       - name: "Perform CodeQL Analysis"
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934  # v4
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3  # v4
 
   unit-tests:
     name: "🧪 Unit Tests"

@@ -10,6 +10,7 @@ parse, so a non-vacuity test asserts steps and run blocks were actually found.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -363,7 +364,13 @@ def test_mint_runs_in_app_mode_after_decide_before_disarm():
 MODE_IF = "${{ !cancelled() && steps.trigger.outcome == 'success' }}"
 MINT_IF = (
     "${{ !cancelled() && steps.trigger.outcome == 'success' "
-    "&& steps.mode.outputs.app == 'true' }}"
+    "&& steps.mode.outputs.app == 'true' "
+    "&& steps.files.outputs.workflows != 'true' }}"
+)
+MINT_WORKFLOWS_IF = (
+    "${{ !cancelled() && steps.trigger.outcome == 'success' "
+    "&& steps.mode.outputs.app == 'true' "
+    "&& steps.files.outputs.workflows == 'true' }}"
 )
 
 
@@ -378,6 +385,7 @@ def test_if_matcher_rejects_mutated_conditions():
     assert not if_matches(
         "${{ !cancelled() && steps.mode.outputs.app == 'true' }}", MINT_IF
     )
+    assert not if_matches(MINT_WORKFLOWS_IF, MINT_IF)
     assert not if_matches("${{ !cancelled() }}", MODE_IF)
     assert not if_matches(MODE_IF.replace(" }}", " || true }}"), MODE_IF)
 
@@ -452,10 +460,7 @@ def test_disarm_step_runs_for_ineligible_after_mint_before_approve_and_merge():
     assert decide < mint < disarm < approve < merge
     step = steps()[disarm]
     assert if_matches(step["if"], DISARM_IF), step["if"]
-    assert (
-        step["env"]["GH_TOKEN"]
-        == "${{ steps.app-token.outputs.token || github.token }}"
-    )
+    assert step["env"]["GH_TOKEN"] == APP_TOKEN_EXPR
     assert_disarm_gated_on_boolean_armed(step["run"])
     assert "::notice title=Auto-merge disarmed" in step["run"]
     assert "::error title=Could not disarm auto-merge" in step["run"]
@@ -597,7 +602,10 @@ def test_metadata_uses_github_token_not_app_token():
     assert meta["with"]["github-token"] == "${{ github.token }}"
 
 
-APP_TOKEN_EXPR = "${{ steps.app-token.outputs.token || github.token }}"
+APP_TOKEN_EXPR = (
+    "${{ steps.app-token.outputs.token "
+    "|| steps.app-token-workflows.outputs.token || github.token }}"
+)
 
 
 APP_IDENTITY_STEPS = (
@@ -653,11 +661,30 @@ def is_metadata_step(step: dict) -> bool:
     )
 
 
+# gh api turns into a write request with any of these (a field implies POST).
+WRITE_FLAG_RE = re.compile(
+    r"(?<!\S)(?:-X|--method(?:=\S*)?|-f|-F|--field|--raw-field|--input)(?!\S)"
+)
+
+
+def is_file_listing_step(step: dict) -> bool:
+    """The verified read-only workflow-file detection: runs before the App token."""
+    run = str(step.get("run", ""))
+    return (
+        step.get("id") == "files"
+        and "run" in step
+        and "uses" not in step
+        and "gh api" in run
+        and "gh pr" not in run
+        and WRITE_FLAG_RE.search(run) is None
+    )
+
+
 def bare_github_token_steps(step_list: list[dict]) -> list[str]:
-    """Names of steps (other than metadata) whose env/with is a bare github.token."""
+    """Names of steps (other than metadata, file listing) with a bare github.token."""
     offenders = []
     for step in step_list:
-        if is_metadata_step(step):
+        if is_metadata_step(step) or is_file_listing_step(step):
             continue
         values = [*(step.get("env") or {}).values(), *(step.get("with") or {}).values()]
         if any(BARE_TOKEN_RE.fullmatch(str(v).strip()) for v in values):
@@ -991,6 +1018,196 @@ def test_security_template_declares_workflow_dispatch():
         r"reusable-security\.yml@v\d+\.\d+\.\d+\s+#\s*x-release-please-version",
         path.read_text(encoding="utf-8"),
     )
+
+
+# --- workflow-file PRs: github.token cannot merge them (disarm cause) ---------
+#
+# Confirmed from the PR timelines of #530, #532, #533: AutoMergeDisabledEvent,
+# actor github-actions, reasonCode workflow_policy_update_error, "Tried to create
+# or update workflow without `workflows` permission". Re-arming with the same
+# token is futile, so the workflow detects such PRs and uses a workflows-scoped
+# App token, or declines to arm in github.token mode.
+
+ENABLE_IF = (
+    "steps.decide.outputs.eligible == 'true' "
+    "&& (steps.files.outputs.workflows != 'true' "
+    "|| steps.mode.outputs.app == 'true')"
+)
+
+
+def named(name: str) -> dict:
+    found = [s for s in steps() if s.get("name") == name]
+    assert len(found) == 1, f"expected exactly one {name!r} step"
+    return found[0]
+
+
+def test_detect_step_is_read_only_and_precedes_mint_and_enable():
+    detect = step_index(lambda s: s.get("id") == "files")
+    decide = step_index(lambda s: s.get("id") == "decide")
+    mint = step_index(lambda s: s.get("id") == "app-token")
+    mint_wf = step_index(lambda s: s.get("id") == "app-token-workflows")
+    enable = step_index(lambda s: s.get("name") == ENABLE_STEP)
+    assert decide < detect < mint < mint_wf < enable
+    step = steps()[detect]
+    assert if_matches(step["if"], "steps.decide.outputs.eligible == 'true'")
+    assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert not has_interpolation(step["run"])
+    assert "--paginate" in step["run"]
+    assert '.github/workflows/"' in step["run"]
+    assert "previous_filename" in step["run"]
+    assert "|| true" not in step["run"]
+    assert "::error title=Cannot list changed files" in step["run"]
+    assert WRITE_FLAG_RE.search(step["run"]) is None
+    assert is_file_listing_step(step)
+
+
+def test_workflows_mint_is_scoped_and_only_for_workflow_prs():
+    mint = named("Mint GitHub App token (workflows)")
+    assert mint["id"] == "app-token-workflows"
+    assert if_matches(mint["if"], MINT_WORKFLOWS_IF)
+    assert mint["with"]["permission-workflows"] == "write"
+    plain = next(s for s in steps() if s.get("id") == "app-token")
+    assert "permission-workflows" not in plain["with"]
+    assert plain["uses"] == mint["uses"]
+
+
+def test_enable_is_skipped_in_token_mode_for_workflow_prs():
+    enable = named(ENABLE_STEP)
+    assert if_matches(enable["if"], ENABLE_IF)
+    warn = named("Warn: workflow changes need an App token")
+    assert "::warning title=Auto-merge not enabled" in warn["run"]
+    assert not has_interpolation(warn["run"])
+    condition = " ".join(str(warn["if"]).split())
+    assert condition == (
+        "steps.decide.outputs.eligible == 'true' "
+        "&& steps.files.outputs.workflows == 'true' "
+        "&& steps.mode.outputs.app != 'true'"
+    )
+
+
+def detect_script() -> str:
+    run = next(s for s in steps() if s.get("id") == "files")["run"]
+    assert "gh api" in run
+    return run
+
+
+JQ = shutil.which("jq")
+requires_gh_sim = pytest.mark.skipif(
+    BASH is None or JQ is None, reason="bash and jq are required"
+)
+FAKE_GH = """#!{bash}
+# Stand-in for `gh api --paginate PATH --jq EXPR`: apply EXPR to $FIXTURE with jq.
+[ "${{FAKE_GH_FAIL:-}}" = "1" ] && exit 1
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--jq" ]; then expr="$2"; fi
+  shift
+done
+exec {jq} -r "$expr" "$FIXTURE"
+"""
+
+
+def run_detect(tmp_path: Path, files: list[dict], fail: bool = False):
+    assert BASH is not None
+    assert JQ is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(FAKE_GH.format(bash=BASH, jq=JQ), encoding="utf-8")
+    gh.chmod(0o755)
+    fixture = tmp_path / "files.json"
+    fixture.write_text(json.dumps(files), encoding="utf-8")
+    out = tmp_path / "github_output"
+    out.write_text("", encoding="utf-8")
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "FIXTURE": str(fixture),
+        "FAKE_GH_FAIL": "1" if fail else "0",
+        "GITHUB_OUTPUT": str(out),
+        "REPO": "o/r",
+        "PR_NUMBER": "1",
+    }
+    proc = subprocess.run(  # noqa: S603
+        # `bash -e {0}` is the Actions default shell: deliberately no pipefail.
+        [BASH, "--noprofile", "--norc", "-e", "-c", detect_script()],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    return proc.returncode, proc.stdout, out.read_text(encoding="utf-8").splitlines()
+
+
+@requires_gh_sim
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ([{"filename": ".github/workflows/ci.yml"}], "workflows=true"),
+        (
+            [{"filename": "docs/x.md"}, {"filename": ".github/workflows/a.yml"}],
+            "workflows=true",
+        ),
+        (
+            [{"filename": "new.yml", "previous_filename": ".github/workflows/o.yml"}],
+            "workflows=true",
+        ),
+        (
+            [{"filename": "pixi.lock"}, {"filename": "pyproject.toml"}],
+            "workflows=false",
+        ),
+        ([{"filename": ".github/actions/x/action.yml"}], "workflows=false"),
+        ([{"filename": "docs/.github/workflows/x.md"}], "workflows=false"),
+        ([], "workflows=false"),
+    ],
+)
+def test_detect_script_classifies_fixture_prs(
+    tmp_path: Path, files: list[dict], expected: str
+):
+    code, _, outputs = run_detect(tmp_path, files)
+    assert code == 0
+    assert outputs == [expected]
+
+
+@requires_gh_sim
+def test_detect_script_fails_closed_on_api_error(tmp_path: Path):
+    code, stdout, outputs = run_detect(tmp_path, [], fail=True)
+    assert code != 0
+    assert "title=Cannot list changed files" in stdout
+    assert outputs == []
+
+
+@requires_gh_sim
+def test_detect_script_refuses_a_response_at_the_3000_file_cap(tmp_path: Path):
+    files = [{"filename": f"src/f{i}.py"} for i in range(3000)]
+    code, stdout, outputs = run_detect(tmp_path, files)
+    assert code != 0
+    assert "title=Cannot verify changed files" in stdout
+    assert outputs == []
+
+
+@requires_gh_sim
+def test_detect_script_flags_workflow_file_inside_a_capped_response(tmp_path: Path):
+    files = [{"filename": f"src/f{i}.py"} for i in range(2999)]
+    files.append({"filename": ".github/workflows/ci.yml"})
+    code, _, outputs = run_detect(tmp_path, files)
+    assert code == 0
+    assert outputs == ["workflows=true"]
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        'gh api --method POST "repos/$REPO/pulls/$PR_NUMBER/files"',
+        'gh api -X PATCH "repos/$REPO/pulls/$PR_NUMBER/files"',
+        'gh api "repos/$REPO/pulls/$PR_NUMBER/files" -f body=x',
+        'gh api "repos/$REPO/pulls/$PR_NUMBER/files" --input x.json',
+        'gh pr merge "$PR_NUMBER" --auto',
+    ],
+)
+def test_file_listing_exemption_rejects_write_requests(run: str):
+    step = {"id": "files", "run": run, "env": {"GH_TOKEN": "${{ github.token }}"}}
+    assert not is_file_listing_step(step)
+    assert bare_github_token_steps([step]) == ["None"]
 
 
 def test_fetch_metadata_is_sha_pinned():

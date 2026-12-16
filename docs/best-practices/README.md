@@ -57,7 +57,7 @@ These patterns emerged from systematic analysis of 8 target projects:
 **Multi-Layered Defense**: Comprehensive security validation through progressive scanning levels
 
 - **4-Level Security Architecture**: Low → Medium → High → Critical
-- **Multi-Tool Integration**: bandit, safety, pip-audit, semgrep, Trivy
+- **Multi-Tool Integration**: bandit, syft + grype, pip-audit, semgrep, Trivy
 - **SARIF Integration**: GitHub Security tab with unified reporting
 - **Automated Remediation**: Fix common vulnerabilities automatically
 

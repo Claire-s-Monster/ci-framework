@@ -7,7 +7,7 @@ Comprehensive multi-tool security scanning action with SARIF integration and con
 This action provides unified security scanning by integrating multiple security tools:
 
 - **bandit** - AST-based security analysis for Python code
-- **safety** - Dependency vulnerability scanning
+- **syft + grype** - SBOM and vulnerability scanning of the installed pixi environment (including native conda packages)
 - **pip-audit** - Package auditing for known vulnerabilities
 - **semgrep** - Pattern-based security detection
 - **Trivy** - Container scanning and SBOM generation
@@ -61,7 +61,8 @@ This action provides unified security scanning by integrating multiple security 
 | `reports-dir` | Reports output directory | No | `security-reports` |
 | `package-manager` | Package manager (auto/pixi/poetry/hatch/pip) | No | `auto` |
 | `enable-bandit` | Enable bandit scanning | No | `true` |
-| `enable-safety` | Enable safety scanning | No | `true` |
+| `enable-grype` | Enable syft + grype scanning of the installed pixi env (must be installed first) | No | `true` |
+| `enable-safety` | **Deprecated and ignored** (replaced by grype, #546); setting it to a non-default value emits a warning | No | `true` |
 | `enable-pip-audit` | Enable pip-audit scanning | No | `true` |
 | `enable-semgrep` | Enable semgrep scanning | No | `false` |
 | `enable-trivy` | Enable Trivy scanning | No | `false` |
@@ -130,19 +131,19 @@ bandit-sarif-formatter = "*"
 - **Use case**: Development builds, rapid feedback
 
 ### Medium (Default)
-- **Tools**: bandit, safety, pip-audit
+- **Tools**: bandit, grype, pip-audit
 - **Timeout**: 120s per tool
 - **Fail on vulnerabilities**: Yes (critical/high only)
 - **Use case**: PR validation, CI pipelines
 
 ### High
-- **Tools**: bandit, safety, pip-audit, semgrep
+- **Tools**: bandit, grype, pip-audit, semgrep
 - **Timeout**: 300s per tool
 - **Fail on vulnerabilities**: Yes
 - **Use case**: Release builds, security audits
 
 ### Critical
-- **Tools**: bandit, safety, pip-audit, semgrep, Trivy
+- **Tools**: bandit, grype, pip-audit, semgrep, Trivy
 - **Timeout**: 600s per tool
 - **Fail on vulnerabilities**: Yes (strict thresholds)
 - **Use case**: Production deployments, compliance
@@ -235,7 +236,8 @@ The action generates several artifacts:
 
 ### Security Reports
 - `bandit-results.json` - Bandit scan results
-- `safety-results.json` - Safety vulnerability results
+- `sbom.syft.json` - syft SBOM of the pixi environment
+- `grype-results.json` - grype vulnerability results
 - `pip-audit-results.json` - Pip-audit findings
 - `semgrep-results.json` - Semgrep pattern matches
 - `trivy-results.json` - Trivy scan results
@@ -257,7 +259,8 @@ The action generates several artifacts:
 ```yaml
 - name: Pre-install Security Tools
   run: |
-    pip install bandit safety pip-audit
+    pixi exec -s syft -s grype syft version
+    pixi exec -s syft -s grype grype --version
     # For semgrep: pip install semgrep
     # For trivy: see installation steps in action
 ```
@@ -291,17 +294,24 @@ skips:
   - B101  # Skip assert statements
 ```
 
-#### Custom Safety Policy
-Create `.safety-policy.json`:
-```json
-{
-  "ignore": {
-    "12345": {
-      "reason": "False positive in test environment"
-    }
-  }
-}
+#### Grype Ignore Policy
+grype reads `.grype.yaml` from the working directory when it exists. Every
+`ignore` entry must carry a vulnerability id, a package, a reason
+(conda-forge backport / CPE mismatch / not applicable) and a review-by date:
+```yaml
+ignore:
+  # reason: conda-forge backport (fix applied in build string, version unchanged)
+  # review-by: 2027-03-01
+  - vulnerability: CVE-2024-12345
+    package:
+      name: openssl
 ```
+
+The target pixi environment must be installed (`pixi install -e <env>`)
+before the action runs; grype scans the installed `.pixi/envs/<env>` directory
+(including native conda packages) via a syft SBOM. A missing environment, or a
+syft/grype error, marks `grype` as a failed tool and emits an `::error`
+annotation.
 
 ## Security Best Practices
 
@@ -326,7 +336,7 @@ When contributing to this action:
 
 ### v0.0.1
 - Initial implementation
-- Multi-tool integration (bandit, safety, pip-audit, semgrep, Trivy)
+- Multi-tool integration (bandit, grype, pip-audit, semgrep, Trivy)
 - Configurable security levels
 - SARIF output support
 - SBOM generation

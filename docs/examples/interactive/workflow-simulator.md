@@ -134,7 +134,7 @@ Your code works correctly across all supported Python versions! The new feature 
    ✅ No security issues found in new code
    ✅ Scanned 156 lines across 2 files
 
-💊 Dependency Vulnerability Scan (safety):
+💊 Dependency Vulnerability Scan (vuln-scan):
    ✅ All 47 dependencies are secure
    📅 Database last updated: 2 hours ago
 
@@ -385,7 +385,7 @@ Your bug fix works, but it introduced a breaking change! The CI system caught th
    ✅ No security issues in auth validator fix
    💡 Auth best practices check: PASSED
 
-💊 Dependency Vulnerability Scan (safety):
+💊 Dependency Vulnerability Scan (vuln-scan):
    ✅ All auth-related dependencies secure
 
 🔐 Auth-Specific Security Checks:
@@ -637,7 +637,7 @@ Modified files:
    ✅ Custom security rules: PASSED
 
 💊 Software Composition Analysis (SCA):
-   ✅ safety: All dependencies secure
+   ✅ vuln-scan: All dependencies secure
    ✅ pip-audit: No vulnerabilities detected
    ✅ License compliance: PASSED
 

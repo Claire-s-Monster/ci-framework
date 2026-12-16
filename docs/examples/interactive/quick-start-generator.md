@@ -449,7 +449,7 @@ quality = { depends-on = ["test", "lint", "typecheck", "test-security"] }
 
 **Tools included:**
 - 🛡️ **bandit** - Python code security analysis
-- 🔍 **safety** - Dependency vulnerability database
+- 🔍 **syft + grype** - SBOM and dependency vulnerability scanning of the pixi env
 - 📦 **pip-audit** - Package auditing
 - ⚔️ **semgrep** - Pattern-based security detection (High+)
 - 🐳 **Trivy** - Container and SBOM scanning (Critical)

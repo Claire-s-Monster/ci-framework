@@ -341,7 +341,7 @@ class TestSecurityIntegration:
     """Test security audit integration and SARIF reporting"""
 
     def test_security_audit_runs_all_tools(self):
-        """Test that security audit runs safety, bandit, and pip-audit"""
+        """Test that security audit runs grype, bandit, and pip-audit"""
         with patch("subprocess.run") as mock_run:
             mock_run.return_value.returncode = 0
             mock_run.return_value.stdout = ""
@@ -351,13 +351,13 @@ class TestSecurityIntegration:
 
             # Verify all security tools were called
             actual_calls = [call[0][0] for call in mock_run.call_args_list]
-            for expected_tool in ["safety", "bandit", "pip-audit"]:
+            for expected_tool in ["grype", "bandit", "pip-audit"]:
                 assert any(expected_tool in str(call) for call in actual_calls)
 
     def test_security_sarif_report_generation(self):
         """Test that security results are converted to SARIF format"""
         mock_security_results = {
-            "safety": {"vulnerabilities": []},
+            "grype": {"matches": []},
             "bandit": {"results": []},
             "pip_audit": {"vulnerabilities": []},
         }
@@ -373,9 +373,9 @@ class TestSecurityIntegration:
         """Helper method to run security audit"""
         import subprocess
 
-        # Run safety check for vulnerabilities
+        # Run grype for vulnerabilities
         subprocess.run(
-            ["safety", "check", "--json"],
+            ["grype", "sbom:sbom.json", "-o", "json"],
             capture_output=True,
             text=True,
         )

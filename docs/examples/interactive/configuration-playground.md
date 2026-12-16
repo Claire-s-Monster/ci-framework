@@ -309,8 +309,9 @@ ruff = "*"
 mypy = "*"
 bandit = "*"
 
-[tool.pixi.feature.security.dependencies]
-safety = "*"
+[tool.pixi.feature.audit.dependencies]
+syft = ">=1.57"
+grype = ">=0.122"
 pip-audit = "*"
 
 [tool.pixi.feature.docs.dependencies]
@@ -319,7 +320,7 @@ sphinx-rtd-theme = "*"
 
 [tool.pixi.environments]
 default = {solve-group = "default"}
-security = {features = ["security"], solve-group = "default"}
+audit = {features = ["audit"], no-default-feature = true}
 docs = {features = ["docs"], solve-group = "default"}
 
 [tool.pixi.tasks]
@@ -337,7 +338,7 @@ typecheck = "mypy src/ --strict"
 
 # Security
 security = "bandit -r src/ -f json -o security-report.json"
-audit = "safety check && pip-audit"
+# Dependency vuln-scan is run as: pixi run -e audit vuln-scan (see the ci-framework audit feature)
 
 # Documentation
 docs = "sphinx-build -b html docs/ docs/_build/"
@@ -445,7 +446,7 @@ Enterprise Configuration:
 | Security Feature | Minimal | Balanced | Enterprise |
 |------------------|---------|----------|------------|
 | **Static Analysis (bandit)** | ❌ | ✅ | ✅ |
-| **Dependency Scanning (safety)** | ❌ | ✅ | ✅ |
+| **Dependency Scanning (syft + grype)** | ❌ | ✅ | ✅ |
 | **Package Audit (pip-audit)** | ❌ | ✅ | ✅ |
 | **Pattern Detection (semgrep)** | ❌ | ❌ | ✅ |
 | **Container Scanning (Trivy)** | ❌ | ❌ | ✅ |
@@ -590,17 +591,17 @@ includes:
 ```yaml
 # Basic Security
 security-level: 'medium'
-tools: [bandit, safety, pip-audit]
+tools: [bandit, grype, pip-audit]
 sarif-upload: true
 
 # Enhanced Security
 security-level: 'high'
-tools: [bandit, safety, pip-audit, semgrep]
+tools: [bandit, grype, pip-audit, semgrep]
 sarif-upload: true
 
 # Enterprise Security
 security-level: 'critical'
-tools: [bandit, safety, pip-audit, semgrep, trivy]
+tools: [bandit, grype, pip-audit, semgrep, trivy]
 sarif-upload: true
 sbom-generation: true
 ```

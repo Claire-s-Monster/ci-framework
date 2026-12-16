@@ -90,7 +90,7 @@ Additional security and quality checks for enhanced code quality.
 **Included Checks:**
 - ✅ All Essential tier checks
 - ✅ **Security Scanning**: Bandit static analysis
-- ✅ **Dependency Audit**: Safety checks for known vulnerabilities
+- ✅ **Dependency Audit**: syft + grype checks for known vulnerabilities (`vuln-scan`)
 - ✅ **Complexity Analysis**: Code complexity thresholds
 - ✅ **Dead Code Detection**: Unused code identification
 

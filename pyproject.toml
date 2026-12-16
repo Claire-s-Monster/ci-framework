@@ -74,7 +74,7 @@ pre-commit = ">=3.0.0"
 # Each floor below is the lowest version that clears every known CVE for that
 # package. These are undeclared transitives pulled in by this feature's own
 # tools (pip-audit, pre-commit, bandit) and by other features sharing this
-# solve-group; without them `safety-check` reports findings against the
+# solve-group; without them `vuln-scan` reports findings against the
 # resolved transitive versions even though nothing here depends on them
 # directly. `requests` (base deps) and `filelock` (dev-specialized) are raised
 # in place at their existing declarations instead of being duplicated here.
@@ -123,9 +123,23 @@ filelock = ">=4.3.0"  # Security floor, issue #301 (4.3.0 clears GHSA-v72p-9mx4-
 memory_profiler = "*"
 pytest-benchmark = "*"
 
+# Vulnerability scanning of installed pixi envs (#546)
+[tool.pixi.feature.audit.dependencies]
+syft = ">=1.57"
+grype = ">=0.122"
+
+[tool.pixi.feature.audit.tasks]
+# syft SBOM of the installed pixi env (conda-meta + native packages) scanned by
+# grype (#546). Tunables: VULN_SCAN_ENV (env to scan, default `default`) and
+# VULN_SCAN_FAIL_ON (default `high`). Run with `pixi run -e audit vuln-scan`.
+vuln-scan = "bash scripts/vuln-scan.sh"
+
 [tool.pixi.environments]
 # Basic runtime environment
 default = {solve-group = "default"}
+
+# Vulnerability scan tooling only (syft + grype), isolated from the scanned envs
+audit = { features = ["audit"], no-default-feature = true }
 
 # Quality gate environments (tiered approach)
 quality = {features = ["quality"], solve-group = "default"}
@@ -186,12 +200,10 @@ emergency-fix = "pixi run lint-fix && pixi run format && pixi run test"
 # Security Scanning
 security-scan = "pixi run -e quality-extended security-scan-impl"
 security-scan-impl = "bandit -r framework/ --severity-level high -x framework/tests/"
-safety-check = "pixi run -e quality-extended safety-check-impl"
-# Deferred major bumps, issue #301: pytest 8.4.1->9.0.3, pip 25.1.1->26.2, and
-# setuptools 80.9.0->83.0.0 are major version bumps of dev/build tooling
-# deferred under this issue, not unfixable vulnerabilities. Revisit and drop
-# the corresponding --ignore-vuln once each bump is scheduled and applied.
-safety-check-impl = "pip-audit --verbose --ignore-vuln PYSEC-2026-1845 --ignore-vuln PYSEC-2026-196 --ignore-vuln PYSEC-2026-1795 --ignore-vuln PYSEC-2026-1796 --ignore-vuln PYSEC-2026-2875 --ignore-vuln PYSEC-2026-2876 --ignore-vuln PYSEC-2026-3721 --ignore-vuln PYSEC-2026-3447"
+# vuln-scan itself lives in [tool.pixi.feature.audit.tasks]: the `audit` env has
+# no-default-feature, so tasks defined here are not visible inside it.
+# DEPRECATED alias kept so callers that still name `safety-check` keep working.
+safety-check = "echo 'DEPRECATED: safety-check is an alias of vuln-scan (#546); switch to vuln-scan' >&2 && pixi run -e audit vuln-scan"
 # radon and vulture are base [tool.pixi.dependencies] (lines 41-42), so they
 # are available in every environment including `default` — unlike the tasks
 # above, these two deliberately stay bare. There is no env-mismatch bug to

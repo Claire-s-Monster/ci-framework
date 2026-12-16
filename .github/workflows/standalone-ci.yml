@@ -304,10 +304,10 @@ jobs:
         working-directory: ${{ env.PACKAGE_PATH }}
         run: |
           pixi run -e quality-extended security-scan
-      - name: "Run pip-audit (dependency vulnerabilities)"
+      - name: "Run vuln-scan (syft + grype, installed pixi env)"
         working-directory: ${{ env.PACKAGE_PATH }}
         run: |
-          pixi run -e quality-extended safety-check
+          pixi run -e audit vuln-scan
       - name: "Automated License Compliance Scanning"
         if: github.event_name == 'pull_request'
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5

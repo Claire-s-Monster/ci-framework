@@ -431,7 +431,7 @@ timeout-minutes: 30
 
 #### Failed Security Scans
 
-**Problem**: Bandit/safety checks fail
+**Problem**: Bandit/vuln-scan checks fail
 **Solution**: Configure exclusions
 ```toml
 [tool.bandit]

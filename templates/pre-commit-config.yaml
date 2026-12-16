@@ -76,14 +76,15 @@ repos:
   # Additional security and dependency checks (Tier 3)
   - repo: local
     hooks:
-      # Safety check for known vulnerabilities
-      - id: safety-check
-        name: safety-dependency-check
-        entry: safety
-        args: [check, --json]
+      # Vulnerability scan of the installed pixi env (syft + grype, #546)
+      # Requires scripts/vuln-scan.sh and .grype.yaml copied from ci-framework
+      - id: vuln-scan
+        name: vuln-scan
+        entry: pixi run -e audit vuln-scan
         language: system
-        files: '(requirements.*\.txt|pyproject\.toml)$'
-        stages: [manual]
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
 
       # Dependency audit
       - id: pip-audit

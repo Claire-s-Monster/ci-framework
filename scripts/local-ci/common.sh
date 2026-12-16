@@ -130,7 +130,7 @@ get_package_manager_commands() {
                     echo "pytest ruff mypy bandit"
                     ;;
                 full)
-                    echo "pytest ruff mypy bandit safety pip-audit"
+                    echo "pytest ruff mypy bandit pip-audit"
                     ;;
                 *)
                     echo "pytest"
@@ -162,7 +162,7 @@ get_package_manager_commands() {
                     echo "pytest ruff mypy bandit"
                     ;;
                 full)
-                    echo "pytest ruff mypy bandit safety pip-audit"
+                    echo "pytest ruff mypy bandit pip-audit"
                     ;;
                 *)
                     echo "pytest"

@@ -52,7 +52,7 @@ Quality Gates represents a paradigm shift from traditional "all-or-nothing" CI a
 
 #### Additional Validations
 - ✅ **Security Scanning**: Bandit AST analysis
-- ✅ **Dependency Audit**: Safety vulnerability checks
+- ✅ **Dependency Audit**: syft + grype vulnerability checks (`vuln-scan`)
 - ✅ **Code Complexity**: Maintainability analysis
 - ✅ **Dead Code Detection**: Unused code identification
 
@@ -170,7 +170,6 @@ pytest = "^8.0.0"
 ruff = "^0.1.0"
 mypy = "^1.0.0"
 bandit = "^1.7.0"
-safety = "^2.0.0"
 
 [tool.poetry.scripts]
 quality = "pytest && ruff check . && mypy ."
@@ -794,7 +793,7 @@ jobs:
     flake8 . && \
     mypy . && \
     bandit -r . && \
-    safety check
+    pixi run -e audit vuln-scan
 ```
 
 **Issues**:

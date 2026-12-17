@@ -52,6 +52,8 @@ All inputs are optional. The workflow will auto-detect your languages and use se
 | `codeql-packs` | string | `` (empty) | Comma-separated published CodeQL packs (`scope/name[@version]`; checked-in pack paths are not supported), passed to `codeql-action/init`. Only used when `codeql: true`. A non-empty value replaces the `packs` of `codeql-config-file` unless prefixed with `+`. The same value goes to EVERY language in the CodeQL matrix, so a language-specific pack can break the other analyses; multi-language repos should declare packs per language in `codeql-config-file`. |
 | `fail-on-cve` | boolean | `true` | Fail the workflow on known dependency CVEs. Set to `false` to warn only. |
 | `fail-on-sast` | boolean | `false` | Fail the workflow on SAST findings (Semgrep, CodeQL). Default warns only due to false-positive rates. |
+| `semgrep-ci-framework-rules` | boolean | `false` | Include ci-framework's shipped Semgrep rules (`rules/semgrep`: git option injection, unsafe GitPython options), fetched at the exact commit of this reusable workflow. |
+| `semgrep-configs` | string | `''` | Extra Semgrep configs, space-separated: registry ids (`p/...`, `r/...`) or paths in the caller repo. |
 | `fail-on-secrets` | boolean | `true` | Fail the workflow on detected secrets (TruffleHok). Set to `false` to warn only. |
 | `scorecard` | boolean | `true` | Run OpenSSF Scorecard for security posture scoring. |
 
@@ -93,6 +95,21 @@ Defaulting `fail-on-sast` to `false` does not mean SAST findings go unreported. 
 To opt in, set `fail-on-sast: true`. If you gate on SAST, consider narrowing `SEMGREP_RULES` to a higher-confidence rule set rather than gating on `p/security-audit` as-is — otherwise the gate will fail on advisory findings rather than real ones.
 
 This is a deliberate, permanent default — decided in #305 — not a pending decision. It is documented here so a future reader does not mistake it for an oversight and file it again as a bug.
+
+## Custom and shipped Semgrep rules
+
+Semgrep always runs `p/python` and `p/security-audit`. Two inputs add more rules (available in both `reusable-ci.yml` and `reusable-security.yml`):
+
+- `semgrep-ci-framework-rules: true` adds ci-framework's shipped rules from `rules/semgrep`, which flag git option injection (untrusted values reaching git argv as options) and unsafe GitPython options. The rules are fetched at the exact commit of the reusable workflow you call, so they always match the ci-framework version in use; no extra pin is needed.
+- `semgrep-configs` takes extra configs, space-separated: registry ids (`p/...`, `r/...`) or paths in your repo, e.g. `semgrep-configs: "p/owasp-top-ten .semgrep/"`.
+
+```yaml
+    with:
+      semgrep-ci-framework-rules: true
+      semgrep-configs: "p/owasp-top-ten"
+```
+
+Findings from these rules are reported like any other Semgrep finding (SARIF, PR annotations). With `fail-on-sast: true`, any finding fails the job.
 
 ## SARIF Integration
 

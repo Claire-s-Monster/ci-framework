@@ -1,0 +1,147 @@
+---
+# Git argv option injection (CWE-88).
+#
+# A value that reaches git's argv can be parsed as an option when it starts
+# with "-" (for example "--upload-pack=<cmd>" or "-c core.sshCommand=<cmd>").
+# Self-tests: framework/tests/semgrep_fixtures/git_option_injection.py, run by
+# `semgrep --test --config rules/semgrep/ framework/tests/semgrep_fixtures/`.
+# Keep this directory YAML-only: it is sparse-checked-out into adopter repos
+# and scanned there, so any fixture code placed here would produce findings.
+rules:
+  - id: ci-framework.gitpython-unsafe-options-enabled
+    languages: [python]
+    severity: ERROR
+    message: >-
+      allow_unsafe_options=True disables GitPython's check that rejects
+      option-like values (such as --upload-pack=...) in arguments. Never
+      disable it. Instead reject values that start with '-' and place
+      '--end-of-options' (or '--') before user-controlled values.
+    pattern-either:
+      - pattern: $F(..., allow_unsafe_options=True, ...)
+      - pattern: $O.$F(..., allow_unsafe_options=True, ...)
+    metadata:
+      cwe: "CWE-88: Improper Neutralization of Argument Delimiters in a Command ('Argument Injection')"
+      category: security
+      technology: [gitpython]
+      references:
+        - https://cwe.mitre.org/data/definitions/88.html
+        - https://gitpython.readthedocs.io/en/stable/reference.html
+
+  - id: ci-framework.gitpython-unsafe-protocols-enabled
+    languages: [python]
+    severity: ERROR
+    message: >-
+      allow_unsafe_protocols=True disables GitPython's check that rejects
+      dangerous transports such as ext:: URLs, which execute commands. Never
+      disable it. Validate URLs against an allow-list of schemes and reject
+      values that start with '-'.
+    pattern-either:
+      - pattern: $F(..., allow_unsafe_protocols=True, ...)
+      - pattern: $O.$F(..., allow_unsafe_protocols=True, ...)
+    metadata:
+      cwe: "CWE-88: Improper Neutralization of Argument Delimiters in a Command ('Argument Injection')"
+      category: security
+      technology: [gitpython]
+      references:
+        - https://cwe.mitre.org/data/definitions/88.html
+        - https://gitpython.readthedocs.io/en/stable/reference.html
+
+  - id: ci-framework.git-ext-protocol-enabled
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Enabling git's ext:: (or every) transport with protocol.ext.allow=always
+      or protocol.allow=always lets a crafted remote URL run arbitrary
+      commands. Leave the defaults in place, allow only the schemes you need
+      (for example GIT_ALLOW_PROTOCOL=https:ssh) and reject URLs that start
+      with '-'.
+    patterns:
+      - pattern: '"$STR"'
+      - metavariable-regex:
+          metavariable: $STR
+          regex: (?s).*protocol\.(ext\.)?allow=always.*
+    metadata:
+      cwe: "CWE-88: Improper Neutralization of Argument Delimiters in a Command ('Argument Injection')"
+      category: security
+      technology: [git]
+      references:
+        - https://cwe.mitre.org/data/definitions/88.html
+        - https://git-scm.com/docs/git-config#Documentation/git-config.txt-protocolallow
+
+  - id: ci-framework.subprocess-git-nonliteral-arg-without-separator
+    languages: [python]
+    severity: WARNING
+    message: >-
+      A non-literal value is passed in a git argv list that has no '--' or
+      '--end-of-options'. If the value starts with '-' git parses it as an
+      option (for example --upload-pack=<cmd>). Reject values that start with
+      '-' and put '--end-of-options' (or '--' for pathspecs) before
+      user-controlled values.
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.run(["git", ..., $X, ...], ...)
+          - pattern: subprocess.call(["git", ..., $X, ...], ...)
+          - pattern: subprocess.check_call(["git", ..., $X, ...], ...)
+          - pattern: subprocess.check_output(["git", ..., $X, ...], ...)
+          - pattern: subprocess.Popen(["git", ..., $X, ...], ...)
+          - pattern: subprocess.run(("git", ..., $X, ...), ...)
+          - pattern: subprocess.call(("git", ..., $X, ...), ...)
+          - pattern: subprocess.check_call(("git", ..., $X, ...), ...)
+          - pattern: subprocess.check_output(("git", ..., $X, ...), ...)
+          - pattern: subprocess.Popen(("git", ..., $X, ...), ...)
+          - pattern: subprocess.run(..., args=["git", ..., $X, ...], ...)
+          - pattern: subprocess.call(..., args=["git", ..., $X, ...], ...)
+          - pattern: subprocess.check_call(..., args=["git", ..., $X, ...], ...)
+          - pattern: subprocess.check_output(..., args=["git", ..., $X, ...], ...)
+          - pattern: subprocess.Popen(..., args=["git", ..., $X, ...], ...)
+          - pattern: asyncio.create_subprocess_exec("git", ..., $X, ...)
+      # $X must not be a single plain string literal. f-strings and
+      # concatenations such as "-" + ref count as non-literal.
+      - metavariable-regex:
+          metavariable: $X
+          regex: ^(?![rRbBuU]{0,2}(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')$)
+      # A separator suppresses the finding only when it comes BEFORE $X: a
+      # value placed ahead of a later "--" is still parsed as an option.
+      - pattern-not: subprocess.$F([..., "--", ..., $X, ...], ...)
+      - pattern-not: subprocess.$F([..., "--end-of-options", ..., $X, ...], ...)
+      - pattern-not: subprocess.$F(("git", ..., "--", ..., $X, ...), ...)
+      - pattern-not: subprocess.$F(("git", ..., "--end-of-options", ..., $X, ...), ...)
+      - pattern-not: subprocess.$F(..., args=[..., "--", ..., $X, ...], ...)
+      - pattern-not: subprocess.$F(..., args=[..., "--end-of-options", ..., $X, ...], ...)
+      - pattern-not: asyncio.create_subprocess_exec(..., "--", ..., $X, ...)
+      - pattern-not: asyncio.create_subprocess_exec(..., "--end-of-options", ..., $X, ...)
+    metadata:
+      cwe: "CWE-88: Improper Neutralization of Argument Delimiters in a Command ('Argument Injection')"
+      category: security
+      technology: [git, subprocess]
+      references:
+        - https://cwe.mitre.org/data/definitions/88.html
+        - https://git-scm.com/docs/gitcli#Documentation/gitcli.txt---end-of-options
+
+  - id: ci-framework.gitpython-cmd-nonliteral-arg-without-separator
+    languages: [python]
+    severity: WARNING
+    message: >-
+      A non-literal positional argument is passed to a GitPython command
+      (repo.git.<cmd>(...)) with no '--' or '--end-of-options' among the
+      arguments. GitPython forwards it to git unchanged, so a value starting
+      with '-' is parsed as an option. Reject values that start with '-',
+      put '--end-of-options' (or '--') before user-controlled values, and
+      never pass allow_unsafe_options=True.
+    patterns:
+      - pattern: $REPO.git.$CMD(..., $ARG, ...)
+      # $ARG must not be a single plain string literal. f-strings and
+      # concatenations such as "-" + ref count as non-literal.
+      - metavariable-regex:
+          metavariable: $ARG
+          regex: ^(?![rRbBuU]{0,2}(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')$)
+      # A separator suppresses the finding only when it comes BEFORE $ARG.
+      - pattern-not: $REPO.git.$CMD(..., "--", ..., $ARG, ...)
+      - pattern-not: $REPO.git.$CMD(..., "--end-of-options", ..., $ARG, ...)
+    metadata:
+      cwe: "CWE-88: Improper Neutralization of Argument Delimiters in a Command ('Argument Injection')"
+      category: security
+      technology: [gitpython]
+      references:
+        - https://cwe.mitre.org/data/definitions/88.html
+        - https://git-scm.com/docs/gitcli#Documentation/gitcli.txt---end-of-options

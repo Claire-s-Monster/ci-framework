@@ -523,6 +523,7 @@ pixi list -e quality-extended  # if used
 | `self-healing.yml` | Automated CI fixes | healing-level, auto-fix, rollback | healed, rollback-triggered, fixes-applied |
 | `cross-platform-validation.yml` | Platform testing | platforms, environments | platform-results, dependency-conflicts |
 | `cleanup-dev-files.yml` | Repository hygiene | cleanup-patterns, target-branches | files-removed, cleanup-needed |
+| `reusable-sast-sweep.yml` | Scheduled whole-repo SAST sweep, one deduplicated issue per finding ([docs](docs/sast-sweep.md)) | semgrep-configs, label, max-new-issues, close-fixed, dry-run | - |
 
 ### Reusable Workflow Usage Patterns
 

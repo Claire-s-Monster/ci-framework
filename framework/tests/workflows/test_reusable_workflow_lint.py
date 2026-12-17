@@ -33,6 +33,156 @@ def load_workflow(path: Path) -> tuple[dict, list[str]]:
     return yaml.safe_load(text), text.splitlines()
 
 
+REUSABLE_SAST_SWEEP = WORKFLOWS_DIR / "reusable-sast-sweep.yml"
+CROSS_REPO_TARGETS = [REUSABLE_CI, REUSABLE_SECURITY, REUSABLE_SAST_SWEEP]
+
+WORKFLOW_REPO = "${{ job.workflow_repository }}"
+WORKFLOW_SHA = "${{ job.workflow_sha }}"
+ALLOWED_SPARSE_PATHS = frozenset({"rules/semgrep", "framework/sast"})
+CROSS_REPO_ALLOWED_MSG = (
+    "A checkout of ${{ job.workflow_repository }} (the called ci-framework "
+    "workflow) is allowed only with ref: ${{ job.workflow_sha }}, "
+    "persist-credentials: false, a sparse-checkout limited to "
+    f"{sorted(ALLOWED_SPARSE_PATHS)}, and a path starting with '.ci-framework'."
+)
+
+
+def _workflow_repo_checkout_problems(with_config: dict) -> list[str]:
+    """Return the rules a job.workflow_repository checkout breaks."""
+    problems = []
+    if with_config.get("ref") != WORKFLOW_SHA:
+        problems.append(f"ref must be '{WORKFLOW_SHA}'")
+    if with_config.get("persist-credentials") not in (False, "false"):
+        problems.append("persist-credentials must be false")
+    sparse = with_config.get("sparse-checkout")
+    lines = [ln.strip() for ln in str(sparse or "").splitlines() if ln.strip()]
+    if not lines:
+        problems.append("sparse-checkout must be set")
+    elif not set(lines) <= ALLOWED_SPARSE_PATHS:
+        problems.append(f"sparse-checkout paths {lines} outside allow-list")
+    path = with_config.get("path")
+    if not isinstance(path, str) or not path.startswith(".ci-framework"):
+        problems.append("path must start with '.ci-framework'")
+    return problems
+
+
+def check_cross_repo_checkouts(workflow: dict) -> tuple[list[str], int]:
+    """Check every actions/checkout step; return (violations, examined count).
+
+    ``examined`` counts checkouts of ``job.workflow_repository``.
+    """
+    violations: list[str] = []
+    examined = 0
+    for job_name, job_config in workflow.get("jobs", {}).items():
+        if not isinstance(job_config, dict):
+            continue
+        for step in job_config.get("steps", []):
+            if not isinstance(step, dict):
+                continue
+            with_config = step.get("with", {})
+            if "actions/checkout" not in step.get("uses", "") or not isinstance(
+                with_config, dict
+            ):
+                continue
+            repo = with_config.get("repository", "")
+            if not repo or repo == "${{ github.repository }}":
+                continue
+            if repo == WORKFLOW_REPO:
+                examined += 1
+                violations.extend(
+                    f"Job '{job_name}': {p}. {CROSS_REPO_ALLOWED_MSG}"
+                    for p in _workflow_repo_checkout_problems(with_config)
+                )
+            else:
+                violations.append(
+                    f"Job '{job_name}' checks out external repo '{repo}'. "
+                    f"Reusable workflow must be self-contained. {CROSS_REPO_ALLOWED_MSG}"
+                )
+    return violations, examined
+
+
+def _snippet(**with_overrides: object) -> dict:
+    """Build a one-job workflow with a job.workflow_repository checkout."""
+    with_config: dict = {
+        "repository": WORKFLOW_REPO,
+        "ref": WORKFLOW_SHA,
+        "path": ".ci-framework",
+        "sparse-checkout": "rules/semgrep\nframework/sast\n",
+        "persist-credentials": False,
+    }
+    with_config.update(with_overrides)
+    step = {"uses": "actions/checkout@abc", "with": with_config}
+    return {"jobs": {"j": {"steps": [step]}}}
+
+
+class TestCrossRepoCheckoutGuard:
+    """The job.workflow_repository exception is narrow and self-tested."""
+
+    @pytest.mark.parametrize("path", CROSS_REPO_TARGETS, ids=lambda p: p.name)
+    def test_real_workflows_comply(self, path):
+        wf, _ = load_workflow(path)
+        violations, _ = check_cross_repo_checkouts(wf)
+        assert not violations, "\n".join(violations)
+
+    def test_real_workflows_examined_a_workflow_repo_checkout(self):
+        """Anti-vacuity: the guard must actually see the ci-framework checkouts."""
+        total = sum(
+            check_cross_repo_checkouts(load_workflow(p)[0])[1]
+            for p in CROSS_REPO_TARGETS
+        )
+        assert total >= 3
+
+    def test_positive_case_passes(self):
+        violations, examined = check_cross_repo_checkouts(_snippet())
+        assert not violations
+        assert examined == 1
+
+    def test_string_false_persist_credentials_passes(self):
+        violations, _ = check_cross_repo_checkouts(
+            _snippet(**{"persist-credentials": "false"})
+        )
+        assert not violations
+
+    def test_missing_persist_credentials_fails(self):
+        wf = _snippet()
+        del wf["jobs"]["j"]["steps"][0]["with"]["persist-credentials"]
+        violations, _ = check_cross_repo_checkouts(wf)
+        assert any("persist-credentials" in v for v in violations)
+
+    def test_persist_credentials_true_fails(self):
+        violations, _ = check_cross_repo_checkouts(
+            _snippet(**{"persist-credentials": True})
+        )
+        assert any("persist-credentials" in v for v in violations)
+
+    def test_wrong_ref_fails(self):
+        violations, _ = check_cross_repo_checkouts(_snippet(ref="main"))
+        assert any("ref must be" in v for v in violations)
+
+    def test_sparse_path_outside_allow_list_fails(self):
+        violations, _ = check_cross_repo_checkouts(
+            _snippet(**{"sparse-checkout": "rules/semgrep\n.github/workflows\n"})
+        )
+        assert any("allow-list" in v for v in violations)
+
+    def test_non_sparse_checkout_fails(self):
+        wf = _snippet()
+        del wf["jobs"]["j"]["steps"][0]["with"]["sparse-checkout"]
+        violations, _ = check_cross_repo_checkouts(wf)
+        assert any("sparse-checkout must be set" in v for v in violations)
+
+    def test_path_outside_ci_framework_fails(self):
+        violations, _ = check_cross_repo_checkouts(_snippet(path="work"))
+        assert any("path must start" in v for v in violations)
+
+    def test_foreign_repository_fails(self):
+        violations, examined = check_cross_repo_checkouts(
+            _snippet(repository="evil/repo")
+        )
+        assert examined == 0
+        assert any("external repo" in v for v in violations)
+
+
 # ============================================================================
 # Custom linter integration tests
 # ============================================================================
@@ -121,20 +271,8 @@ class TestReusableCIStructure:
 
     def test_no_cross_repo_checkout(self, workflow):
         """No job should checkout external repos — makes workflow fragile."""
-        for job_name, job_config in workflow["jobs"].items():
-            if not isinstance(job_config, dict):
-                continue
-            for step in job_config.get("steps", []):
-                if not isinstance(step, dict):
-                    continue
-                uses = step.get("uses", "")
-                with_config = step.get("with", {})
-                if "actions/checkout" in uses and isinstance(with_config, dict):
-                    repo = with_config.get("repository", "")
-                    assert not repo or repo == "${{ github.repository }}", (
-                        f"Job '{job_name}' checks out external repo '{repo}'. "
-                        "Reusable workflow must be self-contained."
-                    )
+        violations, _ = check_cross_repo_checkouts(workflow)
+        assert not violations, "\n".join(violations)
 
     def test_dependency_review_has_event_guard(self, workflow):
         """dependency-review-action must have pull_request event guard."""

@@ -188,6 +188,16 @@ on:
         required: false
         type: boolean
         default: false
+      semgrep-ci-framework-rules:
+        description: "Include ci-framework's shipped Semgrep rules (rules/semgrep: git option injection, unsafe GitPython options) fetched at the exact commit of this reusable workflow"
+        required: false
+        type: boolean
+        default: false
+      semgrep-configs:
+        description: "Extra Semgrep configs, space-separated: registry ids (p/..., r/...) or paths in the caller repo"
+        required: false
+        type: string
+        default: ""
       fail-on-secrets:
         description: "Fail on detected secrets"
         required: false
@@ -1302,11 +1312,30 @@ jobs:
         # container: its anonymous pull hit Docker Hub's rate limit and failed
         # the job before any step ran (#366). Version pinned for reproducibility.
         run: pip install "semgrep==1.180.0"  # pip-policy: allow (pinned CLI tool, not in the pixi env)
+      - name: Fetch ci-framework Semgrep rules
+        # job.workflow_repository / job.workflow_sha resolve to the CALLED
+        # reusable workflow (not the caller), so the rules match the ci-framework
+        # version in use and no tag pin is needed. A new composite action pinned
+        # @vX would not exist at the current tag, and GitHub downloads every step
+        # action at job setup, failing the job even when the step is skipped.
+        if: inputs.semgrep-ci-framework-rules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ci-framework-semgrep
+          sparse-checkout: rules/semgrep
+          persist-credentials: false
       - name: Run Semgrep
         id: semgrep
-        run: semgrep ci --sarif --output=semgrep.sarif
+        # Inputs reach semgrep only through env, never through this script.
+        # --exclude keeps the fetched rules dir from being scanned as caller code.
+        run: semgrep ci --sarif --output=semgrep.sarif --exclude=.ci-framework-semgrep
         env:
-          SEMGREP_RULES: p/python p/security-audit
+          SEMGREP_RULES: >-
+            p/python p/security-audit
+            ${{ inputs.semgrep-ci-framework-rules && '.ci-framework-semgrep/rules/semgrep' || '' }}
+            ${{ inputs.semgrep-configs }}
         continue-on-error: true
       - name: Upload SARIF
         if: always()

@@ -1,0 +1,26 @@
+# SAST Sweep Template - CI Framework
+# Weekly whole-repo Semgrep sweep that opens one deduplicated issue per finding.
+# Closed issues are treated as triaged and are not reopened. See docs/sast-sweep.md.
+
+name: SAST Sweep
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'  # weekly, Monday 04:17 UTC
+  workflow_dispatch:
+
+# Top level grants nothing (OpenSSF Token-Permissions); the job scopes access.
+permissions: {}
+
+jobs:
+  sweep:
+    permissions:
+      contents: read
+      issues: write  # open, update and close sweep issues
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-sast-sweep.yml@v5.5.0 # x-release-please-version
+    # with:
+    #   semgrep-configs: 'p/python p/security-audit'
+    #   label: sast-sweep
+    #   max-new-issues: 20
+    #   close-fixed: true
+    #   dry-run: false   # set true on the first run to preview

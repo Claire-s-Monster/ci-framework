@@ -329,6 +329,8 @@ sbom-generate-impl = "cyclonedx-py -o ci-framework-sbom.json"
 # `tomllib` as third-party and would never propose a 3.11+ idiom.
 target-version = "py311"
 line-length = 88
+# Semgrep self-test fixtures: deliberately unsafe code, not meant to be linted.
+extend-exclude = ["framework/tests/semgrep_fixtures"]
 
 [tool.ruff.lint]
 select = [

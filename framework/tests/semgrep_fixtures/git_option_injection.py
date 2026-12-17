@@ -59,11 +59,25 @@ def subprocess_git(ref, path):
     subprocess.run(["git", "status", "--porcelain"])
     # ok: ci-framework.subprocess-git-nonliteral-arg-without-separator
     subprocess.run(["echo", ref])
+    # ruleid: ci-framework.subprocess-git-nonliteral-arg-without-separator
+    subprocess.run(["git", "checkout", ref, "--", path])
+    # ruleid: ci-framework.subprocess-git-nonliteral-arg-without-separator
+    subprocess.run(["git", "checkout", "-" + ref])
+    # ruleid: ci-framework.subprocess-git-nonliteral-arg-without-separator
+    subprocess.run(("git", "checkout", ref))
+    # ruleid: ci-framework.subprocess-git-nonliteral-arg-without-separator
+    subprocess.run(args=["git", "checkout", ref], check=True)
+    # ok: ci-framework.subprocess-git-nonliteral-arg-without-separator
+    subprocess.run(("git", "checkout", "--end-of-options", ref))
+    # ok: ci-framework.subprocess-git-nonliteral-arg-without-separator
+    subprocess.run(args=["git", "checkout", "--end-of-options", ref], check=True)
 
 
 async def asyncio_git(ref):
     # ruleid: ci-framework.subprocess-git-nonliteral-arg-without-separator
     await asyncio.create_subprocess_exec("git", "checkout", ref)
+    # ruleid: ci-framework.subprocess-git-nonliteral-arg-without-separator
+    await asyncio.create_subprocess_exec("git", "checkout", ref, "--")
     # ok: ci-framework.subprocess-git-nonliteral-arg-without-separator
     await asyncio.create_subprocess_exec("git", "checkout", "--end-of-options", ref)
 
@@ -73,6 +87,10 @@ def gitpython_cmd(repo, ref, path):
     repo.git.checkout(ref)
     # ruleid: ci-framework.gitpython-cmd-nonliteral-arg-without-separator
     repo.git.log("--oneline", f"{ref}~1")
+    # ruleid: ci-framework.gitpython-cmd-nonliteral-arg-without-separator
+    repo.git.checkout(ref, "--", path)
+    # ruleid: ci-framework.gitpython-cmd-nonliteral-arg-without-separator
+    repo.git.checkout("-" + ref)
     # ok: ci-framework.gitpython-cmd-nonliteral-arg-without-separator
     repo.git.checkout("--end-of-options", ref)
     # ok: ci-framework.gitpython-cmd-nonliteral-arg-without-separator

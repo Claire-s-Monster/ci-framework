@@ -58,6 +58,13 @@ jobs:
     name: "🔎 SAST Sweep"
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # One sweep per repository and label at a time: overlapping sweeps would
+    # each work from their own issue snapshot and could create duplicate issues
+    # or close issues a newer sweep just updated. Queue, never cancel, so a
+    # started sweep is not cut off mid-write.
+    concurrency:
+      group: sast-sweep-${{ github.repository }}-${{ inputs.label }}
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write
@@ -79,6 +86,13 @@ jobs:
             rules/semgrep
             framework/sast
           persist-credentials: false
+      - name: Verify ci-framework fetch
+        # The job.workflow_* contexts are not covered by any CI self-test, so
+        # fail loudly here if they resolved to nothing and the fetch was empty.
+        run: |
+          test -d .ci-framework/framework/sast \
+            && test -n "$(find .ci-framework/rules/semgrep -name '*.yml' -print -quit)" \
+            || { echo '::error::ci-framework files not fetched (job.workflow_sha/workflow_repository empty?)'; exit 1; }
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: "3.12"
@@ -87,7 +101,9 @@ jobs:
       - name: Run Semgrep over the whole repository
         # Whole-repo scan (not a diff). Inputs reach the script only through
         # env. --exclude keeps the fetched ci-framework files from being scanned
-        # as caller code. Findings never fail the step; the sweep script reports.
+        # as caller code. Semgrep exits 0 when it finds issues, so any nonzero
+        # exit is a real scan failure: the step fails and no issue is synced or
+        # closed from an incomplete report.
         env:
           SEMGREP_CONFIGS: ${{ inputs.semgrep-configs }}
           USE_FRAMEWORK_RULES: ${{ inputs.semgrep-ci-framework-rules }}
@@ -104,7 +120,7 @@ jobs:
             exit 1
           fi
           semgrep scan "${configs[@]}" --json --output "$RUNNER_TEMP/semgrep.json" \
-            --exclude=.ci-framework --metrics=off --quiet || test -s "$RUNNER_TEMP/semgrep.json"
+            --exclude=.ci-framework --metrics=off --quiet
       - name: Sync findings to issues
         env:
           GITHUB_TOKEN: ${{ github.token }}

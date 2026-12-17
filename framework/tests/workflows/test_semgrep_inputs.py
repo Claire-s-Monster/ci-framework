@@ -77,6 +77,17 @@ def test_fetch_precedes_semgrep_run(steps):
     )
 
 
+def test_verify_step_follows_fetch_and_is_gated_like_it(steps):
+    fetch_i = _index(steps, "Fetch ci-framework Semgrep rules")
+    verify_i = _index(steps, "Verify ci-framework Semgrep rules fetch")
+    assert verify_i == fetch_i + 1
+    verify = steps[verify_i]
+    assert verify["if"] == steps[fetch_i]["if"]
+    assert ".ci-framework-semgrep/rules/semgrep" in verify["run"]
+    assert "exit 1" in verify["run"]
+    assert "${{" not in verify["run"]
+
+
 def test_semgrep_rules_env_composes_both_inputs(steps):
     env = steps[_index(steps, "Run Semgrep")]["env"]["SEMGREP_RULES"]
     assert "p/python" in env

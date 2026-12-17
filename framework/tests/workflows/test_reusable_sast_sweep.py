@@ -68,6 +68,32 @@ def test_sparse_checkout_uses_called_workflow() -> None:
     assert "framework/sast" in with_["sparse-checkout"]
 
 
+def test_verify_step_follows_fetch() -> None:
+    steps = _steps()
+    fetch_i = next(
+        i
+        for i, s in enumerate(steps)
+        if "job.workflow_repository" in str(s.get("with"))
+    )
+    verify = steps[fetch_i + 1]
+    assert verify["name"] == "Verify ci-framework fetch"
+    assert ".ci-framework/rules/semgrep" in verify["run"]
+    assert ".ci-framework/framework/sast" in verify["run"]
+    assert "exit 1" in verify["run"]
+
+
+def test_sweeps_are_serialised_per_repository_and_label() -> None:
+    job = next(iter(_load(WORKFLOW)["jobs"].values()))
+    conc = job["concurrency"]
+    assert "github.repository" in conc["group"]
+    assert "inputs.label" in conc["group"]
+    assert conc["cancel-in-progress"] is False
+
+
+def test_semgrep_failure_fails_the_scan_step() -> None:
+    assert "|| test -s" not in _step("semgrep scan")["run"]
+
+
 def test_caller_checkout_does_not_persist_credentials() -> None:
     first = _steps()[0]
     assert first["uses"].startswith("actions/checkout@")

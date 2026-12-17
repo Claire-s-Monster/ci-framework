@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import copy
+import re
 import urllib.error
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from framework.sast import sweep_issues as si
 
@@ -41,6 +45,8 @@ class FakeGitHub:
         if method == "PATCH":
             self.issues[int(path.rsplit("/", 1)[1])].update(body)
             return {}
+        if method == "GET" and re.fullmatch(r"/issues/\d+", path):
+            return dict(self.issues[int(path.rsplit("/", 1)[1])])
         return {}
 
     def paginate(self, path: str) -> list[Any]:
@@ -99,10 +105,81 @@ def test_second_run_creates_no_duplicate() -> None:
     assert counts["unchanged"] == 1
 
 
-def test_duplicate_findings_in_one_sweep_collapse() -> None:
+def test_identical_matches_in_one_file_get_one_issue_each() -> None:
     gh = FakeGitHub()
     run(gh, result(line=3), result(line=9))
-    assert len(gh.issues) == 1
+    assert len(gh.issues) == 2
+    # Order-independent and stable: a second sweep creates nothing new.
+    counts = run(gh, result(line=9), result(line=3))
+    assert counts["created"] == 0
+    assert len(gh.issues) == 2
+
+
+def test_first_occurrence_keeps_the_legacy_fingerprint() -> None:
+    findings = si.load_findings(report(result(line=3), result(line=9)), Path("."))
+    assert si.fingerprint("r.rules.no-eval", "a.py", "eval(x)") in findings
+
+
+def test_report_without_results_list_is_rejected() -> None:
+    with pytest.raises(ValueError, match="results"):
+        si.load_findings({"errors": []}, Path("."))
+
+
+def test_title_never_exceeds_github_limit() -> None:
+    long_path = "d/" * 400 + "a.py"
+    title = si.title_for({"rule": "r.x", "path": long_path})
+    assert len(title) <= si.TITLE_MAX == 256
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"), [(None, 20), ("", 20), ("0", 0), ("5", 5), (" 7 ", 7)]
+)
+def test_parse_max_new_accepts_whole_numbers(raw: str | None, expected: int) -> None:
+    assert si.parse_max_new(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["-1", "2.5", "abc", "1e3"])
+def test_parse_max_new_rejects_bad_values(raw: str) -> None:
+    with pytest.raises(ValueError, match="max-new-issues"):
+        si.parse_max_new(raw)
+
+
+def test_issue_closed_by_a_person_meanwhile_is_not_overwritten(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = FakeGitHub()
+    run(gh, result())
+    stale = copy.deepcopy(si.existing_issues(gh, LABEL))
+    gh.issues[1]["state"] = "closed"
+    gh.issues[1]["state_reason"] = "not_planned"
+    gh.calls.clear()
+    monkeypatch.setattr(si, "existing_issues", lambda *_a, **_k: stale)
+    counts = run(gh, sha=SHA2)
+    assert counts["closed"] == 0
+    assert gh.writes == []
+    assert gh.issues[1]["state_reason"] == "not_planned"
+
+
+def test_auto_closed_issue_is_reopened_when_finding_returns() -> None:
+    gh = FakeGitHub()
+    run(gh, result())
+    run(gh, sha=SHA2)
+    assert gh.issues[1]["state"] == "closed"
+    assert si.AUTO_CLOSED_MARKER in gh.issues[1]["body"]
+    assert si.parse_marker(gh.issues[1]["body"]) is not None
+    counts = run(gh, result())
+    assert counts["reopened"] == 1
+    assert gh.issues[1]["state"] == "open"
+    assert si.AUTO_CLOSED_MARKER not in gh.issues[1]["body"]
+
+
+def test_close_is_issued_before_comment() -> None:
+    gh = FakeGitHub()
+    run(gh, result())
+    gh.calls.clear()
+    run(gh, sha=SHA2)
+    methods = [c[0] for c in gh.writes]
+    assert methods == ["PATCH", "POST"]
 
 
 def test_update_open_issue_when_content_changes() -> None:

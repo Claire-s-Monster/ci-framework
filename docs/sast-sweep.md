@@ -45,10 +45,18 @@ delimiters are stripped so a finding cannot forge a marker.
 | New fingerprint | Open an issue (up to `max-new-issues`) |
 | Open issue, body changed (last-seen sha or line) | Update the body |
 | Open issue, finding gone | Comment `Not detected in sweep at <sha>` and close as completed (`close-fixed`) |
-| Closed issue | Left closed |
+| Closed issue, closed by a person | Left closed |
+| Closed issue, closed by an earlier sweep (hidden `auto-closed` marker), finding detected again | Reopen and update the body |
 
 **Closed means triaged.** Closing a sweep issue by hand marks the finding as a
 false positive or accepted risk; the sweep does not reopen it. Delete the
-issue's marker or open a new issue manually if it must be tracked again.
+issue's marker or open a new issue manually if it must be tracked again. Only
+issues the sweep closed itself as fixed are reopened, so a rule that was
+temporarily left out of `semgrep-configs` cannot silently bury findings.
+
+Identical code matched more than once in one file gets one issue per occurrence
+(numbered in file order). `max-new-issues` must be a non-negative whole number.
+A Semgrep run that exits non-zero fails the sweep, so a partial scan never
+closes issues. Concurrent sweeps of one repository and label are serialised.
 
 The sweep exits non-zero only on API or report-parse errors, not on findings.

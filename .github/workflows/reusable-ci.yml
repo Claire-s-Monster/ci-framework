@@ -1326,6 +1326,13 @@ jobs:
           path: .ci-framework-semgrep
           sparse-checkout: rules/semgrep
           persist-credentials: false
+      - name: Verify ci-framework Semgrep rules fetch
+        # The job.workflow_* contexts are not covered by any CI self-test, so
+        # fail loudly here if they resolved to nothing and the fetch was empty.
+        if: inputs.semgrep-ci-framework-rules
+        run: |
+          test -n "$(find .ci-framework-semgrep/rules/semgrep -name '*.yml' -print -quit)" \
+            || { echo '::error::ci-framework rules not fetched (job.workflow_sha/workflow_repository empty?)'; exit 1; }
       - name: Run Semgrep
         id: semgrep
         # Inputs reach semgrep only through env, never through this script.

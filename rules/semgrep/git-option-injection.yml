@@ -84,15 +84,32 @@ rules:
           - pattern: subprocess.check_call(["git", ..., $X, ...], ...)
           - pattern: subprocess.check_output(["git", ..., $X, ...], ...)
           - pattern: subprocess.Popen(["git", ..., $X, ...], ...)
+          - pattern: subprocess.run(("git", ..., $X, ...), ...)
+          - pattern: subprocess.call(("git", ..., $X, ...), ...)
+          - pattern: subprocess.check_call(("git", ..., $X, ...), ...)
+          - pattern: subprocess.check_output(("git", ..., $X, ...), ...)
+          - pattern: subprocess.Popen(("git", ..., $X, ...), ...)
+          - pattern: subprocess.run(..., args=["git", ..., $X, ...], ...)
+          - pattern: subprocess.call(..., args=["git", ..., $X, ...], ...)
+          - pattern: subprocess.check_call(..., args=["git", ..., $X, ...], ...)
+          - pattern: subprocess.check_output(..., args=["git", ..., $X, ...], ...)
+          - pattern: subprocess.Popen(..., args=["git", ..., $X, ...], ...)
           - pattern: asyncio.create_subprocess_exec("git", ..., $X, ...)
-      # $X must not be a plain string literal. f-strings count as non-literal.
+      # $X must not be a single plain string literal. f-strings and
+      # concatenations such as "-" + ref count as non-literal.
       - metavariable-regex:
           metavariable: $X
-          regex: ^(?:(?![rRbBuU]?["'])|[fF][rR]?["']|[rR][fF]["'])
-      - pattern-not: subprocess.$F([..., "--", ...], ...)
-      - pattern-not: subprocess.$F([..., "--end-of-options", ...], ...)
-      - pattern-not: asyncio.create_subprocess_exec(..., "--", ...)
-      - pattern-not: asyncio.create_subprocess_exec(..., "--end-of-options", ...)
+          regex: ^(?![rRbBuU]{0,2}(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')$)
+      # A separator suppresses the finding only when it comes BEFORE $X: a
+      # value placed ahead of a later "--" is still parsed as an option.
+      - pattern-not: subprocess.$F([..., "--", ..., $X, ...], ...)
+      - pattern-not: subprocess.$F([..., "--end-of-options", ..., $X, ...], ...)
+      - pattern-not: subprocess.$F(("git", ..., "--", ..., $X, ...), ...)
+      - pattern-not: subprocess.$F(("git", ..., "--end-of-options", ..., $X, ...), ...)
+      - pattern-not: subprocess.$F(..., args=[..., "--", ..., $X, ...], ...)
+      - pattern-not: subprocess.$F(..., args=[..., "--end-of-options", ..., $X, ...], ...)
+      - pattern-not: asyncio.create_subprocess_exec(..., "--", ..., $X, ...)
+      - pattern-not: asyncio.create_subprocess_exec(..., "--end-of-options", ..., $X, ...)
     metadata:
       cwe: "CWE-88: Improper Neutralization of Argument Delimiters in a Command ('Argument Injection')"
       category: security
@@ -113,12 +130,14 @@ rules:
       never pass allow_unsafe_options=True.
     patterns:
       - pattern: $REPO.git.$CMD(..., $ARG, ...)
-      # $ARG must not be a plain string literal. f-strings count as non-literal.
+      # $ARG must not be a single plain string literal. f-strings and
+      # concatenations such as "-" + ref count as non-literal.
       - metavariable-regex:
           metavariable: $ARG
-          regex: ^(?:(?![rRbBuU]?["'])|[fF][rR]?["']|[rR][fF]["'])
-      - pattern-not: $REPO.git.$CMD(..., "--", ...)
-      - pattern-not: $REPO.git.$CMD(..., "--end-of-options", ...)
+          regex: ^(?![rRbBuU]{0,2}(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')$)
+      # A separator suppresses the finding only when it comes BEFORE $ARG.
+      - pattern-not: $REPO.git.$CMD(..., "--", ..., $ARG, ...)
+      - pattern-not: $REPO.git.$CMD(..., "--end-of-options", ..., $ARG, ...)
     metadata:
       cwe: "CWE-88: Improper Neutralization of Argument Delimiters in a Command ('Argument Injection')"
       category: security

@@ -11,9 +11,13 @@ Per sweep:
 - a fingerprint with no labelled issue gets a new issue (capped by
   SWEEP_MAX_NEW; the overflow is reported and picked up by a later sweep);
 - an OPEN issue is edited only when its body would change (last-seen sha/line);
-- a CLOSED issue stays closed (closing means triaged or false positive);
+- a CLOSED issue stays closed (closing means triaged or false positive), unless
+  the sweep itself closed it as fixed (hidden auto-closed marker): that one is
+  reopened if the finding is detected again;
 - an OPEN issue whose fingerprint is absent is closed as completed when
-  SWEEP_CLOSE_FIXED is true;
+  SWEEP_CLOSE_FIXED is true (after re-reading it, so a closure made by a person
+  in the meantime is left alone);
+- identical matches in one file get distinct occurrence ids, one issue each;
 - issues without the marker are never touched.
 
 Finding text is untrusted: it is never passed to a shell, is length-capped, and
@@ -38,9 +42,11 @@ from typing import Any, Protocol
 
 MARKER_RE = re.compile(r"<!-- sast-sweep: fp=([0-9a-f]{16}) rule=([\w./-]{1,300}) -->")
 RULE_SAFE_RE = re.compile(r"[^\w./-]")
+AUTO_CLOSED_MARKER = "<!-- sast-sweep: auto-closed -->"
 SNIPPET_MAX = 2000
 MESSAGE_MAX = 1000
 PATH_MAX = 300
+TITLE_MAX = 256  # GitHub rejects issue titles longer than 256 characters
 LABEL_COLOR = "d93f0b"
 LABEL_DESCRIPTION = "Finding from the scheduled SAST sweep"
 NO_SOURCE = ("", "requires login")
@@ -95,9 +101,19 @@ def normalize(text: str) -> str:
     return " ".join(text.split())
 
 
-def fingerprint(check_id: str, path: str, source: str) -> str:
+def fingerprint(check_id: str, path: str, source: str, occurrence: int = 0) -> str:
+    """Stable id of a finding.
+
+    ``occurrence`` is the 0-based index among findings that share rule, path and
+    normalised source, so identical code at several places in one file is
+    tracked separately. It is not hashed for the first occurrence, which keeps
+    every fingerprint issued before this parameter existed valid.
+    """
     digest = hashlib.sha256()
-    for part in (check_id, path, normalize(source)):
+    parts = [check_id, path, normalize(source)]
+    if occurrence:
+        parts.append(str(occurrence))
+    for part in parts:
         digest.update(part.encode())
         digest.update(b"\0")
     return digest.hexdigest()[:16]
@@ -142,36 +158,49 @@ def read_source(root: Path, path: str, start: int, end: int) -> str:
 
 
 def load_findings(report: dict[str, Any], root: Path) -> dict[str, dict[str, Any]]:
-    """Findings keyed by fingerprint; repeats within one sweep collapse to the first."""
-    findings: dict[str, dict[str, Any]] = {}
-    for res in report.get("results") or []:
+    """Findings keyed by fingerprint; identical matches get distinct occurrence ids.
+
+    A report without a ``results`` list is incomplete and raises ValueError, so a
+    truncated scan can never be mistaken for "everything was fixed".
+    """
+    results = report.get("results")
+    if not isinstance(results, list):
+        raise ValueError("report has no 'results' list")
+    parsed = []
+    for res in results:
         extra = res.get("extra") or {}
-        check_id = str(res["check_id"])
         path = str(res["path"])
         start = int((res.get("start") or {}).get("line") or 1)
         end = int((res.get("end") or {}).get("line") or start)
         source = str(extra.get("lines") or "")
         if source.strip() in NO_SOURCE:
             source = read_source(root, path, start, end)
-        fp = fingerprint(check_id, path, source)
-        findings.setdefault(
-            fp,
-            {
-                "fp": fp,
-                "rule": check_id,
-                "path": path,
-                "line": start,
-                "severity": str(extra.get("severity") or "UNKNOWN"),
-                "message": str(extra.get("message") or ""),
-                "source": source,
-            },
-        )
+        parsed.append((str(res["check_id"]), path, start, end, extra, source))
+    # Location order makes the occurrence index deterministic across runs.
+    parsed.sort(key=lambda item: (item[1], item[2], item[0]))
+    findings: dict[str, dict[str, Any]] = {}
+    seen: dict[tuple[str, str, str], int] = {}
+    for check_id, path, start, _end, extra, source in parsed:
+        key = (check_id, path, normalize(source))
+        occurrence = seen.get(key, 0)
+        seen[key] = occurrence + 1
+        fp = fingerprint(check_id, path, source, occurrence)
+        findings[fp] = {
+            "fp": fp,
+            "rule": check_id,
+            "path": path,
+            "line": start,
+            "severity": str(extra.get("severity") or "UNKNOWN"),
+            "message": str(extra.get("message") or ""),
+            "source": source,
+        }
     return findings
 
 
 def title_for(finding: dict[str, Any]) -> str:
     short = finding["rule"].rsplit(".", 1)[-1]
-    return sanitize(f"[sast] {short}: {finding['path']}", PATH_MAX).replace("\n", " ")
+    text = sanitize(f"[sast] {short}: {finding['path']}", PATH_MAX)
+    return text.replace("\n", " ")[:TITLE_MAX]
 
 
 def body_for(finding: dict[str, Any], repo: str, sha: str, server: str) -> str:
@@ -242,7 +271,13 @@ class Counts(dict):
 
     def __init__(self) -> None:
         super().__init__(
-            created=0, updated=0, closed=0, unchanged=0, overflow=0, triaged=0
+            created=0,
+            updated=0,
+            closed=0,
+            reopened=0,
+            unchanged=0,
+            overflow=0,
+            triaged=0,
         )
 
 
@@ -284,7 +319,18 @@ def sweep(  # noqa: PLR0913
             )
             counts["created"] += 1
         elif issue.get("state") != "open":
-            counts["triaged"] += 1
+            if AUTO_CLOSED_MARKER in (issue.get("body") or ""):
+                # Closed by an earlier sweep, not by a person (for example the
+                # rule was out of the scan scope, or the finding regressed).
+                print(f"{tag}reopen #{issue['number']}: detected again ({fp})")
+                write(
+                    "PATCH",
+                    f"/issues/{issue['number']}",
+                    {"state": "open", "body": body},
+                )
+                counts["reopened"] += 1
+            else:
+                counts["triaged"] += 1
         elif (issue.get("body") or "") != body:
             print(f"{tag}update #{issue['number']} ({fp})")
             write("PATCH", f"/issues/{issue['number']}", {"body": body})
@@ -297,16 +343,29 @@ def sweep(  # noqa: PLR0913
             if fp in findings or issue.get("state") != "open":
                 continue
             num = issue["number"]
+            # Re-read the issue: a person may have closed it (for example as not
+            # planned) since the listing, and that triage must be preserved.
+            current = gh.request("GET", f"/issues/{num}") or {}
+            if current.get("state") != "open":
+                counts["triaged"] += 1
+                continue
             print(f"{tag}close #{num}: no longer detected ({fp})")
+            # Close first, then comment: if the close fails the issue stays open
+            # and the next sweep retries without a duplicate comment. The marker
+            # lets a later sweep reopen the issue if the finding comes back.
+            write(
+                "PATCH",
+                f"/issues/{num}",
+                {
+                    "state": "closed",
+                    "state_reason": "completed",
+                    "body": f"{current.get('body') or ''}\n{AUTO_CLOSED_MARKER}\n",
+                },
+            )
             write(
                 "POST",
                 f"/issues/{num}/comments",
                 {"body": f"Not detected in sweep at {sha}"},
-            )
-            write(
-                "PATCH",
-                f"/issues/{num}",
-                {"state": "closed", "state_reason": "completed"},
             )
             counts["closed"] += 1
 
@@ -323,8 +382,19 @@ def summary_line(total: int, counts: dict[str, int], dry_run: bool) -> str:
     return (
         f"{prefix}SAST sweep: {total} finding(s); {counts['created']} created, "
         f"{counts['updated']} updated, {counts['closed']} closed as fixed, "
+        f"{counts['reopened']} reopened, "
         f"{counts['triaged']} triaged (closed), {counts['overflow']} over the cap"
     )
+
+
+def parse_max_new(raw: str | None) -> int:
+    """The max-new-issues input as a non-negative whole number (empty means 20)."""
+    text = (raw or "").strip() or "20"
+    if not re.fullmatch(r"\d+", text):
+        raise ValueError(
+            f"max-new-issues must be a non-negative whole number, got {text!r}"
+        )
+    return int(text)
 
 
 def _flag(value: str | None) -> bool:
@@ -338,7 +408,11 @@ def main() -> int:
     dry_run = _flag(os.environ.get("SWEEP_DRY_RUN"))
     server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
     try:
-        max_new = int(os.environ.get("SWEEP_MAX_NEW") or "20")
+        max_new = parse_max_new(os.environ.get("SWEEP_MAX_NEW"))
+    except ValueError as err:
+        print(f"::error title=sast-sweep::{err}")
+        return 1
+    try:
         report = json.loads(Path(os.environ["SWEEP_JSON"]).read_text(encoding="utf-8"))
         findings = load_findings(
             report, Path(os.environ.get("GITHUB_WORKSPACE") or ".")

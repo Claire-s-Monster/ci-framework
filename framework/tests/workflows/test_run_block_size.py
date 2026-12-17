@@ -104,15 +104,40 @@ def _files(root: Path | None = None) -> list[Path]:
 
 
 class _StrKeyLoader(yaml.SafeLoader):
-    """SafeLoader without the YAML 1.1 bool resolver, so job ids `on`/`off`/
-    `yes`/`true` stay distinct strings (actionlint sees them as separate jobs;
-    plain safe_load coerces them to True and merges them)."""
+    """SafeLoader whose scalar mapping keys are the literal source text.
 
+    actionlint (yaml.v3 node.Value) sees job ids as raw text, so `on`/`yes`/
+    `true`, and even `!!bool true`, are distinct keys. PyYAML would construct
+    them as Python bools and merge the jobs. Duplicate keys raise instead of
+    silently overwriting."""
 
-_StrKeyLoader.yaml_implicit_resolvers = {
-    ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:bool"]
-    for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
-}
+    def construct_mapping(self, node, deep=False):
+        if isinstance(node, yaml.MappingNode):
+            self.flatten_mapping(node)
+        mapping = {}
+        for key_node, value_node in node.value:
+            if isinstance(key_node, yaml.ScalarNode):
+                key = key_node.value
+            else:
+                key = self.construct_object(key_node, deep=True)
+            try:
+                hash(key)
+            except TypeError as exc:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    "found unhashable key",
+                    key_node.start_mark,
+                ) from exc
+            if key in mapping:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
 
 
 def load_workflow(path: Path):
@@ -132,6 +157,27 @@ def test_load_workflow_keeps_bool_like_job_ids(tmp_path):
     doc = load_workflow(f)
     assert set(doc["jobs"]) == {"true", "on"}
     assert len(oversize_steps(doc)) == 1
+
+
+def test_load_workflow_keeps_tagged_bool_job_ids(tmp_path):
+    body = "".join(f"          {line}\n" for line in ("echo x\n" * 1200).splitlines())
+    f = tmp_path / "w.yml"
+    f.write_text(
+        "jobs:\n"
+        "  !!bool true:\n    steps:\n      - run: echo hi\n"
+        "  !!bool yes:\n    steps:\n      - run: |\n" + body
+    )
+    assert len(yaml.safe_load(f.read_text())["jobs"]) == 1  # PyYAML merges them
+    doc = load_workflow(f)
+    assert set(doc["jobs"]) == {"true", "yes"}
+    assert len(oversize_steps(doc)) == 1
+
+
+def test_load_workflow_rejects_duplicate_keys(tmp_path):
+    f = tmp_path / "w.yml"
+    f.write_text("jobs:\n  a:\n    steps: []\n  a:\n    steps: []\n")
+    with pytest.raises(yaml.YAMLError, match="duplicate key"):
+        load_workflow(f)
 
 
 def test_files_keeps_symlinks(tmp_path):

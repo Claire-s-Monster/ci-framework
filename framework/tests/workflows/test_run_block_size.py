@@ -93,9 +93,53 @@ def _files(root: Path | None = None) -> list[Path]:
     Path.suffix is empty for them) and a directory named `x.yml` is skipped.
     """
     root = root or REPO_ROOT / ".github" / "workflows"
+    # Go filepath.Walk uses Lstat: a symlink (dangling or to a directory) is a
+    # non-directory entry, so actionlint collects it by suffix and then fails
+    # reading it. Keep symlinks; skip only real directories.
     return sorted(
-        p for p in root.rglob("*") if p.is_file() and p.name.endswith((".yml", ".yaml"))
+        p
+        for p in root.rglob("*")
+        if p.name.endswith((".yml", ".yaml")) and (p.is_symlink() or p.is_file())
     )
+
+
+class _StrKeyLoader(yaml.SafeLoader):
+    """SafeLoader without the YAML 1.1 bool resolver, so job ids `on`/`off`/
+    `yes`/`true` stay distinct strings (actionlint sees them as separate jobs;
+    plain safe_load coerces them to True and merges them)."""
+
+
+_StrKeyLoader.yaml_implicit_resolvers = {
+    ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
+def load_workflow(path: Path):
+    return yaml.load(path.read_text(encoding="utf-8"), Loader=_StrKeyLoader)  # noqa: S506
+
+
+def test_load_workflow_keeps_bool_like_job_ids(tmp_path):
+    big = "echo x\n" * 1200
+    body = "".join(f"          {line}\n" for line in big.splitlines())
+    f = tmp_path / "w.yml"
+    f.write_text(
+        "jobs:\n"
+        "  true:\n    steps:\n      - run: echo hi\n"
+        "  on:\n    steps:\n      - run: |\n" + body
+    )
+    assert len(yaml.safe_load(f.read_text())["jobs"]) == 1  # old behaviour merges
+    doc = load_workflow(f)
+    assert set(doc["jobs"]) == {"true", "on"}
+    assert len(oversize_steps(doc)) == 1
+
+
+def test_files_keeps_symlinks(tmp_path):
+    (tmp_path / "dangling.yml").symlink_to(tmp_path / "missing")
+    (tmp_path / "d").mkdir()
+    (tmp_path / "dirlink.yaml").symlink_to(tmp_path / "d", target_is_directory=True)
+    found = {p.name for p in _files(tmp_path)}
+    assert found == {"dangling.yml", "dirlink.yaml"}
 
 
 def test_files_discovery_self_test(tmp_path):
@@ -192,7 +236,7 @@ def test_oversize_classifier_self_test():
 def test_walk_visits_run_steps():
     total = 0
     for path in _files():
-        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        doc = load_workflow(path)
         assert isinstance(doc, dict), f"{path} did not parse as a mapping"
         total += count_run_steps(doc)
     assert total > 0, "walk found no run steps; the guard would pass vacuously"
@@ -200,8 +244,11 @@ def test_walk_visits_run_steps():
 
 @pytest.mark.parametrize("path", _files(), ids=lambda p: str(p.relative_to(REPO_ROOT)))
 def test_no_oversize_bash_run_block(path):
-    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     rel = str(path.relative_to(REPO_ROOT))
+    try:
+        doc = load_workflow(path)
+    except OSError as exc:
+        pytest.fail(f"{rel}: unreadable ({exc}); actionlint reports a read error")
     failures = [
         f"{rel}: step {name!r} has a {size}-byte bash run block "
         f"(limit {MAX_RUN_BYTES}); actionlint 1.7.7 hangs on bash scripts "

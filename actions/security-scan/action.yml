@@ -158,6 +158,91 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    # Runs first so an invalid input fails fast, before any setup or tool
+    # installation, and before any value reaches a path, option or output.
+    - name: Validate Inputs
+      shell: bash
+      env:
+        SECURITY_LEVEL: ${{ inputs.security-level }}
+        TIMEOUT: ${{ inputs.timeout }}
+        PARALLEL: ${{ inputs.parallel }}
+        PROJECT_DIR: ${{ inputs.project-dir }}
+        CONFIG_FILE: ${{ inputs.config-file }}
+        FAIL_FAST: ${{ inputs.fail-fast }}
+        REPORTS_DIR: ${{ inputs.reports-dir }}
+        PIXI_ENVIRONMENT: ${{ inputs.pixi-environment }}
+        ENABLE_SAFETY: ${{ inputs.enable-safety }}
+        ENABLE_BANDIT: ${{ inputs.enable-bandit }}
+        ENABLE_GRYPE: ${{ inputs.enable-grype }}
+        ENABLE_PIP_AUDIT: ${{ inputs.enable-pip-audit }}
+        ENABLE_SEMGREP: ${{ inputs.enable-semgrep }}
+        ENABLE_TRIVY: ${{ inputs.enable-trivy }}
+        SARIF_UPLOAD: ${{ inputs.sarif-upload }}
+        SBOM_GENERATION: ${{ inputs.sbom-generation }}
+      run: |
+        set -e
+
+        # BEGIN input validation
+        # Composite inputs are always exported, even when empty, so normalise
+        # empty values to the declared defaults explicitly.
+        SECURITY_LEVEL="${SECURITY_LEVEL:-medium}"
+        TIMEOUT="${TIMEOUT:-600}"
+        PARALLEL="${PARALLEL:-true}"
+        PROJECT_DIR="${PROJECT_DIR:-.}"
+        FAIL_FAST="${FAIL_FAST:-true}"
+        REPORTS_DIR="${REPORTS_DIR:-security-reports}"
+        PIXI_ENVIRONMENT="${PIXI_ENVIRONMENT:-quality-extended}"
+        ENABLE_SAFETY="${ENABLE_SAFETY:-true}"
+        ENABLE_BANDIT="${ENABLE_BANDIT:-true}"
+        ENABLE_GRYPE="${ENABLE_GRYPE:-true}"
+        ENABLE_PIP_AUDIT="${ENABLE_PIP_AUDIT:-true}"
+        ENABLE_SEMGREP="${ENABLE_SEMGREP:-false}"
+        ENABLE_TRIVY="${ENABLE_TRIVY:-false}"
+        SARIF_UPLOAD="${SARIF_UPLOAD:-true}"
+        SBOM_GENERATION="${SBOM_GENERATION:-false}"
+        CONFIG_FILE="${CONFIG_FILE:-}"
+
+        for pair in PARALLEL FAIL_FAST ENABLE_SAFETY ENABLE_BANDIT ENABLE_GRYPE \
+                    ENABLE_PIP_AUDIT ENABLE_SEMGREP ENABLE_TRIVY SARIF_UPLOAD \
+                    SBOM_GENERATION; do
+          value="${!pair}"
+          if [[ "$value" != "true" && "$value" != "false" ]]; then
+            echo "::error::Invalid value for ${pair}: must be exactly 'true' or 'false'"
+            exit 1
+          fi
+        done
+        # 'standard' is accepted for the shipped templates; it maps to medium.
+        case "$SECURITY_LEVEL" in
+          low|medium|high|critical|standard) ;;
+          *)
+            echo "::error::Invalid security-level: must be one of low, medium, high, critical, standard"
+            exit 1
+            ;;
+        esac
+        if [[ ! "$TIMEOUT" =~ ^[0-9]+$ ]]; then
+          echo "::error::Invalid timeout: must be a non-negative integer"
+          exit 1
+        fi
+        # A leading '-' would be option injection into `pixi install -e`.
+        if [[ ! "$PIXI_ENVIRONMENT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+          echo "::error::Invalid pixi-environment: must match ^[A-Za-z0-9][A-Za-z0-9_-]*$"
+          exit 1
+        fi
+        # A leading '-' in a path would be option injection into the scanners.
+        # A newline or CR would let a path forge extra GITHUB_OUTPUT records
+        # (the reports path is written to the step outputs).
+        for pair in PROJECT_DIR REPORTS_DIR CONFIG_FILE; do
+          if [[ "${!pair}" == -* ]]; then
+            echo "::error::Invalid ${pair}: must not start with '-'"
+            exit 1
+          fi
+          if [[ "${!pair}" == *$'\n'* || "${!pair}" == *$'\r'* ]]; then
+            echo "::error::Invalid ${pair}: must not contain a newline or carriage return"
+            exit 1
+          fi
+        done
+        # END input validation
+
     - name: Setup Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
       with:
@@ -253,7 +338,7 @@ runs:
       run: |
         set -e
 
-        # BEGIN input validation
+        # BEGIN input defaults
         # Composite inputs are always exported, even when empty, so normalise
         # empty values to the declared defaults explicitly.
         SECURITY_LEVEL="${SECURITY_LEVEL:-medium}"
@@ -272,43 +357,17 @@ runs:
         SARIF_UPLOAD="${SARIF_UPLOAD:-true}"
         SBOM_GENERATION="${SBOM_GENERATION:-false}"
         CONFIG_FILE="${CONFIG_FILE:-}"
-
-        for pair in PARALLEL FAIL_FAST ENABLE_SAFETY ENABLE_BANDIT ENABLE_GRYPE \
-                    ENABLE_PIP_AUDIT ENABLE_SEMGREP ENABLE_TRIVY SARIF_UPLOAD \
-                    SBOM_GENERATION; do
-          value="${!pair}"
-          if [[ "$value" != "true" && "$value" != "false" ]]; then
-            echo "::error::Invalid value for ${pair}: must be exactly 'true' or 'false'"
-            exit 1
-          fi
-        done
-        case "$SECURITY_LEVEL" in
-          low|medium|high|critical) ;;
-          *)
-            echo "::error::Invalid security-level: must be one of low, medium, high, critical"
-            exit 1
-            ;;
-        esac
-        if [[ ! "$TIMEOUT" =~ ^[0-9]+$ ]]; then
-          echo "::error::Invalid timeout: must be a non-negative integer"
-          exit 1
+        # 'standard' is used by the shipped templates and documented examples;
+        # it has always resolved to the medium configuration.
+        if [[ "$SECURITY_LEVEL" == "standard" ]]; then
+          SECURITY_LEVEL="medium"
         fi
-        # A leading '-' would be option injection into `pixi install -e`.
-        if [[ ! "$PIXI_ENVIRONMENT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
-          echo "::error::Invalid pixi-environment: must match ^[A-Za-z0-9][A-Za-z0-9_-]*$"
-          exit 1
-        fi
-        # A leading '-' in a path would be option injection into the scanners.
-        for pair in PROJECT_DIR REPORTS_DIR CONFIG_FILE; do
-          if [[ "${!pair}" == -* ]]; then
-            echo "::error::Invalid ${pair}: must not start with '-'"
-            exit 1
-          fi
-        done
+        # Validation already ran in the "Validate Inputs" step before any
+        # setup or install work; only the defaults are re-applied here.
         export SECURITY_LEVEL TIMEOUT PARALLEL PROJECT_DIR CONFIG_FILE FAIL_FAST \
                REPORTS_DIR PIXI_ENVIRONMENT ENABLE_SAFETY ENABLE_BANDIT ENABLE_GRYPE \
                ENABLE_PIP_AUDIT ENABLE_SEMGREP ENABLE_TRIVY SARIF_UPLOAD SBOM_GENERATION
-        # END input validation
+        # END input defaults
 
         # Passed to the python3 heredoc below via the environment: that
         # heredoc's delimiter is quoted ('EOF'), so bash performs no
@@ -985,12 +1044,12 @@ runs:
       if: always()
       with:
         name: security-reports-${{ inputs.security-level }}
-        path: ${{ inputs.reports-dir }}
+        path: ${{ inputs.reports-dir || 'security-reports' }}
         retention-days: 30
 
     - name: Upload SARIF Results to GitHub Security
       uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3  # v4
-      if: always() && inputs.sarif-upload == 'true' && steps.security-scan.outputs.sarif-file != ''
+      if: always() && (inputs.sarif-upload == 'true' || inputs.sarif-upload == '') && steps.security-scan.outputs.sarif-file != ''
       with:
         sarif_file: ${{ steps.security-scan.outputs.sarif-file }}
         category: security-scan-${{ inputs.security-level }}

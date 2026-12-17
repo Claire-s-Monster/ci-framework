@@ -154,6 +154,44 @@ def test_collector_sees_real_code_bodies(action):
     assert kinds == {"run", "script"}
 
 
+def test_collector_returns_every_body_synthetic():
+    doc = {
+        "runs": {
+            "steps": [
+                {"name": "a", "run": "echo a"},
+                {"name": "b", "run": "echo b"},
+                {"name": "c", "with": {"script": "1"}},
+                {"name": "d", "with": {"script": "2"}},
+                {"name": "e", "uses": "x/y@1"},
+            ]
+        }
+    }
+    assert [(n, k) for n, k, _ in collect_code_bodies(doc)] == [
+        ("a", "run"),
+        ("b", "run"),
+        ("c", "script"),
+        ("d", "script"),
+    ]
+
+
+def test_collector_returns_every_real_body(action):
+    # Independent of collect_code_bodies: count the steps that carry code, so
+    # a collector that stops at the first run/script body fails here.
+    steps = action["runs"]["steps"]
+    run_names = [s.get("name") for s in steps if isinstance(s.get("run"), str)]
+    script_names = [
+        s.get("name")
+        for s in steps
+        if isinstance(s.get("with"), dict) and isinstance(s["with"].get("script"), str)
+    ]
+    assert len(run_names) >= 4
+    assert len(script_names) >= 1
+    got = collect_code_bodies(action)
+    assert [n for n, k, _ in got if k == "run"] == run_names
+    assert [n for n, k, _ in got if k == "script"] == script_names
+    assert len(got) == len(run_names) + len(script_names)
+
+
 def test_no_expression_in_run_or_script_bodies(action):
     assert find_interpolations(action) == []
 
@@ -176,19 +214,49 @@ def test_comment_step_env_wired(action):
     assert "process.env." in step["with"]["script"]
 
 
-def test_validation_precedes_side_effects(action):
+def test_validate_step_env_wired(action):
+    step = step_named(action, "Validate Inputs")
+    assert step["env"] == SCAN_ENV_EXPECTED
+
+
+def test_validation_precedes_all_setup_and_install_steps(action):
+    names = [s.get("name") for s in action["runs"]["steps"]]
+    assert names[0] == "Validate Inputs"
+    for later in ("Setup Python", "Install pixi", "Install Security Tools"):
+        assert names.index("Validate Inputs") < names.index(later), later
+
+
+def test_scan_step_defaults_match_validation_defaults(action):
+    """The scan step re-applies defaults; they must not drift from validation."""
+    default_line = re.compile(r'^\s*([A-Z_]+)="\$\{\1:-[^}]*\}"$', re.MULTILINE)
+    validate_run = step_named(action, "Validate Inputs")["run"]
+    scan_run = step_named(action, "Execute Security Scans")["run"]
+    validate_defaults = default_line.findall(validate_run)
+    assert set(validate_defaults) == SCAN_ENV_KEYS
+    for line in default_line.finditer(validate_run):
+        assert line.group(0).strip() in scan_run, line.group(0)
+
+
+def test_scan_step_still_orders_side_effects_after_defaults(action):
     run = step_named(action, "Execute Security Scans")["run"]
-    end = run.index("# END input validation")
+    end = run.index("# END input defaults")
     for needle in ("mkdir", 'pixi install -e "$PIXI_ENVIRONMENT"', '-f "$CONFIG_FILE"'):
         assert needle in run
         assert end < run.index(needle), needle
+
+
+def test_upload_steps_use_normalised_defaults(action):
+    upload = step_named(action, "Upload Security Reports")
+    assert upload["with"]["path"] == "${{ inputs.reports-dir || 'security-reports' }}"
+    sarif = step_named(action, "Upload SARIF Results to GitHub Security")
+    assert "inputs.sarif-upload == ''" in sarif["if"]
 
 
 # --- behavioural: the bash validation block ---------------------------------
 
 
 def validation_block(action: dict) -> str:
-    run = step_named(action, "Execute Security Scans")["run"]
+    run = step_named(action, "Validate Inputs")["run"]
     start = run.index("# BEGIN input validation")
     end = run.index("# END input validation")
     assert start < end
@@ -221,6 +289,12 @@ def test_validation_accepts_normal_paths(action):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("level", ["low", "medium", "high", "critical", "standard"])
+def test_validation_accepts_all_security_levels(action, level):
+    result = run_validation(action, SECURITY_LEVEL=level)
+    assert result.returncode == 0, result.stderr
+
+
 def test_validation_accepts_empty_inputs(action):
     result = run_validation(action, SECURITY_LEVEL="", PIXI_ENVIRONMENT="", PARALLEL="")
     assert result.returncode == 0, result.stderr
@@ -239,6 +313,10 @@ def test_validation_rejects_payload_without_running_it(action, tmp_path):
     [
         {"PROJECT_DIR": "--help"},
         {"REPORTS_DIR": "-x"},
+        {"REPORTS_DIR": "out\nsuccess=true"},
+        {"REPORTS_DIR": "out\rsuccess=true"},
+        {"PROJECT_DIR": "a\nb"},
+        {"CONFIG_FILE": "a\nb"},
         {"CONFIG_FILE": "-c"},
         {"SECURITY_LEVEL": "extreme"},
         {"PIXI_ENVIRONMENT": "--foo"},

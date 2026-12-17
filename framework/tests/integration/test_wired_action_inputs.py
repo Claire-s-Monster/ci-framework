@@ -824,9 +824,7 @@ class TestSecurityScanGrype:
         source = SECURITY_SCAN_YML.read_text()
         # The input arrives through the step's env (#557), not by expression
         # splicing, so the real validation block + warning is run with it set.
-        snippet = _extract(
-            source, "# BEGIN input validation", "# config-file must point"
-        )
+        snippet = _extract(source, "# BEGIN input defaults", "# config-file must point")
 
         result = subprocess.run(
             ["bash", "-c", snippet],

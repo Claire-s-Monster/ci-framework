@@ -822,10 +822,21 @@ class TestSecurityScanGrype:
     @pytest.mark.parametrize("value", ["false", "true"])
     def test_enable_safety_warning_and_safety_not_run(self, value):
         source = SECURITY_SCAN_YML.read_text()
-        snippet = _extract(source, 'ENABLE_SAFETY="', "# config-file must point")
-        snippet = re.sub(r"\$\{\{ inputs\.enable-safety \}\}", value, snippet)
+        # The input arrives through the step's env (#557), not by expression
+        # splicing, so the real validation block + warning is run with it set.
+        snippet = _extract(source, "# BEGIN input defaults", "# config-file must point")
 
-        result = subprocess.run(["bash", "-c", snippet], capture_output=True, text=True)
+        result = subprocess.run(
+            ["bash", "-c", snippet],
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": os.environ.get("HOME", "/tmp"),  # noqa: S108
+                "ENABLE_SAFETY": value,
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
 
         warned = (
             "::warning::enable-safety is deprecated and ignored; "
@@ -850,23 +861,30 @@ class TestSecurityScanFailFast:
             "def run_all_scans(self) -> Dict[str, Any]:",
             "execution_time = time.time() - start_time",
         )
-        # The runner substitutes `${{ inputs.x }}` before bash ever sees it.
-        # Neutralised here so tool gating is driven purely by
-        # self.config["required_tools"] (which the test controls), and
-        # `parallel` forced to "false" so the non-fail-fast branch is the
-        # deterministic sequential one rather than a thread pool whose
-        # completion order isn't guaranteed.
-        overrides = {"parallel": "false"}
-        snippet = re.sub(
-            r'"\$\{\{ inputs\.([a-z-]+) \}\}"',
-            lambda m: f'"{overrides.get(m.group(1), "true")}"',
-            snippet,
-        )
+        # The scan gates read their inputs through the real `_flag` helper
+        # (env-based, #557). Its env is neutralised here so tool gating is
+        # driven purely by self.config["required_tools"] (which the test
+        # controls), with PARALLEL forced to "false" so the non-fail-fast
+        # branch is the deterministic sequential one rather than a thread
+        # pool whose completion order isn't guaranteed.
+        flag_src = _extract(source, "def _flag(", "# Configuration based on")
+        flag_env = {
+            "ENABLE_BANDIT": "true",
+            "ENABLE_GRYPE": "true",
+            "ENABLE_PIP_AUDIT": "true",
+            "ENABLE_SEMGREP": "true",
+            "ENABLE_TRIVY": "true",
+            "SARIF_UPLOAD": "true",
+            "PARALLEL": "false",
+        }
+        flag_namespace: dict[str, Any] = {"os": types.SimpleNamespace(environ=flag_env)}
+        exec(flag_src, flag_namespace)  # noqa: S102 - exercising real action.yml source
         import concurrent.futures
 
         namespace: dict[str, Any] = {
             "time": __import__("time"),
             "concurrent": concurrent,
+            "_flag": flag_namespace["_flag"],
         }
         exec(snippet, namespace)  # noqa: S102 - exercising real action.yml source
         return namespace["run_all_scans"]

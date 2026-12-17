@@ -158,6 +158,91 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    # Runs first so an invalid input fails fast, before any setup or tool
+    # installation, and before any value reaches a path, option or output.
+    - name: Validate Inputs
+      shell: bash
+      env:
+        SECURITY_LEVEL: ${{ inputs.security-level }}
+        TIMEOUT: ${{ inputs.timeout }}
+        PARALLEL: ${{ inputs.parallel }}
+        PROJECT_DIR: ${{ inputs.project-dir }}
+        CONFIG_FILE: ${{ inputs.config-file }}
+        FAIL_FAST: ${{ inputs.fail-fast }}
+        REPORTS_DIR: ${{ inputs.reports-dir }}
+        PIXI_ENVIRONMENT: ${{ inputs.pixi-environment }}
+        ENABLE_SAFETY: ${{ inputs.enable-safety }}
+        ENABLE_BANDIT: ${{ inputs.enable-bandit }}
+        ENABLE_GRYPE: ${{ inputs.enable-grype }}
+        ENABLE_PIP_AUDIT: ${{ inputs.enable-pip-audit }}
+        ENABLE_SEMGREP: ${{ inputs.enable-semgrep }}
+        ENABLE_TRIVY: ${{ inputs.enable-trivy }}
+        SARIF_UPLOAD: ${{ inputs.sarif-upload }}
+        SBOM_GENERATION: ${{ inputs.sbom-generation }}
+      run: |
+        set -e
+
+        # BEGIN input validation
+        # Composite inputs are always exported, even when empty, so normalise
+        # empty values to the declared defaults explicitly.
+        SECURITY_LEVEL="${SECURITY_LEVEL:-medium}"
+        TIMEOUT="${TIMEOUT:-600}"
+        PARALLEL="${PARALLEL:-true}"
+        PROJECT_DIR="${PROJECT_DIR:-.}"
+        FAIL_FAST="${FAIL_FAST:-true}"
+        REPORTS_DIR="${REPORTS_DIR:-security-reports}"
+        PIXI_ENVIRONMENT="${PIXI_ENVIRONMENT:-quality-extended}"
+        ENABLE_SAFETY="${ENABLE_SAFETY:-true}"
+        ENABLE_BANDIT="${ENABLE_BANDIT:-true}"
+        ENABLE_GRYPE="${ENABLE_GRYPE:-true}"
+        ENABLE_PIP_AUDIT="${ENABLE_PIP_AUDIT:-true}"
+        ENABLE_SEMGREP="${ENABLE_SEMGREP:-false}"
+        ENABLE_TRIVY="${ENABLE_TRIVY:-false}"
+        SARIF_UPLOAD="${SARIF_UPLOAD:-true}"
+        SBOM_GENERATION="${SBOM_GENERATION:-false}"
+        CONFIG_FILE="${CONFIG_FILE:-}"
+
+        for pair in PARALLEL FAIL_FAST ENABLE_SAFETY ENABLE_BANDIT ENABLE_GRYPE \
+                    ENABLE_PIP_AUDIT ENABLE_SEMGREP ENABLE_TRIVY SARIF_UPLOAD \
+                    SBOM_GENERATION; do
+          value="${!pair}"
+          if [[ "$value" != "true" && "$value" != "false" ]]; then
+            echo "::error::Invalid value for ${pair}: must be exactly 'true' or 'false'"
+            exit 1
+          fi
+        done
+        # 'standard' is accepted for the shipped templates; it maps to medium.
+        case "$SECURITY_LEVEL" in
+          low|medium|high|critical|standard) ;;
+          *)
+            echo "::error::Invalid security-level: must be one of low, medium, high, critical, standard"
+            exit 1
+            ;;
+        esac
+        if [[ ! "$TIMEOUT" =~ ^[0-9]+$ ]]; then
+          echo "::error::Invalid timeout: must be a non-negative integer"
+          exit 1
+        fi
+        # A leading '-' would be option injection into `pixi install -e`.
+        if [[ ! "$PIXI_ENVIRONMENT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+          echo "::error::Invalid pixi-environment: must match ^[A-Za-z0-9][A-Za-z0-9_-]*$"
+          exit 1
+        fi
+        # A leading '-' in a path would be option injection into the scanners.
+        # A newline or CR would let a path forge extra GITHUB_OUTPUT records
+        # (the reports path is written to the step outputs).
+        for pair in PROJECT_DIR REPORTS_DIR CONFIG_FILE; do
+          if [[ "${!pair}" == -* ]]; then
+            echo "::error::Invalid ${pair}: must not start with '-'"
+            exit 1
+          fi
+          if [[ "${!pair}" == *$'\n'* || "${!pair}" == *$'\r'* ]]; then
+            echo "::error::Invalid ${pair}: must not contain a newline or carriage return"
+            exit 1
+          fi
+        done
+        # END input validation
+
     - name: Setup Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
       with:
@@ -175,13 +260,16 @@ runs:
 
     - name: Install Security Tools
       shell: bash
+      env:
+        ENABLE_TRIVY: ${{ inputs.enable-trivy }}
+        ENABLE_SEMGREP: ${{ inputs.enable-semgrep }}
       run: |
         set -e
 
         echo "📦 Installing security scanning tools..."
 
         # Install Trivy if enabled
-        if [[ "${{ inputs.enable-trivy }}" == "true" ]]; then
+        if [[ "${ENABLE_TRIVY:-false}" == "true" ]]; then
           echo "Installing Trivy..."
           sudo apt-get update
           sudo apt-get install wget apt-transport-https gnupg lsb-release
@@ -192,7 +280,7 @@ runs:
         fi
 
         # Install Semgrep if enabled
-        if [[ "${{ inputs.enable-semgrep }}" == "true" ]]; then
+        if [[ "${ENABLE_SEMGREP:-false}" == "true" ]]; then
           echo "Installing Semgrep..."
           # Pinned to match the sast-semgrep jobs in the reusable workflows (#366).
           pip install "semgrep==1.180.0"  # pip-policy: allow (pinned CLI tool)
@@ -228,18 +316,59 @@ runs:
     - name: Execute Security Scans
       id: security-scan
       shell: bash
+      # Inputs reach the script only through env, never by expression
+      # splicing into the run body or the python heredoc (#557).
+      env:
+        SECURITY_LEVEL: ${{ inputs.security-level }}
+        TIMEOUT: ${{ inputs.timeout }}
+        PARALLEL: ${{ inputs.parallel }}
+        PROJECT_DIR: ${{ inputs.project-dir }}
+        CONFIG_FILE: ${{ inputs.config-file }}
+        FAIL_FAST: ${{ inputs.fail-fast }}
+        REPORTS_DIR: ${{ inputs.reports-dir }}
+        PIXI_ENVIRONMENT: ${{ inputs.pixi-environment }}
+        ENABLE_SAFETY: ${{ inputs.enable-safety }}
+        ENABLE_BANDIT: ${{ inputs.enable-bandit }}
+        ENABLE_GRYPE: ${{ inputs.enable-grype }}
+        ENABLE_PIP_AUDIT: ${{ inputs.enable-pip-audit }}
+        ENABLE_SEMGREP: ${{ inputs.enable-semgrep }}
+        ENABLE_TRIVY: ${{ inputs.enable-trivy }}
+        SARIF_UPLOAD: ${{ inputs.sarif-upload }}
+        SBOM_GENERATION: ${{ inputs.sbom-generation }}
       run: |
         set -e
 
-        # Set default values
-        SECURITY_LEVEL="${{ inputs.security-level }}"
-        TIMEOUT="${{ inputs.timeout }}"
-        PARALLEL="${{ inputs.parallel }}"
-        PROJECT_DIR="${{ inputs.project-dir }}"
-        CONFIG_FILE="${{ inputs.config-file }}"
-        FAIL_FAST="${{ inputs.fail-fast }}"
-        REPORTS_DIR="${{ inputs.reports-dir }}"
-        PIXI_ENVIRONMENT="${{ inputs.pixi-environment }}"
+        # BEGIN input defaults
+        # Composite inputs are always exported, even when empty, so normalise
+        # empty values to the declared defaults explicitly.
+        SECURITY_LEVEL="${SECURITY_LEVEL:-medium}"
+        TIMEOUT="${TIMEOUT:-600}"
+        PARALLEL="${PARALLEL:-true}"
+        PROJECT_DIR="${PROJECT_DIR:-.}"
+        FAIL_FAST="${FAIL_FAST:-true}"
+        REPORTS_DIR="${REPORTS_DIR:-security-reports}"
+        PIXI_ENVIRONMENT="${PIXI_ENVIRONMENT:-quality-extended}"
+        ENABLE_SAFETY="${ENABLE_SAFETY:-true}"
+        ENABLE_BANDIT="${ENABLE_BANDIT:-true}"
+        ENABLE_GRYPE="${ENABLE_GRYPE:-true}"
+        ENABLE_PIP_AUDIT="${ENABLE_PIP_AUDIT:-true}"
+        ENABLE_SEMGREP="${ENABLE_SEMGREP:-false}"
+        ENABLE_TRIVY="${ENABLE_TRIVY:-false}"
+        SARIF_UPLOAD="${SARIF_UPLOAD:-true}"
+        SBOM_GENERATION="${SBOM_GENERATION:-false}"
+        CONFIG_FILE="${CONFIG_FILE:-}"
+        # 'standard' is used by the shipped templates and documented examples;
+        # it has always resolved to the medium configuration.
+        if [[ "$SECURITY_LEVEL" == "standard" ]]; then
+          SECURITY_LEVEL="medium"
+        fi
+        # Validation already ran in the "Validate Inputs" step before any
+        # setup or install work; only the defaults are re-applied here.
+        export SECURITY_LEVEL TIMEOUT PARALLEL PROJECT_DIR CONFIG_FILE FAIL_FAST \
+               REPORTS_DIR PIXI_ENVIRONMENT ENABLE_SAFETY ENABLE_BANDIT ENABLE_GRYPE \
+               ENABLE_PIP_AUDIT ENABLE_SEMGREP ENABLE_TRIVY SARIF_UPLOAD SBOM_GENERATION
+        # END input defaults
+
         # Passed to the python3 heredoc below via the environment: that
         # heredoc's delimiter is quoted ('EOF'), so bash performs no
         # substitution inside it and a literal "$VAR" there would never
@@ -248,9 +377,8 @@ runs:
         # literal "$VAR" text further down in this same heredoc, which the
         # quoted delimiter left unresolved (a change-detection-style
         # follow-up security sweep caught this).
-        export CONFIG_FILE FAIL_FAST PROJECT_DIR REPORTS_DIR SECURITY_LEVEL PIXI_ENVIRONMENT
+        # (All variables are exported by the validation block above.)
 
-        ENABLE_SAFETY="${{ inputs.enable-safety }}"
         if [[ "$ENABLE_SAFETY" != "true" ]]; then
           echo "::warning::enable-safety is deprecated and ignored; safety was replaced by grype (#546)"
         fi
@@ -307,6 +435,11 @@ runs:
         REPORTS_DIR = os.environ.get("REPORTS_DIR") or "security-reports"
         SECURITY_LEVEL = os.environ.get("SECURITY_LEVEL") or "medium"
         PIXI_ENVIRONMENT = os.environ.get("PIXI_ENVIRONMENT") or "quality-extended"
+
+
+        def _flag(name: str, default: str) -> bool:
+            """Read a validated boolean input from the environment (#557)."""
+            return (os.environ.get(name) or default).strip().lower() == "true"
 
         # Configuration based on security level
         SECURITY_CONFIGS = {
@@ -583,7 +716,7 @@ runs:
 
             def run_semgrep(self) -> Dict[str, Any]:
                 """Run semgrep pattern-based security detection."""
-                if "${{ inputs.enable-semgrep }}" != "true":
+                if not _flag("ENABLE_SEMGREP", "false"):
                     return {"success": True, "data": {}, "skipped": True}
 
                 print("🔍 Running semgrep security analysis...")
@@ -642,7 +775,7 @@ runs:
 
             def run_trivy(self) -> Dict[str, Any]:
                 """Run Trivy container scanning and SBOM generation."""
-                if "${{ inputs.enable-trivy }}" != "true":
+                if not _flag("ENABLE_TRIVY", "false"):
                     return {"success": True, "data": {}, "skipped": True}
 
                 print("🔍 Running Trivy security scan...")
@@ -675,7 +808,7 @@ runs:
                     subprocess.run(sarif_cmd, timeout=60, capture_output=True)
 
                     # Generate SBOM if requested
-                    if "${{ inputs.sbom-generation }}" == "true":
+                    if _flag("SBOM_GENERATION", "false"):
                         sbom_cmd = [
                             "trivy", "fs", "--format", "cyclonedx",
                             "--output", str(sbom_file),
@@ -759,15 +892,15 @@ runs:
 
                 # Filter based on enabled tools and security level
                 enabled_scans = {}
-                if "${{ inputs.enable-bandit }}" == "true" and "bandit" in self.config["required_tools"]:
+                if _flag("ENABLE_BANDIT", "true") and "bandit" in self.config["required_tools"]:
                     enabled_scans["bandit"] = scan_functions["bandit"]
-                if "${{ inputs.enable-grype }}" == "true" and "grype" in self.config["required_tools"]:
+                if _flag("ENABLE_GRYPE", "true") and "grype" in self.config["required_tools"]:
                     enabled_scans["grype"] = scan_functions["grype"]
-                if "${{ inputs.enable-pip-audit }}" == "true" and "pip-audit" in self.config["required_tools"]:
+                if _flag("ENABLE_PIP_AUDIT", "true") and "pip-audit" in self.config["required_tools"]:
                     enabled_scans["pip-audit"] = scan_functions["pip-audit"]
-                if "${{ inputs.enable-semgrep }}" == "true" and "semgrep" in self.config["required_tools"]:
+                if _flag("ENABLE_SEMGREP", "false") and "semgrep" in self.config["required_tools"]:
                     enabled_scans["semgrep"] = scan_functions["semgrep"]
-                if "${{ inputs.enable-trivy }}" == "true" and "trivy" in self.config["required_tools"]:
+                if _flag("ENABLE_TRIVY", "false") and "trivy" in self.config["required_tools"]:
                     enabled_scans["trivy"] = scan_functions["trivy"]
 
                 # Execute scans. fail-fast forces sequential execution with an
@@ -788,7 +921,7 @@ runs:
                         if tool_failed or critical_found:
                             print(f"🛑 fail-fast: stopping after '{tool}' (failure or critical/high vulnerability)")
                             break
-                elif "${{ inputs.parallel }}" == "true":
+                elif _flag("PARALLEL", "true"):
                     # Parallel execution
                     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
                         future_to_tool = {executor.submit(func): tool for tool, func in enabled_scans.items()}
@@ -813,7 +946,7 @@ runs:
 
                 # Generate unified reports
                 sarif_file = ""
-                if "${{ inputs.sarif-upload }}" == "true":
+                if _flag("SARIF_UPLOAD", "true"):
                     sarif_file = self.generate_unified_sarif()
 
                 # Determine overall success
@@ -911,12 +1044,12 @@ runs:
       if: always()
       with:
         name: security-reports-${{ inputs.security-level }}
-        path: ${{ inputs.reports-dir }}
+        path: ${{ inputs.reports-dir || 'security-reports' }}
         retention-days: 30
 
     - name: Upload SARIF Results to GitHub Security
       uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3  # v4
-      if: always() && inputs.sarif-upload == 'true' && steps.security-scan.outputs.sarif-file != ''
+      if: always() && (inputs.sarif-upload == 'true' || inputs.sarif-upload == '') && steps.security-scan.outputs.sarif-file != ''
       with:
         sarif_file: ${{ steps.security-scan.outputs.sarif-file }}
         category: security-scan-${{ inputs.security-level }}
@@ -933,19 +1066,36 @@ runs:
     - name: Comment PR with Security Results
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9
       if: always() && github.event_name == 'pull_request'
+      env:
+        SECURITY_LEVEL: ${{ inputs.security-level }}
+        SARIF_UPLOAD: ${{ inputs.sarif-upload }}
+        SBOM_GENERATION: ${{ inputs.sbom-generation }}
+        SCAN_SUCCESS: ${{ steps.security-scan.outputs.success }}
+        SCAN_EXECUTION_TIME: ${{ steps.security-scan.outputs.execution-time }}
+        SCAN_VULNERABILITIES_FOUND: ${{ steps.security-scan.outputs.vulnerabilities-found }}
+        SCAN_CRITICAL_VULNERABILITIES: ${{ steps.security-scan.outputs.critical-vulnerabilities }}
+        SCAN_HIGH_VULNERABILITIES: ${{ steps.security-scan.outputs.high-vulnerabilities }}
+        SCAN_MEDIUM_VULNERABILITIES: ${{ steps.security-scan.outputs.medium-vulnerabilities }}
+        SCAN_LOW_VULNERABILITIES: ${{ steps.security-scan.outputs.low-vulnerabilities }}
+        SCAN_TOOLS_EXECUTED: ${{ steps.security-scan.outputs.tools-executed }}
+        SCAN_FAILED_TOOLS: ${{ steps.security-scan.outputs.failed-tools }}
+        SCAN_FAILURE_REASON: ${{ steps.security-scan.outputs.failure-reason }}
       with:
         script: |
-          const securityLevel = '${{ inputs.security-level }}';
-          const success = '${{ steps.security-scan.outputs.success }}' === 'true';
-          const executionTime = '${{ steps.security-scan.outputs.execution-time }}';
-          const totalVulns = '${{ steps.security-scan.outputs.vulnerabilities-found }}';
-          const criticalVulns = '${{ steps.security-scan.outputs.critical-vulnerabilities }}';
-          const highVulns = '${{ steps.security-scan.outputs.high-vulnerabilities }}';
-          const mediumVulns = '${{ steps.security-scan.outputs.medium-vulnerabilities }}';
-          const lowVulns = '${{ steps.security-scan.outputs.low-vulnerabilities }}';
-          const toolsExecuted = '${{ steps.security-scan.outputs.tools-executed }}';
-          const failedTools = '${{ steps.security-scan.outputs.failed-tools }}';
-          const failureReason = '${{ steps.security-scan.outputs.failure-reason }}';
+          // Values arrive via env, never spliced into this script (#557).
+          const securityLevel = process.env.SECURITY_LEVEL || 'medium';
+          const sarifUpload = process.env.SARIF_UPLOAD || 'true';
+          const sbomGeneration = process.env.SBOM_GENERATION || 'false';
+          const success = process.env.SCAN_SUCCESS === 'true';
+          const executionTime = process.env.SCAN_EXECUTION_TIME || '0';
+          const totalVulns = process.env.SCAN_VULNERABILITIES_FOUND || '0';
+          const criticalVulns = process.env.SCAN_CRITICAL_VULNERABILITIES || '0';
+          const highVulns = process.env.SCAN_HIGH_VULNERABILITIES || '0';
+          const mediumVulns = process.env.SCAN_MEDIUM_VULNERABILITIES || '0';
+          const lowVulns = process.env.SCAN_LOW_VULNERABILITIES || '0';
+          const toolsExecuted = process.env.SCAN_TOOLS_EXECUTED || '';
+          const failedTools = process.env.SCAN_FAILED_TOOLS || '';
+          const failureReason = process.env.SCAN_FAILURE_REASON || 'unknown';
 
           const statusIcon = success ? '🛡️' : '🚨';
           const statusText = success ? 'PASSED' : 'FAILED';
@@ -976,8 +1126,8 @@ runs:
 
           comment += `### 📊 Security Report Details\n`;
           comment += `- **Security Level:** ${securityLevel}\n`;
-          comment += `- **SARIF Upload:** ${{ inputs.sarif-upload }}\n`;
-          comment += `- **SBOM Generation:** ${{ inputs.sbom-generation }}\n\n`;
+          comment += `- **SARIF Upload:** ${sarifUpload}\n`;
+          comment += `- **SBOM Generation:** ${sbomGeneration}\n\n`;
 
           comment += `---\n*Generated by Security Scan Action v0.0.1*`;
 

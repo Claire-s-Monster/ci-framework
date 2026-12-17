@@ -373,7 +373,7 @@ def test_inline_script_extraction_is_not_vacuous():
 
 
 def test_inline_script_matches_standalone_script():
-    assert _inline_script() == SCRIPT.read_text()
+    assert _inline_script().encode("utf-8") == SCRIPT.read_bytes()
 
 
 def test_step_passes_inputs_via_env_only():

@@ -5,7 +5,8 @@ script is larger than about 8 KB (the script is piped through a buffer,
 rhysd/actionlint #712). Measured boundary: 8150 bytes lints fine, 8248 hangs.
 Large scripts must use `shell: python3 {0}` or be shortened.
 
-Only `.github/workflows/*.yml` is walked. actionlint lints just those files;
+Every `.yml`/`.yaml` under `.github/workflows` (recursive) is walked, as
+actionlint does. actionlint lints just those files;
 composite actions (`actions/*/action.yml`) are never passed to it, so their
 large run blocks (up to 28 KB) cannot hang it and checking them would only add
 false positives.
@@ -14,7 +15,6 @@ false positives.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import pytest
 import yaml
@@ -24,23 +24,35 @@ MAX_RUN_BYTES = 8000
 BASH_LIKE = {"bash", "sh"}
 
 
-def _shell_name(shell: Any) -> str:
-    """First word of a shell spec, without any directory (e.g. `bash -e {0}`)."""
-    if not isinstance(shell, str) or not shell.strip():
-        return "bash"
-    return shell.split()[0].rsplit("/", 1)[-1]
+def _is_shellchecked(shell: str) -> bool:
+    """Mirror actionlint 1.7.7 rule_shellcheck.go runShellcheck: exactly `bash`
+    or `sh`, or a spec starting with `bash ` / `sh `. `/bin/bash -e {0}` and
+    `pwsh` are skipped by actionlint, so they cannot hang it."""
+    return shell in BASH_LIKE or shell.startswith(("bash ", "sh "))
+
+
+def _runs_on_windows(job: dict) -> bool:
+    runs_on = job.get("runs-on")
+    if isinstance(runs_on, dict):
+        runs_on = runs_on.get("labels")
+    labels = [runs_on] if isinstance(runs_on, str) else runs_on
+    for label in labels if isinstance(labels, list) else []:
+        low = str(label).lower()
+        if low == "windows" or low.startswith("windows-"):
+            return True
+    return False
 
 
 def _effective_shell(step: dict, job: dict, doc: dict) -> str:
-    for scope in (step, job.get("defaults", {}), doc.get("defaults", {})):
-        shell = (
-            scope.get("shell")
-            if scope is step
-            else (scope.get("run") or {}).get("shell")
-        )
+    """Precedence as in actionlint getShellName: step, job default, workflow
+    default, then pwsh on a Windows runner, else bash."""
+    if step.get("shell"):
+        return str(step["shell"])
+    for scope in (job.get("defaults", {}), doc.get("defaults", {})):
+        shell = (scope.get("run") or {}).get("shell")
         if shell:
-            return _shell_name(shell)
-    return "bash"
+            return str(shell)
+    return "pwsh" if _runs_on_windows(job) else "bash"
 
 
 def _iter_steps(doc: dict):
@@ -61,7 +73,7 @@ def oversize_steps(doc: dict) -> list[tuple[str, int]]:
         run = step.get("run")
         if not isinstance(run, str):
             continue
-        if _effective_shell(step, job, doc) not in BASH_LIKE:
+        if not _is_shellchecked(_effective_shell(step, job, doc)):
             continue
         size = len(run.encode())
         if size > MAX_RUN_BYTES:
@@ -74,7 +86,9 @@ def count_run_steps(doc: dict) -> int:
 
 
 def _files() -> list[Path]:
-    return sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml"))
+    """actionlint lints .yml and .yaml files recursively under the workflows dir."""
+    root = REPO_ROOT / ".github" / "workflows"
+    return sorted(p for p in root.rglob("*") if p.suffix in {".yml", ".yaml"})
 
 
 # --- classifier self-test ----------------------------------------------------
@@ -116,6 +130,36 @@ def test_oversize_classifier_self_test():
 
     composite = {"runs": {"steps": [{"name": "big", "shell": "bash", "run": BIG}]}}
     assert len(oversize_steps(composite)) == 1
+
+    # actionlint-parity cases: bash with flags is checked, others are skipped
+    for shell, expected in (
+        ("bash -e {0}", 1),
+        ("sh -e {0}", 1),
+        ("/bin/bash -e {0}", 0),
+        ("pwsh", 0),
+    ):
+        doc = {"jobs": {"j": {"steps": [{"name": "b", "shell": shell, "run": BIG}]}}}
+        assert len(oversize_steps(doc)) == expected, shell
+
+    for runs_on, expected in (
+        ("windows-latest", 0),
+        (["self-hosted", "Windows"], 0),
+        ("ubuntu-latest", 1),
+    ):
+        doc = {
+            "jobs": {"j": {"runs-on": runs_on, "steps": [{"name": "b", "run": BIG}]}}
+        }
+        assert len(oversize_steps(doc)) == expected, runs_on
+
+    win_bash = {
+        "jobs": {
+            "j": {
+                "runs-on": "windows-latest",
+                "steps": [{"name": "b", "shell": "bash", "run": BIG}],
+            }
+        }
+    }
+    assert len(oversize_steps(win_bash)) == 1
 
     small = {"jobs": {"j": {"steps": [{"name": "s", "run": "echo hi"}]}}}
     assert oversize_steps(small) == []

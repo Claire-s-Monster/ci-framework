@@ -85,10 +85,28 @@ def count_run_steps(doc: dict) -> int:
     return sum(1 for step, _ in _iter_steps(doc) if isinstance(step.get("run"), str))
 
 
-def _files() -> list[Path]:
-    """actionlint lints .yml and .yaml files recursively under the workflows dir."""
-    root = REPO_ROOT / ".github" / "workflows"
-    return sorted(p for p in root.rglob("*") if p.suffix in {".yml", ".yaml"})
+def _files(root: Path | None = None) -> list[Path]:
+    """actionlint lints .yml and .yaml files recursively under the workflows dir.
+
+    Mirrors actionlint v1.7.7 linter.go L267-280: regular files only, matched
+    with Go filepath.Ext, so bare `.yml`/`.yaml` names count (Python's
+    Path.suffix is empty for them) and a directory named `x.yml` is skipped.
+    """
+    root = root or REPO_ROOT / ".github" / "workflows"
+    return sorted(
+        p for p in root.rglob("*") if p.is_file() and p.name.endswith((".yml", ".yaml"))
+    )
+
+
+def test_files_discovery_self_test(tmp_path):
+    (tmp_path / "x.yml").mkdir()
+    (tmp_path / "x.yml" / "nested.yaml").write_text("a: 1\n")
+    (tmp_path / ".yml").write_text("a: 1\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b.yaml").write_text("a: 1\n")
+    (tmp_path / "c.txt").write_text("a: 1\n")
+    found = {str(p.relative_to(tmp_path)) for p in _files(tmp_path)}
+    assert found == {".yml", "sub/b.yaml", "x.yml/nested.yaml"}
 
 
 # --- classifier self-test ----------------------------------------------------

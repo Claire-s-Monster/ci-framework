@@ -5,8 +5,8 @@
 labels them `fixed-in-development` on merge (with a hidden sha marker comment)
 and swaps to `released` once a tag contains every marker sha. The script is
 loaded here by path and driven with an in-memory GitHub fake.
-reusable-release-tracking.yml inlines it as a `python3 - <<'PY'` heredoc, so a
-test pins the heredoc to the standalone file, and structural tests keep the
+reusable-release-tracking.yml inlines it as the run body of a `shell: python3
+{0}` step, so a test pins that body to the standalone file, and structural tests keep the
 push-triggered caller free of any checkout and of pull_request_target.
 """
 
@@ -26,8 +26,7 @@ REUSABLE = Path(".github/workflows/reusable-release-tracking.yml")
 CALLER = Path(".github/workflows/release-tracking.yml")
 RELEASE_PLEASE = Path(".github/workflows/release-please.yml")
 STEP_NAME = "Track issue fixes"
-HEREDOC_OPEN = "python3 - <<'PY'\n"
-HEREDOC_CLOSE = "\nPY\n"
+PYTHON_SHELL = "python3 {0}"
 
 _spec = importlib.util.spec_from_file_location("release_tracking", SCRIPT)
 assert _spec is not None and _spec.loader is not None
@@ -347,16 +346,24 @@ def test_released_url_quotes_the_tag():
 # --- sync with the reusable workflow ---------------------------------------
 
 
-def _inline_script() -> str:
-    """Heredoc body of the track step, wrapper stripped."""
+def _track_step() -> dict:
     doc = yaml.safe_load(REUSABLE.read_text())
     steps = doc["jobs"]["track"]["steps"]
-    run = next(s for s in steps if s.get("name") == STEP_NAME)["run"]
-    assert run.startswith(HEREDOC_OPEN), (
-        "run must start with a quoted-heredoc python3 -"
+    return next(s for s in steps if s.get("name") == STEP_NAME)
+
+
+def _inline_script() -> str:
+    """Run body of the track step: the Python program itself."""
+    step = _track_step()
+    assert step.get("shell") == PYTHON_SHELL, (
+        "the track step must use `shell: python3 {0}`; a bash run over ~8 KB "
+        "deadlocks actionlint 1.7.7"
     )
-    assert run.endswith(HEREDOC_CLOSE), "run must end with the PY terminator"
-    return run[len(HEREDOC_OPEN) : -len(HEREDOC_CLOSE)] + "\n"
+    return step["run"]
+
+
+def test_track_step_runs_under_python_shell():
+    assert _track_step().get("shell") == "python3 {0}"
 
 
 def test_inline_script_extraction_is_not_vacuous():
@@ -366,7 +373,7 @@ def test_inline_script_extraction_is_not_vacuous():
 
 
 def test_inline_script_matches_standalone_script():
-    assert _inline_script() == SCRIPT.read_text()
+    assert _inline_script().encode("utf-8") == SCRIPT.read_bytes()
 
 
 def test_step_passes_inputs_via_env_only():

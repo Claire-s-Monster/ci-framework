@@ -399,9 +399,19 @@ runs:
         # Create reports directory
         mkdir -p "$REPORTS_DIR"
 
-        # Install security environment using PIXI
+        # Install security environment using PIXI. The manifest comes from
+        # project-dir so a nested project installs its own environment (#558);
+        # a project-dir without a manifest is an error, not a silent fallback to
+        # whatever pixi would discover from the working directory.
         echo "📦 Using PIXI environment: $PIXI_ENVIRONMENT (includes bandit, grype, pip-audit)"
-        pixi install -e "$PIXI_ENVIRONMENT"
+        if [[ -f "$PROJECT_DIR/pixi.toml" ]]; then
+          pixi install --manifest-path "$PROJECT_DIR/pixi.toml" -e "$PIXI_ENVIRONMENT"
+        elif [[ -f "$PROJECT_DIR/pyproject.toml" ]]; then
+          pixi install --manifest-path "$PROJECT_DIR/pyproject.toml" -e "$PIXI_ENVIRONMENT"
+        else
+          echo "::error::No pixi.toml or pyproject.toml in project-dir '$PROJECT_DIR'"
+          exit 1
+        fi
 
         # Execute security scans using Python
         python3 << 'EOF'
@@ -573,7 +583,7 @@ runs:
                 """Scan the installed pixi env with syft (SBOM) + grype (vulns)."""
                 print("🔍 Running syft + grype vulnerability scan...")
 
-                env_dir = Path(".pixi") / "envs" / PIXI_ENVIRONMENT
+                env_dir = self.project_dir / ".pixi" / "envs" / PIXI_ENVIRONMENT
                 sbom_file = self.reports_dir / "sbom.syft.json"
                 output_file = self.reports_dir / "grype-results.json"
 
@@ -585,10 +595,11 @@ runs:
                 def stderr_head(proc: Any) -> str:
                     return "\n".join((proc.stderr or "").splitlines()[:20])
 
-                if not env_dir.is_dir():
+                if not env_dir.is_dir() or not any(env_dir.iterdir()):
                     return fail(
                         f"pixi env {PIXI_ENVIRONMENT} not installed; "
-                        f"run pixi install -e {PIXI_ENVIRONMENT} before this action"
+                        f"run pixi install -e {PIXI_ENVIRONMENT} before this action "
+                        f"(looked in {env_dir}, which must exist and not be empty)"
                     )
 
                 try:
@@ -618,8 +629,9 @@ runs:
                         "pixi", "exec", "-s", "grype", "grype", f"sbom:{sbom_file}",
                         "-o", "json", "--file", str(output_file)
                     ]
-                    if Path(".grype.yaml").exists():
-                        grype_cmd += ["--config", ".grype.yaml"]
+                    grype_config = self.project_dir / ".grype.yaml"
+                    if grype_config.is_file():
+                        grype_cmd += ["--config", str(grype_config)]
                     grype = subprocess.run(
                         grype_cmd, timeout=timeout, capture_output=True, text=True
                     )

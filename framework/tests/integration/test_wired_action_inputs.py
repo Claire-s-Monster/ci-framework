@@ -633,6 +633,13 @@ GRYPE_SAMPLE = {
 }
 
 
+def _make_env(root: Path, name: str = "quality-extended", project: str = "") -> Path:
+    """A non-empty pixi env dir under `root/project` (run_grype requires content)."""
+    env_dir = root / project / ".pixi" / "envs" / name
+    (env_dir / "conda-meta").mkdir(parents=True)
+    return env_dir
+
+
 class TestSecurityScanGrype:
     """run_grype: syft -> grype, rc/file checks, severity mapping (#546)."""
 
@@ -685,6 +692,7 @@ class TestSecurityScanGrype:
         reports = tmp_path / "reports"
         reports.mkdir()
         stub = types.SimpleNamespace(
+            project_dir=Path("."),
             reports_dir=reports,
             config={"timeout_per_tool": 5},
             failed_tools=[],
@@ -695,7 +703,7 @@ class TestSecurityScanGrype:
 
     def test_syft_failure_marks_failed_and_skips_grype(self, harness, capsys):
         fn, stub, calls, behaviour, tmp_path = harness
-        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        _make_env(tmp_path)
         behaviour["syft_rc"] = 1
 
         result = fn(stub)
@@ -709,7 +717,7 @@ class TestSecurityScanGrype:
 
     def test_grype_failure_marks_failed(self, harness):
         fn, stub, calls, behaviour, tmp_path = harness
-        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        _make_env(tmp_path)
         behaviour["grype_rc"] = 2
 
         result = fn(stub)
@@ -721,7 +729,7 @@ class TestSecurityScanGrype:
 
     def test_grype_nonzero_rc_with_output_present_still_fails(self, harness):
         fn, stub, _calls, behaviour, tmp_path = harness
-        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        _make_env(tmp_path)
         behaviour["grype_rc"] = 2
         behaviour["grype_json"] = {"matches": []}  # file IS written despite rc 2
 
@@ -733,7 +741,7 @@ class TestSecurityScanGrype:
 
     def test_syft_nonzero_rc_with_output_present_still_fails(self, harness):
         fn, stub, calls, behaviour, tmp_path = harness
-        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        _make_env(tmp_path)
         behaviour["syft_rc"] = 1  # sbom IS written despite rc 1
 
         result = fn(stub)
@@ -744,7 +752,7 @@ class TestSecurityScanGrype:
 
     def test_stale_reports_do_not_pass_as_fresh(self, harness):
         fn, stub, _calls, behaviour, tmp_path = harness
-        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        _make_env(tmp_path)
         (stub.reports_dir / "sbom.syft.json").write_text("{}")
         (stub.reports_dir / "grype-results.json").write_text('{"matches": []}')
         behaviour["syft_writes"] = False  # rc 0 but syft wrote nothing
@@ -757,7 +765,7 @@ class TestSecurityScanGrype:
 
     def test_missing_output_file_marks_failed(self, harness):
         fn, stub, _calls, _behaviour, tmp_path = harness
-        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        _make_env(tmp_path)
 
         result = fn(stub)  # rc 0 but grype wrote nothing
 
@@ -779,7 +787,7 @@ class TestSecurityScanGrype:
 
     def test_findings_parsed_with_mapped_severities(self, harness):
         fn, stub, calls, behaviour, tmp_path = harness
-        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        _make_env(tmp_path)
         behaviour["grype_json"] = GRYPE_SAMPLE
 
         result = fn(stub)
@@ -811,13 +819,105 @@ class TestSecurityScanGrype:
 
     def test_grype_yaml_passed_when_present(self, harness):
         fn, stub, calls, behaviour, tmp_path = harness
-        (tmp_path / ".pixi" / "envs" / "quality-extended").mkdir(parents=True)
+        _make_env(tmp_path)
         (tmp_path / ".grype.yaml").write_text("ignore: []\n")
         behaviour["grype_json"] = {"matches": []}
 
         fn(stub)
 
         assert calls[1][calls[1].index("--config") + 1] == ".grype.yaml"
+
+    def test_nested_project_dir_scans_its_own_env_and_grype_yaml(self, harness):
+        fn, stub, calls, behaviour, tmp_path = harness
+        stub.project_dir = Path("pkg")
+        env_dir = _make_env(tmp_path, project="pkg")
+        (tmp_path / "pkg" / ".grype.yaml").write_text("ignore: []\n")
+        behaviour["grype_json"] = {"matches": []}
+
+        result = fn(stub)
+
+        assert result["success"] is True
+        scanned = calls[0][calls[0].index("scan") + 1]
+        assert scanned == f"dir:{env_dir.relative_to(tmp_path)}"
+        assert calls[1][calls[1].index("--config") + 1] == "pkg/.grype.yaml"
+        # reports stay where the caller put them, not under project-dir
+        assert result["sbom_file"] == str(stub.reports_dir / "sbom.syft.json")
+
+    def test_env_only_at_workspace_root_is_not_used_for_nested_project(self, harness):
+        fn, stub, calls, _behaviour, tmp_path = harness
+        stub.project_dir = Path("pkg")
+        _make_env(tmp_path)  # root env only
+        (tmp_path / "pkg").mkdir()
+
+        result = fn(stub)
+
+        assert result["success"] is False
+        assert "pixi env quality-extended not installed" in result["error"]
+        assert calls == []
+
+    def test_empty_env_dir_fails_like_a_missing_one(self, harness):
+        fn, stub, calls, _behaviour, tmp_path = harness
+        # Built without the `(tmp_path / ".pixi" / ...).mkdir(parents=True)` one-liner
+        # on purpose, so the replace_all in (b) below can never touch this test.
+        empty_env = tmp_path / ".pixi" / "envs" / "quality-extended"
+        empty_env.mkdir(parents=True)
+
+        result = fn(stub)
+
+        assert result["success"] is False
+        assert stub.failed_tools == ["grype"]
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        ("manifest", "expected"),
+        [
+            ("pixi.toml", "install --manifest-path pkg/pixi.toml -e ci"),
+            ("pyproject.toml", "install --manifest-path pkg/pyproject.toml -e ci"),
+            (None, None),  # no manifest in project-dir: error, no pixi call
+        ],
+    )
+    def test_pixi_install_uses_the_project_manifest(
+        self, tmp_path, manifest, expected
+    ):
+        source = SECURITY_SCAN_YML.read_text()
+        snippet = _extract(
+            source, "# Install security environment using PIXI",
+            "# Execute security scans using Python",
+        )
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        pixi = bindir / "pixi"
+        pixi.write_text('#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG"\n')
+        pixi.chmod(0o755)
+        (tmp_path / "pkg").mkdir()
+        if manifest:
+            (tmp_path / "pkg" / manifest).write_text("")
+        log = tmp_path / "calls.log"
+
+        result = subprocess.run(
+            ["bash", "-c", snippet],
+            cwd=tmp_path,
+            env={
+                "PATH": f"{bindir}:{os.environ['PATH']}",
+                "HOME": str(tmp_path),
+                "FAKE_LOG": str(log),
+                "PROJECT_DIR": "pkg",
+                "PIXI_ENVIRONMENT": "ci",
+            },
+            capture_output=True,
+            text=True,
+        )
+
+        if expected is None:
+            assert result.returncode == 1, result.stderr
+            assert (
+                "::error::No pixi.toml or pyproject.toml in project-dir 'pkg'"
+                in result.stdout
+            )
+            assert not log.exists() or log.read_text() == "", "no pixi call"
+            return
+        assert result.returncode == 0, result.stderr
+        assert log.read_text().splitlines() == [expected]
 
     @pytest.mark.parametrize("value", ["false", "true"])
     def test_enable_safety_warning_and_safety_not_run(self, value):

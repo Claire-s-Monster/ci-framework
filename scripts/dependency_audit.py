@@ -25,6 +25,7 @@ framework/tests/workflows/test_dependency_audit_workflows.py).
 # ci-framework-security-step: dependency-audit
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess  # noqa: S404
@@ -218,6 +219,74 @@ def non_empty(path: Path) -> bool:
     return path.is_file() and path.stat().st_size > 0
 
 
+def severity_rank(value: str) -> int:
+    name = value.lower()
+    return SEVERITIES.index(name) if name in SEVERITIES else -1
+
+
+def table_cell(value: object) -> str:
+    return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def summary_rows(data: dict, threshold: str) -> list[list[str]]:
+    floor = SEVERITIES.index(threshold)
+    ranked: list[tuple[int, list[str]]] = []
+    for match in data.get("matches") or []:
+        vuln = match.get("vulnerability") or {}
+        artifact = match.get("artifact") or {}
+        severity = str(vuln.get("severity") or "Unknown")
+        rank = severity_rank(severity)
+        if rank < floor:
+            continue
+        versions = (vuln.get("fix") or {}).get("versions") or []
+        fixed = ", ".join(str(item) for item in versions) or "-"
+        ranked.append(
+            (
+                rank,
+                [
+                    str(vuln.get("id") or "?"),
+                    str(artifact.get("name") or "?"),
+                    str(artifact.get("version") or "?"),
+                    severity,
+                    fixed,
+                ],
+            )
+        )
+    ranked.sort(key=lambda item: -item[0])
+    return [cells for _rank, cells in ranked]
+
+
+def render_summary(report: Path, cfg: Config) -> None:
+    try:
+        data = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise AuditError(f"grype report {report} is not readable JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise AuditError(f"grype report {report} is not a JSON object")
+    rows = summary_rows(data, cfg.threshold)
+    lines = [f"### Dependency audit (pixi environment `{cfg.scan_env}`)", ""]
+    if not rows:
+        lines.append(f"No vulnerabilities at or above `{cfg.threshold}`.")
+    else:
+        shown = rows[:SUMMARY_ROWS]
+        note = (
+            ""
+            if len(shown) == len(rows)
+            else f" (showing the first {len(shown)} of {len(rows)})"
+        )
+        lines += [
+            f"{len(rows)} vulnerabilities at or above `{cfg.threshold}`{note}.",
+            "",
+            "| ID | Package | Version | Severity | Fixed in |",
+            "|---|---|---|---|---|",
+        ]
+        lines += [
+            "| " + " | ".join(table_cell(cell) for cell in cells) + " |"
+            for cells in shown
+        ]
+    write_summary(cfg.environ, "\n".join(lines))
+
+
 def builtin_scan(cfg: Config) -> tuple[str, int]:
     pixi_install(cfg, cfg.scan_env)
     env_dir = cfg.project / ".pixi" / "envs" / cfg.scan_env
@@ -276,6 +345,8 @@ def builtin_scan(cfg: Config) -> tuple[str, int]:
     if not non_empty(report):
         raise AuditError(f"grype wrote no report (rc={code})")
     write_output(cfg.environ, "grype-json", str(report))
+    write_output(cfg.environ, "artifact-suffix", cfg.artifact_suffix)
+    render_summary(report, cfg)
     return ("ok", 0) if code == 0 else ("findings", code)
 
 

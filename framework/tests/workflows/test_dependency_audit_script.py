@@ -190,6 +190,95 @@ def test_empty_sbom_is_crashed(tmp_path):
     assert not any(c.startswith("grype ") for c in result.calls)
 
 
+# --- step summary and report output -----------------------------------------
+
+
+def _match(vuln_id, severity, package="libfoo", version="1.0", fixed=None):
+    return {
+        "vulnerability": {
+            "id": vuln_id,
+            "severity": severity,
+            "fix": {"versions": fixed or [], "state": "fixed" if fixed else "unknown"},
+        },
+        "artifact": {"name": package, "version": version, "type": "conda"},
+    }
+
+
+def _report(tmp_path, matches) -> Path:
+    path = tmp_path / "grype-input.json"
+    path.write_text(json.dumps({"matches": matches}), encoding="utf-8")
+    return path
+
+
+def _rows(summary: str) -> list[str]:
+    return [line for line in summary.splitlines() if line.startswith("| CVE-")]
+
+
+def test_summary_lists_matches_at_or_above_threshold_sorted(tmp_path):
+    report = _report(
+        tmp_path,
+        [
+            _match("CVE-1", "High", fixed=["1.2.4"]),
+            _match("CVE-2", "Critical"),
+            _match("CVE-3", "Low"),
+            _match("CVE-4", "Unknown"),
+        ],
+    )
+    result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_RC="2", FAKE_GRYPE_JSON=str(report))
+    assert result.outputs["status"] == "findings"
+    assert "| ID | Package | Version | Severity | Fixed in |" in result.summary
+    assert _rows(result.summary) == [
+        "| CVE-2 | libfoo | 1.0 | Critical | - |",
+        "| CVE-1 | libfoo | 1.0 | High | 1.2.4 |",
+    ]
+    assert "2 vulnerabilities at or above `high`" in result.summary
+
+
+def test_summary_caps_rows_at_fifty(tmp_path):
+    report = _report(tmp_path, [_match(f"CVE-{i:04d}", "High") for i in range(60)])
+    result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_RC="2", FAKE_GRYPE_JSON=str(report))
+    assert len(_rows(result.summary)) == 50
+    assert "showing the first 50 of 60" in result.summary
+
+
+def test_summary_escapes_pipes(tmp_path):
+    report = _report(tmp_path, [_match("CVE-1", "High", package="a|b")])
+    result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_RC="2", FAKE_GRYPE_JSON=str(report))
+    assert _rows(result.summary) == ["| CVE-1 | a\\|b | 1.0 | High | - |"]
+
+
+def test_summary_without_matches(tmp_path):
+    result = run_audit(tmp_path, SCRIPT)
+    assert "No vulnerabilities at or above `high`." in result.summary
+    assert _rows(result.summary) == []
+
+
+def test_unreadable_report_json_is_crashed(tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_text("not json", encoding="utf-8")
+    result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_JSON=str(bad))
+    assert result.outputs["status"] == "crashed"
+    assert result.proc.returncode == 1
+    assert "is not readable JSON" in result.proc.stdout
+
+
+def test_report_path_is_exposed_as_output(tmp_path):
+    result = run_audit(tmp_path, SCRIPT)
+    path = Path(result.outputs["grype-json"])
+    assert path == result.runner / "dependency-audit" / "grype-results.json"
+    assert path.is_file()
+
+
+@pytest.mark.parametrize(
+    ("project", "suffix"), [("pkg/sub", "-pkg-sub"), (".", ""), ("pkg", "-pkg")]
+)
+def test_artifact_suffix_output_is_unique_per_project_dir(tmp_path, project, suffix):
+    """Per-package callers upload distinct artifact names (no v4 name collision)."""
+    result = run_audit(tmp_path, SCRIPT, project=project)
+    assert result.outputs["status"] == "ok", result.proc.stdout
+    assert result.outputs["artifact-suffix"] == suffix
+
+
 def test_empty_grype_report_is_crashed(tmp_path):
     result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_EMPTY="1")
     assert result.outputs["status"] == "crashed"

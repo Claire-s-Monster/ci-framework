@@ -145,13 +145,18 @@ def fail(environ: Mapping[str, str], message: str) -> None:
 
 
 def run(
-    cmd: Sequence[str], cwd: Path | None = None, *, echo: bool = True
+    cmd: Sequence[str],
+    cwd: Path | None = None,
+    *,
+    echo: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[int, str]:
     """Run `cmd` (a list, never a shell), streaming merged output; (rc, text)."""
     try:
         proc = subprocess.Popen(  # noqa: S603
             list(cmd),
             cwd=cwd,
+            env=None if env is None else dict(env),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -243,7 +248,8 @@ def builtin_scan(cfg: Config) -> tuple[str, int]:
             f"dir:{env_dir}",
             "-o",
             f"syft-json={sbom}",
-        ]
+        ],
+        env=dict(cfg.environ),
     )
     if code != 0 or not non_empty(sbom):
         raise AuditError(f"syft failed or wrote no SBOM (rc={code})")
@@ -264,7 +270,7 @@ def builtin_scan(cfg: Config) -> tuple[str, int]:
     grype_config = cfg.project / ".grype.yaml"
     if grype_config.is_file():
         grype_cmd += ["--config", str(grype_config)]
-    code, _ = run(grype_cmd)
+    code, _ = run(grype_cmd, env=dict(cfg.environ))
     if code not in (0, GRYPE_FINDINGS_RC):
         raise AuditError(f"grype failed (rc={code})")
     if not non_empty(report):

@@ -122,6 +122,7 @@ def test_other_grype_exit_codes_are_crashed(tmp_path, rc):
     assert result.proc.returncode == 1
     assert result.outputs["status"] == "crashed"
     assert "::error" in result.proc.stdout
+    assert f"grype failed (rc={rc})" in result.proc.stdout
 
 
 def test_install_failure_is_crashed_and_stops(tmp_path):
@@ -165,6 +166,7 @@ def test_missing_manifest_is_crashed(tmp_path):
     result = run_audit(tmp_path, SCRIPT, manifest=None)
     assert result.outputs["status"] == "crashed"
     assert result.calls == []
+    assert "no pixi.toml or pyproject.toml found in" in result.proc.stdout
 
 
 def test_pixi_toml_is_preferred_over_pyproject(tmp_path):
@@ -177,18 +179,21 @@ def test_pixi_toml_is_preferred_over_pyproject(tmp_path):
 def test_syft_failure_is_crashed_and_skips_grype(tmp_path):
     result = run_audit(tmp_path, SCRIPT, FAKE_SYFT_RC="1")
     assert result.outputs["status"] == "crashed"
+    assert "syft failed or wrote no SBOM (rc=1)" in result.proc.stdout
     assert not any(c.startswith("grype ") for c in result.calls)
 
 
 def test_empty_sbom_is_crashed(tmp_path):
     result = run_audit(tmp_path, SCRIPT, FAKE_SYFT_EMPTY="1")
     assert result.outputs["status"] == "crashed"
+    assert "syft failed or wrote no SBOM (rc=0)" in result.proc.stdout
     assert not any(c.startswith("grype ") for c in result.calls)
 
 
 def test_empty_grype_report_is_crashed(tmp_path):
     result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_EMPTY="1")
     assert result.outputs["status"] == "crashed"
+    assert "grype wrote no report (rc=0)" in result.proc.stdout
 
 
 def test_stale_sbom_is_removed_not_trusted(tmp_path):
@@ -199,6 +204,10 @@ def test_stale_sbom_is_removed_not_trusted(tmp_path):
         FAKE_SYFT_EMPTY="1",
     )
     assert result.outputs["status"] == "crashed"
+    assert "syft failed or wrote no SBOM (rc=0)" in result.proc.stdout
+    sbom, _ = scan_calls(result)
+    assert not sbom.exists(), "stale SBOM must be removed, not trusted"
+    assert not any(c.startswith("grype ") for c in result.calls)
 
 
 def test_stale_report_is_removed_not_trusted(tmp_path):
@@ -209,6 +218,9 @@ def test_stale_report_is_removed_not_trusted(tmp_path):
         FAKE_GRYPE_EMPTY="1",
     )
     assert result.outputs["status"] == "crashed"
+    assert "grype wrote no report (rc=0)" in result.proc.stdout
+    _, report = scan_calls(result)
+    assert not report.exists(), "stale report must be removed, not trusted"
 
 
 def test_grype_config_passed_only_when_present(tmp_path):

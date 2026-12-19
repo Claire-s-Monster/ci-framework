@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-ROOTS = (Path(".github"), Path("actions"))
+ROOTS = (Path(".github"), Path("actions"), Path("templates"))
 CONFIG = Path(".release-please-config.json")
 MANIFEST = Path(".release-please-manifest.json")
 WORKFLOW = Path(".github/workflows/release-please.yml")

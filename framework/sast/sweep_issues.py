@@ -425,13 +425,24 @@ def main() -> int:
         repo,
         os.environ.get("GITHUB_API_URL") or "https://api.github.com",
     )
+    close_fixed = _flag(os.environ.get("SWEEP_CLOSE_FIXED"))
+    if close_fixed and report.get("errors"):
+        # Semgrep exits 0 on non-fatal errors (parse failures, timeouts) and
+        # skips the affected files, so their findings are absent from a partial
+        # report: absence is not evidence of a fix.
+        print(
+            "::warning title=sast-sweep::Semgrep reported "
+            f"{len(report['errors'])} non-fatal error(s); skipping auto-close "
+            "of findings that were not detected."
+        )
+        close_fixed = False
     try:
         counts = sweep(
             gh,
             findings,
             label=label,
             max_new=max_new,
-            close_fixed=_flag(os.environ.get("SWEEP_CLOSE_FIXED")),
+            close_fixed=close_fixed,
             dry_run=dry_run,
             sha=os.environ.get("HEAD_SHA") or "unknown",
             server=server,

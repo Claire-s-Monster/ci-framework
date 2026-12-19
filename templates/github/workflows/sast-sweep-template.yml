@@ -17,7 +17,7 @@ jobs:
     permissions:
       contents: read
       issues: write  # open, update and close sweep issues
-    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-sast-sweep.yml@v5.5.0 # x-release-please-version
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-sast-sweep.yml@v5.6.0 # x-release-please-version
     # with:
     #   semgrep-configs: 'p/python p/security-audit'
     #   label: sast-sweep

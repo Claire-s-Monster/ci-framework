@@ -94,6 +94,11 @@ rules:
           - pattern: subprocess.check_call(..., args=["git", ..., $X, ...], ...)
           - pattern: subprocess.check_output(..., args=["git", ..., $X, ...], ...)
           - pattern: subprocess.Popen(..., args=["git", ..., $X, ...], ...)
+          - pattern: subprocess.run(..., args=("git", ..., $X, ...), ...)
+          - pattern: subprocess.call(..., args=("git", ..., $X, ...), ...)
+          - pattern: subprocess.check_call(..., args=("git", ..., $X, ...), ...)
+          - pattern: subprocess.check_output(..., args=("git", ..., $X, ...), ...)
+          - pattern: subprocess.Popen(..., args=("git", ..., $X, ...), ...)
           - pattern: asyncio.create_subprocess_exec("git", ..., $X, ...)
       # $X must not be a single plain string literal. f-strings and
       # concatenations such as "-" + ref count as non-literal.
@@ -108,6 +113,8 @@ rules:
       - pattern-not: subprocess.$F(("git", ..., "--end-of-options", ..., $X, ...), ...)
       - pattern-not: subprocess.$F(..., args=[..., "--", ..., $X, ...], ...)
       - pattern-not: subprocess.$F(..., args=[..., "--end-of-options", ..., $X, ...], ...)
+      - pattern-not: subprocess.$F(..., args=("git", ..., "--", ..., $X, ...), ...)
+      - pattern-not: subprocess.$F(..., args=("git", ..., "--end-of-options", ..., $X, ...), ...)
       - pattern-not: asyncio.create_subprocess_exec(..., "--", ..., $X, ...)
       - pattern-not: asyncio.create_subprocess_exec(..., "--end-of-options", ..., $X, ...)
     metadata:

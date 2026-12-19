@@ -45,7 +45,10 @@ All inputs are optional. The workflow will auto-detect your languages and use se
 | Input | Type | Default | Description |
 |-------|------|---------|-------------|
 | `languages` | string | `` (empty) | Comma-separated languages to check. If empty, auto-detects from: `python` (pyproject.toml/setup.py), `rust` (Cargo.toml), `c_cpp` (CMakeLists.txt/C/C++ source files), `cython` (.pyx/.pxd files), `js_ts` (package.json). Example: `python,rust` |
-| `pixi-environment` | string | `ci` | Pixi environment the dependency audit installs and runs the `audit-task` task in (default task `vuln-scan`, syft + grype; if the caller has no `vuln-scan` task the workflow falls back to `safety-check` with a warning). If the audit tool is not installed there (exit code 127) the audit is skipped with a `::warning::` and `fail-on-cve` does not fail the job. If the audit tool crashes (non-zero exit with a Python `Traceback` in its output, or an exit code above 128 meaning it was killed by a signal, e.g. 139 segfault or 137 SIGKILL/OOM) the step reports `status=crashed` with a `::error title=Dependency audit tool crashed::` annotation: the audit did not complete and this is not a vulnerability finding. A crash always fails the job (via the `Fail on audit tool crash` step), regardless of `fail-on-cve`, because the dependencies were not audited at all. Other non-zero exits report `status=findings`. |
+| `pixi-environment` | string | `ci` | Pixi environment the legacy `audit-task` runs in (only used when `audit-task` is not `vuln-scan`). If the audit tool is not installed there (exit code 127) the audit is skipped with a `::warning::` and `fail-on-cve` does not fail the job. |
+| `audit-task` | string | `vuln-scan` | `vuln-scan` (or empty) runs the built-in syft + grype scan. Any other value runs that pixi task in `pixi-environment`; it must exist, otherwise the job fails with `status=crashed` (it is no longer a silent skip). If the task crashes (non-zero exit with a Python `Traceback`, an `AUDIT_TOOL_ERROR:` line, or an exit code above 128 meaning it was killed by a signal) the step reports `status=crashed` with a `::error title=Dependency audit tool crashed::` annotation: the audit did not complete and this is not a vulnerability finding. A crash always fails the job (via the `Fail on audit tool crash` step), regardless of `fail-on-cve`. Other non-zero exits report `status=findings`. |
+| `audit-scan-environment` | string | `default` | Pixi environment the built-in audit installs and scans (the runtime environment by default). Must match `^[A-Za-z0-9][A-Za-z0-9_-]*$`. `reusable-security.yml` scans the repository root; it has no `package-path` input (`reusable-ci.yml` uses its `package-path`). |
+| `audit-severity-threshold` | string | `high` | Lowest grype severity that fails the built-in audit: `negligible`, `low`, `medium`, `high` or `critical`. Whether that fails the job is controlled by `fail-on-cve`. |
 | `codeql` | boolean | `false` | Run CodeQL here. CodeQL moved to `reusable-ci.yml` as of v5; set `true` only if this repo does NOT call `reusable-ci.yml`. Setting it while also calling `reusable-ci.yml` duplicates `codeql-<lang>` uploads (#215). When skipped, the summary job emits a `CodeQL moved to reusable-ci` warning. |
 | `codeql-languages` | string | `` (empty) | CodeQL-only language allowlist (`python`, `c-cpp`, `javascript-typescript`). Empty auto-detects. Only used when `codeql: true`; the owner `reusable-ci.yml` has its own `codeql-languages`. |
 | `codeql-config-file` | string | `` (empty) | Path to a CodeQL config file, passed to `codeql-action/init`. Only used when `codeql: true`. |
@@ -56,6 +59,35 @@ All inputs are optional. The workflow will auto-detect your languages and use se
 | `semgrep-configs` | string | `''` | Extra Semgrep configs, space-separated: registry ids (`p/...`, `r/...`) or paths in the caller repo. |
 | `fail-on-secrets` | boolean | `true` | Fail the workflow on detected secrets (TruffleHok). Set to `false` to warn only. |
 | `scorecard` | boolean | `true` | Run OpenSSF Scorecard for security posture scoring. |
+
+### Dependency audit (built-in scan)
+
+Both reusable workflows run the dependency audit as an inline `shell: python3 {0}` step (the canonical source is `scripts/dependency_audit.py`; a parity test pins them equal). The audit job has no `pixi install` / "Install Dependencies" step of its own; the script installs what it needs. A caller-named legacy `audit-task` is still supported.
+
+What runs:
+
+- `pixi install --manifest-path ... -e <audit-scan-environment>`
+- `pixi exec -s "syft>=1.57" syft scan dir:<project>/.pixi/envs/<env>`
+- `pixi exec -s "grype>=0.122" grype sbom:... --fail-on <threshold> -o json`, with `--config <project>/.grype.yaml` only when that file exists
+
+Status values: `ok`, `findings`, `crashed`, `missing-tool`. Grype exit codes: 0 is ok, 2 (threshold hit) is findings, anything else is crashed. A run also crashes when the env dir is missing or empty (pixi `detached-environments` places envs outside the project, which the scan cannot read). The step summary lists up to 50 matches at or above the threshold and the full grype JSON is uploaded as artifact `dependency-audit-grype<suffix>`, where the suffix is `-<slug of package-path>` (empty for `.`); `reusable-security.yml` uses `dependency-audit-grype-security`. The grype DB is cached daily (`grype-db-<os>-<UTC date>`, restore plus explicit save so a findings run still saves it).
+
+Residual collision: upload-artifact v4+ rejects duplicate names within a run, so two calls of the same workflow with the same `package-path` (for example a matrix over `audit-scan-environment`) collide. Vary `package-path` or call once.
+
+Behaviour changes:
+
+- The audit scans `default` (was `ci`, or nothing when the consumer had no `vuln-scan` task).
+- An explicitly named `audit-task` that is not defined in the pixi environment now fails the job (`status=crashed`) instead of being skipped with a `::notice`.
+- The `safety-check` fallback is gone.
+- `reusable-security.yml`'s `pixi install -e "$PIXI_ENV" || pixi install` fallback is gone on purpose (it silently installed a different environment).
+- The audit job no longer has an "Install Dependencies" step.
+
+`actions/security-scan` (#558):
+
+- `project-dir` now selects the pixi manifest, `.pixi/envs/<env>` and `.grype.yaml`. A `project-dir` with no `pixi.toml` / `pyproject.toml` fails fast with `::error::No pixi.toml or pyproject.toml in project-dir '<dir>'` and exit 1. A root manifest combined with `project-dir: subdir` now fails instead of silently installing the root project.
+- Deviation from the design, on purpose: `reports-dir` stays workspace-relative and is NOT resolved under `project-dir`, because the `Upload Security Reports` step uploads `inputs.reports-dir` from the workspace root.
+
+Self-test note: the ci-framework `ci.yml` / `standalone-ci.yml` self-test runs `pixi run -e audit vuln-scan` (`scripts/vuln-scan.sh`), which always passes `--config .grype.yaml`. That path is not equivalent to the built-in scan, which passes `--config` only when `<project>/.grype.yaml` exists. Do not treat a green self-test as proof of the reusable-workflow behaviour.
 
 ## Security Tools by Language
 

@@ -857,8 +857,8 @@ class TestSecurityScanGrype:
 
     def test_empty_env_dir_fails_like_a_missing_one(self, harness):
         fn, stub, calls, _behaviour, tmp_path = harness
-        # Built without the `(tmp_path / ".pixi" / ...).mkdir(parents=True)` one-liner
-        # on purpose, so the replace_all in (b) below can never touch this test.
+        # The env dir is built from project-dir (tmp_path) on purpose: the action
+        # resolves .pixi/envs/<env> under project-dir, not the workspace root.
         empty_env = tmp_path / ".pixi" / "envs" / "quality-extended"
         empty_env.mkdir(parents=True)
 
@@ -876,12 +876,11 @@ class TestSecurityScanGrype:
             (None, None),  # no manifest in project-dir: error, no pixi call
         ],
     )
-    def test_pixi_install_uses_the_project_manifest(
-        self, tmp_path, manifest, expected
-    ):
+    def test_pixi_install_uses_the_project_manifest(self, tmp_path, manifest, expected):
         source = SECURITY_SCAN_YML.read_text()
         snippet = _extract(
-            source, "# Install security environment using PIXI",
+            source,
+            "# Install security environment using PIXI",
             "# Execute security scans using Python",
         )
         bindir = tmp_path / "bin"

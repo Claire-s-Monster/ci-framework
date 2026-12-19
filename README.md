@@ -124,11 +124,20 @@ jobs:
 
 **Security Tools Integrated:**
 - **bandit** - AST-based Python security analysis
-- **syft + grype** - SBOM and vulnerability scanning of the installed pixi environment (`pixi run -e audit vuln-scan`)
+- **syft + grype** - SBOM and vulnerability scanning of the installed pixi environment. The reusable workflows run it themselves as an inline step (inputs `audit-scan-environment`, default `default`; `audit-severity-threshold`, default `high`); locally use `pixi run -e audit vuln-scan`, which is not the same code path (see [docs/security-scanning.md](docs/security-scanning.md))
 - **pip-audit** - Package auditing for known CVEs
 - **semgrep** - Pattern-based security detection
 - **Trivy** - Container scanning and SBOM generation
 - **SARIF Integration** - Upload to GitHub Security tab
+
+Dependency audit inputs of the reusable workflows (`reusable-ci.yml`, `reusable-security.yml`):
+
+```yaml
+    with:
+      fail-on-cve: true
+      audit-scan-environment: default
+      audit-severity-threshold: high
+```
 
 ### 🤖 AI-Powered Code Analysis
 

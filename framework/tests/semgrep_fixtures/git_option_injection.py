@@ -71,6 +71,10 @@ def subprocess_git(ref, path):
     subprocess.run(("git", "checkout", "--end-of-options", ref))
     # ok: ci-framework.subprocess-git-nonliteral-arg-without-separator
     subprocess.run(args=["git", "checkout", "--end-of-options", ref], check=True)
+    # ruleid: ci-framework.subprocess-git-nonliteral-arg-without-separator
+    subprocess.run(args=("git", "checkout", ref), check=True)
+    # ok: ci-framework.subprocess-git-nonliteral-arg-without-separator
+    subprocess.run(args=("git", "checkout", "--end-of-options", ref), check=True)
 
 
 async def asyncio_git(ref):

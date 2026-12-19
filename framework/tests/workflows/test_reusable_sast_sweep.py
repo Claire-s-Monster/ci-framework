@@ -87,6 +87,9 @@ def test_sweeps_are_serialised_per_repository_and_label() -> None:
     conc = job["concurrency"]
     assert "github.repository" in conc["group"]
     assert "inputs.label" in conc["group"]
+    # An empty label is normalised to the default by sweep_issues.py, so the
+    # lock must normalise it the same way or two sweeps could run at once.
+    assert "inputs.label || 'sast-sweep'" in conc["group"]
     assert conc["cancel-in-progress"] is False
 
 

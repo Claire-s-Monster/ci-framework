@@ -13,7 +13,7 @@ Two modes, chosen by RELEASE_TAG:
   tag is relabelled ``released`` and told which tag shipped it.
 
 Standard library only, so the reusable workflow can run this as an inline
-heredoc without checking out ci-framework. The heredoc in
+`shell: python3 {0}` step without checking out ci-framework. The step body in
 .github/workflows/reusable-release-tracking.yml must stay byte-identical to
 this file (enforced by framework/tests/workflows/test_release_tracking.py).
 """

@@ -1,0 +1,22 @@
+# actionlint configuration (auto-discovered at .github/actionlint.yaml).
+#
+# job.workflow_repository, job.workflow_sha, job.workflow_ref and
+# job.workflow_file_path are documented by GitHub and refer to the CALLED
+# reusable workflow:
+# https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context
+# The pinned actionlint models the job context as {container; services; status}
+# only and rejects them as undefined properties. The three reusable workflows
+# below use them to fetch their own rules from the version being run, so the
+# false positive is ignored for exactly those files and exactly those two
+# properties; every other expression check stays enabled. Drop this file once
+# the pinned actionlint knows the properties.
+paths:
+  .github/workflows/reusable-ci.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined in object type'
+  .github/workflows/reusable-security.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined in object type'
+  .github/workflows/reusable-sast-sweep.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined in object type'

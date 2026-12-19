@@ -228,7 +228,11 @@ def table_cell(value: object) -> str:
     # Package names come from scanned metadata: keep them inert in markdown.
     return (
         str(value)
+        .replace("\\", "\\\\")
         .replace("|", "\\|")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("!", "\\!")
         .replace("<", "&lt;")
         .replace("`", "'")
         .replace("\r", " ")

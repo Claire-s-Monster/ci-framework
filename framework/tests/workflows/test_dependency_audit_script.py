@@ -268,6 +268,17 @@ def test_summary_escapes_html_and_backticks(tmp_path):
     assert "<script>" not in result.summary
 
 
+def test_summary_escapes_markdown_links_and_images(tmp_path):
+    report = _report(
+        tmp_path, [_match("CVE-1", "High", package="![x](http://e/a.png)")]
+    )
+    result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_RC="2", FAKE_GRYPE_JSON=str(report))
+    assert _rows(result.summary) == [
+        "| CVE-1 | \\!\\[x\\](http://e/a.png) | 1.0 | High | - |"
+    ]
+    assert "![" not in result.summary
+
+
 def test_summary_without_matches(tmp_path):
     result = run_audit(tmp_path, SCRIPT)
     assert "No vulnerabilities at or above `high`." in result.summary

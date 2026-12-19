@@ -247,6 +247,27 @@ def test_summary_escapes_pipes(tmp_path):
     assert _rows(result.summary) == ["| CVE-1 | a\\|b | 1.0 | High | - |"]
 
 
+def test_summary_missing_keys_render_fallbacks(tmp_path):
+    report = _report(
+        tmp_path,
+        [
+            {"vulnerability": {"severity": "High"}},
+            {"vulnerability": {"id": "CVE-9"}},
+        ],
+    )
+    result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_RC="2", FAKE_GRYPE_JSON=str(report))
+    rows = [line for line in result.summary.splitlines() if line.startswith("| ?")]
+    assert rows == ["| ? | ? | ? | High | - |"]
+    assert "CVE-9" not in result.summary  # no severity -> Unknown -> below threshold
+
+
+def test_summary_escapes_html_and_backticks(tmp_path):
+    report = _report(tmp_path, [_match("CVE-1", "High", package="<script>`x`")])
+    result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_RC="2", FAKE_GRYPE_JSON=str(report))
+    assert _rows(result.summary) == ["| CVE-1 | &lt;script>'x' | 1.0 | High | - |"]
+    assert "<script>" not in result.summary
+
+
 def test_summary_without_matches(tmp_path):
     result = run_audit(tmp_path, SCRIPT)
     assert "No vulnerabilities at or above `high`." in result.summary

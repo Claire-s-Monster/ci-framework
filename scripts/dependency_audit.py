@@ -225,7 +225,15 @@ def severity_rank(value: str) -> int:
 
 
 def table_cell(value: object) -> str:
-    return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    # Package names come from scanned metadata: keep them inert in markdown.
+    return (
+        str(value)
+        .replace("|", "\\|")
+        .replace("<", "&lt;")
+        .replace("`", "'")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
 
 
 def summary_rows(data: dict, threshold: str) -> list[list[str]]:

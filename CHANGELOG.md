@@ -5,6 +5,57 @@ All notable changes to the CI Framework will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.7.0](https://github.com/Claire-s-Monster/ci-framework/compare/v5.6.0...v5.7.0) (2026-12-19)
+
+
+### 🚀 Features
+
+* **audit:** add dependency_audit.py skeleton with input validation ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([91d21d6](https://github.com/Claire-s-Monster/ci-framework/commit/91d21d65bcec964372c22b8fcbfd803db7e14455))
+* **audit:** built-in syft+grype dependency audit in the reusable workflows ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550), [#558](https://github.com/Claire-s-Monster/ci-framework/issues/558)) ([def6541](https://github.com/Claire-s-Monster/ci-framework/commit/def6541ce818f21d72a9d88672e80b432d4eaed2))
+* **audit:** built-in syft+grype scan with exit-code mapping ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([e5946a0](https://github.com/Claire-s-Monster/ci-framework/commit/e5946a02e4546651a3470728aa54ee8f3950526f))
+* **audit:** legacy audit-task path with crash and missing-tool mapping ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([184045b](https://github.com/Claire-s-Monster/ci-framework/commit/184045b5b5118df025139dc80a846186f7b80cfb))
+* **audit:** render grype findings table in the step summary ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([a96a987](https://github.com/Claire-s-Monster/ci-framework/commit/a96a98786ea39adff1a7d87055be02b171320fc0))
+* **ci:** run the dependency audit with the inline syft+grype script in both reusable workflows ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([ff5bf9c](https://github.com/Claire-s-Monster/ci-framework/commit/ff5bf9c177184d18574a28ecab381d725730c726))
+* **security:** git option-injection Semgrep rules + scheduled SAST sweep ([db847ef](https://github.com/Claire-s-Monster/ci-framework/commit/db847ef732a9b97590c221963c4972afda377d15))
+* **security:** ship git option-injection Semgrep rules and a scheduled SAST sweep ([5190ad9](https://github.com/Claire-s-Monster/ci-framework/commit/5190ad9e8ac40e50fed7a012a459ee6c08fa0669))
+
+
+### 🐛 Bug Fixes
+
+* address release-review findings from [#569](https://github.com/Claire-s-Monster/ci-framework/issues/569) ([83dc806](https://github.com/Claire-s-Monster/ci-framework/commit/83dc80600c5ce2e40bf8213b26553feea6b5edcb))
+* address release-review findings from [#569](https://github.com/Claire-s-Monster/ci-framework/issues/569) ([ee2163f](https://github.com/Claire-s-Monster/ci-framework/commit/ee2163f6b527d7c9460b1f7e62eba422d488b156))
+* **audit:** address pre-push gate failures and review notes ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([3f166f1](https://github.com/Claire-s-Monster/ci-framework/commit/3f166f1abed3d29c715e02d77e85936a2689464d))
+* **audit:** escape HTML and backticks in summary cells ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([6e9cc07](https://github.com/Claire-s-Monster/ci-framework/commit/6e9cc07a86532268d285fd3b394c6bc208f12861))
+* **audit:** escape markdown link/image syntax in summary table cells ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([63f203e](https://github.com/Claire-s-Monster/ci-framework/commit/63f203ebf32759744b2758b16a2767bf9cf1ad31))
+* **audit:** fail loudly when pixi task listing fails ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([166b06b](https://github.com/Claire-s-Monster/ci-framework/commit/166b06bd0c0bb0a21b00cbd4f92e68de6fbfa84c))
+* **release-tracking:** address [#565](https://github.com/Claire-s-Monster/ci-framework/issues/565) codex review ([54fd46d](https://github.com/Claire-s-Monster/ci-framework/commit/54fd46d1540c263672563b43457859d7960e068f))
+* **release-tracking:** build run-block guard keys from raw scalar text ([#565](https://github.com/Claire-s-Monster/ci-framework/issues/565) codex MEDIUM) ([ee34039](https://github.com/Claire-s-Monster/ci-framework/commit/ee34039b9a04a1914532611d08d3efccc15543c7))
+* **release-tracking:** keep bool-like job ids and symlinks in run-block guard ([#565](https://github.com/Claire-s-Monster/ci-framework/issues/565) codex) ([32bb235](https://github.com/Claire-s-Monster/ci-framework/commit/32bb23598dfa496080af75179cd09ef552473495))
+* **release-tracking:** match actionlint file discovery in run-block guard ([#565](https://github.com/Claire-s-Monster/ci-framework/issues/565) codex LOW) ([a39fd77](https://github.com/Claire-s-Monster/ci-framework/commit/a39fd77153d8371f158722e85de232d0608d45d5))
+* **release-tracking:** run the tracker under shell: python3 so actionlint stops hanging ([54274a3](https://github.com/Claire-s-Monster/ci-framework/commit/54274a3ac09892efba969e55a9e7c233c8d28b25))
+* **release-tracking:** run the tracker under shell: python3 so actionlint stops hanging ([f2beedc](https://github.com/Claire-s-Monster/ci-framework/commit/f2beedc38564a2c83578cda4932722d79586b2a7))
+* **security-scan:** address [#564](https://github.com/Claire-s-Monster/ci-framework/issues/564) review (sourcery) ([3faeddf](https://github.com/Claire-s-Monster/ci-framework/commit/3faeddf8ffd05ad1f8727c2333a24baf2c42e3a1))
+* **security-scan:** pass inputs via env instead of splicing them into code ([#557](https://github.com/Claire-s-Monster/ci-framework/issues/557)) ([85f1cf7](https://github.com/Claire-s-Monster/ci-framework/commit/85f1cf78d80cd06de9a9b3f28e9054db761327a4))
+* **security-scan:** pass inputs via env instead of splicing them into code ([#557](https://github.com/Claire-s-Monster/ci-framework/issues/557)) ([a733168](https://github.com/Claire-s-Monster/ci-framework/commit/a7331685f6955bd06bae6be6c5dbac7728d20387))
+* **security-scan:** resolve pixi install, env dir and .grype.yaml from project-dir ([#558](https://github.com/Claire-s-Monster/ci-framework/issues/558)) ([b320caa](https://github.com/Claire-s-Monster/ci-framework/commit/b320caaf441ab64a2f46d69b468cd60dbdaaaf40))
+* **security:** address [#556](https://github.com/Claire-s-Monster/ci-framework/issues/556) review and CI failures ([aee8325](https://github.com/Claire-s-Monster/ci-framework/commit/aee832508716ee0bf57c385bf086824cd1fe50e4))
+
+
+### 📚 Documentation
+
+* **audit:** document built-in dependency audit inputs and behaviour changes ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([e3930d3](https://github.com/Claire-s-Monster/ci-framework/commit/e3930d3a56ca3b7ea9a87fc8746abd07ddac7eed))
+
+
+### 🔧 Maintenance
+
+* sync main back to development ([f3fe9c2](https://github.com/Claire-s-Monster/ci-framework/commit/f3fe9c224b585902637307662a61eb22f3c5f3e0))
+
+
+### 🧪 Tests
+
+* **audit:** pin crash-cause messages and pass env to children ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([91e31f1](https://github.com/Claire-s-Monster/ci-framework/commit/91e31f12c0da7a6b836ec15fc9b533f8792f914a))
+* **security:** classify marker-bearing python steps as scanners ([#550](https://github.com/Claire-s-Monster/ci-framework/issues/550)) ([f119dfd](https://github.com/Claire-s-Monster/ci-framework/commit/f119dfd959adb670023ff909854d644ae7332a54))
+
 ## [5.6.0](https://github.com/Claire-s-Monster/ci-framework/compare/v5.5.0...v5.6.0) (2026-12-16)
 
 

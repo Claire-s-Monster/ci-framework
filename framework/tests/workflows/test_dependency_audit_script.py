@@ -427,6 +427,7 @@ def test_legacy_task_name_match_is_exact_not_substring(tmp_path):
     )
     assert result.outputs["status"] == "crashed"
     assert "audit-task-x" in result.proc.stdout
+    assert "is not defined in pixi environment" in result.proc.stdout
     assert not any(c.startswith("pixi run") for c in result.calls)
 
 
@@ -442,7 +443,24 @@ def test_legacy_explicit_missing_task_is_error_and_crashed(tmp_path):
     assert result.outputs["status"] == "crashed"
     assert "::error" in result.proc.stdout
     assert "custom-audit" in result.proc.stdout
+    assert "is not defined in pixi environment" in result.proc.stdout
     assert not any(c.startswith("pixi run") for c in result.calls), "no fallback"
+
+
+def test_legacy_failing_task_listing_is_crashed_not_reported_undefined(tmp_path):
+    result = run_audit(
+        tmp_path,
+        SCRIPT,
+        FAKE_MODE="ok",
+        AUDIT_TASK="custom-audit",
+        FAKE_TASKS="custom-audit",
+        FAKE_TASKS_RC="3",
+    )
+    assert result.proc.returncode == 1
+    assert result.outputs["status"] == "crashed"
+    assert "pixi task listing failed (exit 3)" in result.proc.stdout
+    assert "is not defined" not in result.proc.stdout
+    assert not any(c.startswith("pixi run") for c in result.calls)
 
 
 def test_legacy_task_found_in_comma_separated_listing(tmp_path):

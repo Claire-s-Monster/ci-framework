@@ -5,7 +5,7 @@ the TOOL stub on PATH, so a test sees both the pixi line and the tool line.
 
 Stub knobs (environment variables):
   FAKE_INSTALL_RC / FAKE_INSTALL_OUT   result of the pixi install
-  FAKE_TASKS                           what the pixi task list prints
+  FAKE_TASKS / FAKE_TASKS_RC           what the pixi task list prints / its exit code
   FAKE_MODE                            result of the pixi task run
   FAKE_SYFT_RC / FAKE_SYFT_EMPTY       syft exit code / write no SBOM
   FAKE_GRYPE_RC / FAKE_GRYPE_EMPTY     grype exit code / write no report
@@ -28,7 +28,7 @@ case "$1" in
     exit "${FAKE_INSTALL_RC:-0}" ;;
   task)
     echo "${FAKE_TASKS:-vuln-scan}"
-    exit 0 ;;
+    exit "${FAKE_TASKS_RC:-0}" ;;
   exec)
     shift 3
     exec "$@" ;;

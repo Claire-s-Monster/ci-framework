@@ -397,12 +397,17 @@ def classify_legacy(cfg: Config, code: int, output: str) -> tuple[str, int]:
 
 def legacy_audit(cfg: Config) -> tuple[str, int]:
     pixi_install(cfg, cfg.pixi_env)
-    _code, listing = run(
+    list_code, listing = run(
         ["pixi", "task", "list", "-e", cfg.pixi_env],
         cwd=cfg.project,
         echo=False,
         env=dict(cfg.environ),
     )
+    if list_code != 0:
+        raise AuditError(
+            f"pixi task listing failed (exit {list_code}) for environment "
+            f"{cfg.pixi_env}; cannot tell whether audit-task {cfg.task!r} is defined"
+        )
     # Exact task-name match: split the listing into tokens, so a longer name
     # (e.g. audit-task-x-extra) is not mistaken for the task.
     if cfg.task not in {tok for tok in re.split(r"[,\s]+", listing) if tok}:

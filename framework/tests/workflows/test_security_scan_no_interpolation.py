@@ -240,7 +240,13 @@ def test_scan_step_defaults_match_validation_defaults(action):
 def test_scan_step_still_orders_side_effects_after_defaults(action):
     run = step_named(action, "Execute Security Scans")["run"]
     end = run.index("# END input defaults")
-    for needle in ("mkdir", 'pixi install -e "$PIXI_ENVIRONMENT"', '-f "$CONFIG_FILE"'):
+    install = 'pixi install --manifest-path "$PROJECT_DIR/%s" -e "$PIXI_ENVIRONMENT"'
+    for needle in (
+        "mkdir",
+        install % "pixi.toml",
+        install % "pyproject.toml",
+        '-f "$CONFIG_FILE"',
+    ):
         assert needle in run
         assert end < run.index(needle), needle
 

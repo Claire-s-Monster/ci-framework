@@ -11,13 +11,13 @@ the step or key it inspects was actually found before checking its content.
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
+
+from framework.tests.utils.dependency_audit_harness import run_audit
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
@@ -228,177 +228,135 @@ def test_reusable_security_audit_task_input_default():
         load(REUSABLE_SECURITY), "python-dep-audit", "Run dependency audit"
     )
     assert step["env"]["AUDIT_TASK"] == "${{ inputs.audit-task }}"
-    assert 'pixi run -e "$PIXI_ENV" "$AUDIT_TASK"' in step["run"]
-    assert "safety-check 2>&1" not in step["run"]
+    assert step["shell"] == "python3 {0}"
 
-
-def test_reusable_ci_audit_step_uses_input_and_handles_127():
-    doc = load(REUSABLE_CI)
-    steps, index, step = find_step(doc, "python-dep-audit", "Run dependency audit")
-    assert step["env"]["AUDIT_TASK"] == "${{ inputs.audit-task }}"
-    run = step["run"]
-    assert not has_interpolation(run)
-    assert '"$AUDIT_TASK"' in run
-    assert 'pixi run -e "$PIXI_ENV" "$AUDIT_TASK"' in run
-    assert "-eq 127" in run
-    assert "::warning" in run
-    assert "status=missing-tool" in run
-    assert "status=findings" in run
-    assert step["continue-on-error"] is True
-    gate = next(s for s in steps[index + 1 :] if s.get("name") == "Fail on CVEs")
-    assert "steps.audit.outcome == 'failure'" in gate["if"]
-    assert "steps.audit.outputs.status != 'missing-tool'" in gate["if"]
-    assert gate["if"].startswith("inputs.fail-on-cve")
-
-
-FAKE_PIXI = """#!/usr/bin/env bash
-if [ "$1" = "task" ]; then
-  echo "${FAKE_TASKS:-vuln-scan}"
-  echo "audit-task-x"
-  exit 0
-fi
-[ -n "$FAKE_LOG" ] && echo "$*" >> "$FAKE_LOG"
-case "$FAKE_MODE" in
-  crash) echo "Traceback (most recent call last):"; echo "  httpx.TypeError"; exit 1 ;;
-  marker) echo "AUDIT_TOOL_ERROR: grype rc=1"; exit 1 ;;
-  sig139) echo "audit started"; exit 139 ;;
-  sig137) echo "audit started"; exit 137 ;;
-  vuln) echo "VULNERABILITY: pkg 1.0 has CVE-0000-0000"; exit 1 ;;
-  missing) echo "syft: command not found"; exit 127 ;;
-  ok) echo "No known vulnerabilities"; exit 0 ;;
-esac
-exit 99
-"""
 
 AUDIT_STEP_SOURCES = [
     pytest.param(REUSABLE_CI, id="reusable-ci"),
     pytest.param(REUSABLE_SECURITY, id="reusable-security"),
 ]
 
+# An explicit (non-default) audit-task selects the legacy path of the script.
+LEGACY_TASK = "custom-audit"
+
 
 def run_audit_step(
     workflow: Path,
     tmp_path: Path,
     mode: str,
-    audit_task: str = "vuln-scan",
-    fake_tasks: str = "vuln-scan",
+    audit_task: str = LEGACY_TASK,
+    fake_tasks: str = LEGACY_TASK,
+    env: dict[str, str] | None = None,
 ):
-    """Execute the audit step's run: body with bash and a fake pixi on PATH."""
+    """Run the audit step's inline python3 body with fake pixi/syft/grype."""
     _s, _i, step = find_step(load(workflow), "python-dep-audit", "Run dependency audit")
-    script = tmp_path / "step.sh"
+    script = tmp_path / "step.py"
     script.write_text(step["run"], encoding="utf-8")
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    pixi = bindir / "pixi"
-    pixi.write_text(FAKE_PIXI, encoding="utf-8")
-    pixi.chmod(0o755)
-    output = tmp_path / "output"
-    summary = tmp_path / "summary"
-    output.touch()
-    summary.touch()
-    env = {
-        "PATH": f"{bindir}:{os.environ['PATH']}",
-        "HOME": str(tmp_path),
-        "FAKE_MODE": mode,
-        "PIXI_ENV": "ci",
-        "AUDIT_TASK": audit_task,
-        "FAKE_TASKS": fake_tasks,
-        "FAKE_LOG": str(tmp_path / "pixi-calls"),
-        "RUNNER_TEMP": str(tmp_path),
-        "GITHUB_OUTPUT": str(output),
-        "GITHUB_STEP_SUMMARY": str(summary),
-    }
-    proc = subprocess.run(  # noqa: S603
-        ["bash", "-e", str(script)],  # noqa: S607
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
+    return run_audit(
+        tmp_path,
+        script,
+        AUDIT_TASK=audit_task,
+        FAKE_TASKS=fake_tasks,
+        FAKE_MODE=mode,
+        extra_env=env,
     )
-    return proc, output.read_text(), summary.read_text()
+
+
+def test_reusable_ci_audit_step_uses_input_and_handles_127(tmp_path):
+    doc = load(REUSABLE_CI)
+    steps, index, step = find_step(doc, "python-dep-audit", "Run dependency audit")
+    assert step["env"]["AUDIT_TASK"] == "${{ inputs.audit-task }}"
+    assert step["shell"] == "python3 {0}"
+    assert not has_interpolation(step["run"])
+    assert step["continue-on-error"] is True
+    gate = next(s for s in steps[index + 1 :] if s.get("name") == "Fail on CVEs")
+    assert "steps.audit.outcome == 'failure'" in gate["if"]
+    assert "steps.audit.outputs.status != 'missing-tool'" in gate["if"]
+    assert gate["if"].startswith("inputs.fail-on-cve")
+    # exit 127 -> missing-tool (step passes), any other non-zero -> findings
+    (tmp_path / "m").mkdir()
+    (tmp_path / "f").mkdir()
+    missing = run_audit_step(REUSABLE_CI, tmp_path / "m", "missing")
+    assert missing.proc.returncode == 0
+    assert missing.outputs["status"] == "missing-tool"
+    assert "::warning" in missing.proc.stdout
+    findings = run_audit_step(REUSABLE_CI, tmp_path / "f", "vuln")
+    assert findings.proc.returncode == 1
+    assert findings.outputs["status"] == "findings"
 
 
 @pytest.mark.parametrize("workflow", AUDIT_STEP_SOURCES)
 @pytest.mark.parametrize(
     ("mode", "rc", "status"),
     [
-        ("crash", 1, "status=crashed"),
-        ("marker", 1, "status=crashed"),
-        ("vuln", 1, "status=findings"),
-        ("missing", 0, "status=missing-tool"),
-        ("ok", 0, "status=ok"),
+        ("crash", 1, "crashed"),
+        ("marker", 1, "crashed"),
+        ("vuln", 1, "findings"),
+        ("missing", 0, "missing-tool"),
+        ("ok", 0, "ok"),
     ],
 )
 def test_audit_step_behaviour(workflow, tmp_path, mode, rc, status):
-    proc, output, summary = run_audit_step(workflow, tmp_path, mode)
-    assert output.strip() == status, proc.stderr
-    assert proc.returncode == rc, proc.stdout
+    result = run_audit_step(workflow, tmp_path, mode)
+    out = result.proc.stdout
+    assert result.outputs["status"] == status, result.proc.stderr
+    assert result.proc.returncode == rc, out
     if mode == "crash":
-        assert "::error title=Dependency audit tool crashed::" in proc.stdout
-        assert "Traceback (most recent call last)" in proc.stdout, "must still stream"
-        assert "crashed" in summary
+        assert "::error title=Dependency audit tool crashed::" in out
+        assert "Traceback (most recent call last)" in out, "must still stream"
+        assert "crashed" in result.summary
     elif mode == "marker":
-        assert "::error title=Dependency audit tool crashed::" in proc.stdout
-        assert "AUDIT_TOOL_ERROR: grype rc=1" in proc.stdout, "must still stream"
-        assert "Traceback" not in proc.stdout
-        assert "crashed" in summary
+        assert "::error title=Dependency audit tool crashed::" in out
+        assert "AUDIT_TOOL_ERROR: grype rc=1" in out, "must still stream"
+        assert "Traceback" not in out
+        assert "crashed" in result.summary
     else:
-        assert "crashed" not in proc.stdout
-        assert summary == ""
+        assert "crashed" not in out
+        assert result.summary == ""
 
 
 @pytest.mark.parametrize("workflow", AUDIT_STEP_SOURCES)
-def test_audit_step_default_vuln_scan_missing_falls_back_to_safety_check(
-    workflow, tmp_path
-):
-    proc, output, _summary = run_audit_step(
-        workflow, tmp_path, "ok", audit_task="vuln-scan", fake_tasks="safety-check"
+@pytest.mark.parametrize(
+    ("env", "rc", "status"),
+    [
+        ({}, 0, "ok"),
+        ({"FAKE_GRYPE_RC": "2"}, 2, "findings"),
+        ({"FAKE_GRYPE_RC": "1"}, 1, "crashed"),
+    ],
+)
+def test_audit_step_builtin_behaviour(workflow, tmp_path, env, rc, status):
+    """The default audit-task runs the built-in syft + grype scan."""
+    result = run_audit_step(
+        workflow, tmp_path, "ok", audit_task="vuln-scan", fake_tasks="", env=env
     )
-    assert proc.returncode == 0, proc.stdout
-    assert output.strip() == "status=ok", proc.stderr
-    assert "::warning title=vuln-scan task missing::" in proc.stdout
-    assert "safety-check" in proc.stdout
-    calls = (tmp_path / "pixi-calls").read_text().splitlines()
-    assert calls == ["run -e ci safety-check"]
-
-
-@pytest.mark.parametrize("workflow", AUDIT_STEP_SOURCES)
-def test_audit_step_vuln_scan_present_runs_without_fallback(workflow, tmp_path):
-    proc, output, _summary = run_audit_step(workflow, tmp_path, "ok")
-    assert output.strip() == "status=ok", proc.stderr
-    assert "vuln-scan task missing" not in proc.stdout
-    assert (tmp_path / "pixi-calls").read_text().splitlines() == ["run -e ci vuln-scan"]
+    assert result.outputs["status"] == status, result.proc.stdout
+    assert result.proc.returncode == rc
+    assert any(c.startswith("syft scan") for c in result.calls)
+    assert not any(c.startswith("pixi task") for c in result.calls)
 
 
 @pytest.mark.parametrize("workflow", AUDIT_STEP_SOURCES)
 def test_audit_step_task_name_match_is_exact_not_substring(workflow, tmp_path):
-    proc, output, _summary = run_audit_step(
+    result = run_audit_step(
         workflow,
         tmp_path,
         "ok",
-        audit_task="vuln-scan",
-        fake_tasks="vuln-scan-extra, safety-check",
+        audit_task="audit-task-x",
+        fake_tasks="audit-task-x-extra",
     )
-    assert output.strip() == "status=ok", proc.stderr
-    assert "::warning title=vuln-scan task missing::" in proc.stdout
-    assert (tmp_path / "pixi-calls").read_text().splitlines() == [
-        "run -e ci safety-check"
-    ]
+    assert result.outputs["status"] == "crashed", result.proc.stderr
+    assert not any(c.startswith("pixi run") for c in result.calls)
 
 
 @pytest.mark.parametrize("workflow", AUDIT_STEP_SOURCES)
-def test_audit_step_scans_the_selected_pixi_environment(workflow):
-    _s, _i, step = find_step(load(workflow), "python-dep-audit", "Run dependency audit")
-    assert step["env"]["VULN_SCAN_ENV"] == "${{ inputs.pixi-environment }}"
-
-
-@pytest.mark.parametrize("workflow", AUDIT_STEP_SOURCES)
-def test_audit_step_explicit_missing_task_has_no_fallback(workflow, tmp_path):
-    proc, output, _summary = run_audit_step(
+def test_audit_step_explicit_missing_task_is_crashed(workflow, tmp_path):
+    result = run_audit_step(
         workflow, tmp_path, "ok", audit_task="custom-audit", fake_tasks="safety-check"
     )
-    assert output.strip() == "status=skipped", proc.stderr
-    assert "::warning title=vuln-scan task missing" not in proc.stdout
+    assert result.outputs["status"] == "crashed", result.proc.stderr
+    assert "::error" in result.proc.stdout
+    assert "custom-audit" in result.proc.stdout
+    assert not any(c.startswith("pixi run") for c in result.calls), "no fallback"
 
 
 @pytest.mark.parametrize("workflow", AUDIT_STEP_SOURCES)
@@ -406,21 +364,18 @@ def test_audit_step_explicit_missing_task_has_no_fallback(workflow, tmp_path):
 def test_audit_step_signal_exit_is_crashed_without_traceback(
     workflow, tmp_path, mode, rc
 ):
-    proc, output, summary = run_audit_step(workflow, tmp_path, mode)
-    assert "Traceback" not in proc.stdout
-    assert output.strip() == "status=crashed", proc.stderr
-    assert proc.returncode == rc, proc.stdout
-    assert "::error title=Dependency audit tool crashed::" in proc.stdout
-    assert "crashed" in summary
+    result = run_audit_step(workflow, tmp_path, mode)
+    assert "Traceback" not in result.proc.stdout
+    assert result.outputs["status"] == "crashed", result.proc.stderr
+    assert result.proc.returncode == rc, result.proc.stdout
+    assert "::error title=Dependency audit tool crashed::" in result.proc.stdout
+    assert "crashed" in result.summary
 
 
 @pytest.mark.parametrize("workflow", AUDIT_STEP_SOURCES)
-def test_audit_step_crash_fails_job_regardless_of_fail_on_cve(workflow):
+def test_audit_step_crash_fails_job_regardless_of_fail_on_cve(workflow, tmp_path):
     doc = load(workflow)
     steps, index, step = find_step(doc, "python-dep-audit", "Run dependency audit")
-    assert "status=crashed" in step["run"]
-    assert "Traceback (most recent call last)" in step["run"]
-    assert "grep -q '^AUDIT_TOOL_ERROR:' \"$LOG\"" in step["run"]
     assert step["continue-on-error"] is True
     gate = next(s for s in steps[index + 1 :] if s.get("name") == "Fail on CVEs")
     assert gate["if"] == (
@@ -435,6 +390,11 @@ def test_audit_step_crash_fails_job_regardless_of_fail_on_cve(workflow):
     assert "fail-on-cve" not in crash_gate["if"]
     assert not has_interpolation(crash_gate["run"])
     assert "exit 1" in crash_gate["run"]
+    # Behavioural: a crashing audit task reports crashed with a non-zero exit,
+    # which is what the crash gate keys on.
+    result = run_audit_step(workflow, tmp_path, "crash")
+    assert result.outputs["status"] == "crashed"
+    assert result.proc.returncode != 0
 
 
 def test_reusable_security_pixi_environment_input_default():
@@ -451,15 +411,9 @@ def test_reusable_security_audit_job_has_no_hardcoded_ci_env():
         run = s.get("run", "")
         assert not has_interpolation(run)
         assert not re.search(r"-e ci\b", run), s.get("name")
-    run = step["run"]
-    assert "-eq 127" in run
-    assert "::warning" in run
-    assert "status=missing-tool" in run
     gate = next(s for s in steps[index + 1 :] if s.get("name") == "Fail on CVEs")
     assert "steps.audit.outcome == 'failure'" in gate["if"]
     assert "steps.audit.outputs.status != 'missing-tool'" in gate["if"]
-    install = next(s for s in steps if s.get("name") == "Install Dependencies")
-    assert install["env"]["PIXI_ENV"] == "${{ inputs.pixi-environment }}"
 
 
 # --- lock refresh labels -----------------------------------------------------

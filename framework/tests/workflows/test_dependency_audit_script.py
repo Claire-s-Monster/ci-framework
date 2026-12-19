@@ -363,3 +363,128 @@ def test_scan_env_selects_install_and_dir(tmp_path):
     assert result.outputs["status"] == "ok"
     assert result.calls[0].endswith(" -e prod")
     assert f"dir:{result.project / '.pixi' / 'envs' / 'prod'}" in result.calls[1]
+
+
+# --- legacy audit-task path --------------------------------------------------
+
+LEGACY = {"AUDIT_TASK": "custom-audit", "FAKE_TASKS": "custom-audit"}
+
+
+@pytest.mark.parametrize(
+    ("mode", "rc", "status"),
+    [
+        ("crash", 1, "crashed"),
+        ("marker", 1, "crashed"),
+        ("sig139", 139, "crashed"),
+        ("sig137", 137, "crashed"),
+        ("vuln", 1, "findings"),
+        ("missing", 0, "missing-tool"),
+        ("ok", 0, "ok"),
+    ],
+)
+def test_legacy_status_mapping(tmp_path, mode, rc, status):
+    result = run_audit(tmp_path, SCRIPT, FAKE_MODE=mode, **LEGACY)
+    out = result.proc.stdout + result.proc.stderr
+    assert result.proc.returncode == rc, out
+    assert result.outputs["status"] == status, out
+    assert not any(c.split()[0] in ("syft", "grype") for c in result.calls)
+    if status == "crashed":
+        assert "::error title=Dependency audit tool crashed::" in result.proc.stdout
+        assert "crashed" in result.summary
+    elif status == "missing-tool":
+        assert "::warning title=Audit tool missing::" in result.proc.stdout
+        assert result.summary == ""
+    else:
+        assert "crashed" not in result.proc.stdout
+        assert result.summary == ""
+    if mode == "crash":
+        assert "Traceback (most recent call last)" in result.proc.stdout
+    if mode == "marker":
+        assert "AUDIT_TOOL_ERROR: grype rc=1" in result.proc.stdout
+        assert "Traceback" not in result.proc.stdout
+    if mode in ("sig139", "sig137"):
+        assert "Traceback" not in result.proc.stdout
+
+
+def test_legacy_task_runs_in_project_dir_with_selected_env(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, FAKE_MODE="ok", PIXI_ENV="qa", **LEGACY)
+    manifest = result.project / "pyproject.toml"
+    assert result.calls == [
+        f"pixi install --manifest-path {manifest} -e qa",
+        "pixi task list -e qa",
+        "pixi run -e qa custom-audit",
+        f"cwd={result.project}",
+    ]
+
+
+def test_legacy_task_name_match_is_exact_not_substring(tmp_path):
+    result = run_audit(
+        tmp_path,
+        SCRIPT,
+        FAKE_MODE="ok",
+        AUDIT_TASK="audit-task-x",
+        FAKE_TASKS="audit-task-x-extra",
+    )
+    assert result.outputs["status"] == "crashed"
+    assert "audit-task-x" in result.proc.stdout
+    assert not any(c.startswith("pixi run") for c in result.calls)
+
+
+def test_legacy_explicit_missing_task_is_error_and_crashed(tmp_path):
+    result = run_audit(
+        tmp_path,
+        SCRIPT,
+        FAKE_MODE="ok",
+        AUDIT_TASK="custom-audit",
+        FAKE_TASKS="safety-check",
+    )
+    assert result.proc.returncode == 1
+    assert result.outputs["status"] == "crashed"
+    assert "::error" in result.proc.stdout
+    assert "custom-audit" in result.proc.stdout
+    assert not any(c.startswith("pixi run") for c in result.calls), "no fallback"
+
+
+def test_legacy_task_found_in_comma_separated_listing(tmp_path):
+    result = run_audit(
+        tmp_path,
+        SCRIPT,
+        FAKE_MODE="ok",
+        AUDIT_TASK="custom-audit",
+        FAKE_TASKS="alpha, custom-audit, beta",
+    )
+    assert result.outputs["status"] == "ok"
+
+
+@pytest.mark.parametrize("task", ["", "vuln-scan"])
+def test_default_task_uses_builtin_scan(tmp_path, task):
+    result = run_audit(tmp_path, SCRIPT, AUDIT_TASK=task)
+    assert result.outputs["status"] == "ok"
+    assert any(c.startswith("syft scan") for c in result.calls)
+    assert not any(c.startswith("pixi task") for c in result.calls)
+
+
+@pytest.mark.parametrize("task", ["-x", "a;b", "a b"])
+def test_invalid_task_name_rejected(tmp_path, task):
+    result = run_audit(tmp_path, SCRIPT, AUDIT_TASK=task)
+    assert_crashed_before_any_tool(result)
+    assert "audit-task" in result.proc.stdout
+
+
+def test_invalid_pixi_env_rejected_on_legacy_path(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, PIXI_ENV="-e x", **LEGACY)
+    assert_crashed_before_any_tool(result)
+    assert "pixi-environment" in result.proc.stdout
+
+
+def test_legacy_lock_schema_hint(tmp_path):
+    result = run_audit(
+        tmp_path,
+        SCRIPT,
+        files={"pixi.lock": "version: 7\n"},
+        FAKE_INSTALL_RC="1",
+        FAKE_INSTALL_OUT="Error: Lock file version mismatch",
+        **LEGACY,
+    )
+    assert result.outputs["status"] == "crashed"
+    assert "::error title=pixi lock schema unsupported::" in result.proc.stdout

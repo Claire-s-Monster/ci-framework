@@ -358,8 +358,66 @@ def builtin_scan(cfg: Config) -> tuple[str, int]:
     return ("ok", 0) if code == 0 else ("findings", code)
 
 
+def classify_legacy(cfg: Config, code: int, output: str) -> tuple[str, int]:
+    if code == 0:
+        return "ok", 0
+    if code == 127:
+        # 127 = command not found: the audit tool is not installed, which is a
+        # setup gap, not a vulnerability finding.
+        annotate(
+            "warning",
+            "Audit tool missing",
+            f"The audit tool for task '{cfg.task}' is not installed in env "
+            f"{cfg.pixi_env} (exit 127); skipping dependency audit.",
+        )
+        return "missing-tool", 0
+    if (
+        code > 128
+        or "Traceback (most recent call last)" in output
+        or TOOL_ERROR_RE.search(output)
+    ):
+        # A traceback, an AUDIT_TOOL_ERROR line (syft/grype failed as tools),
+        # or an exit above 128 (killed by a signal) means the audit tool itself
+        # crashed, so the audit did not complete; that is not a finding.
+        annotate(
+            "error",
+            "Dependency audit tool crashed",
+            "The dependency audit did not complete because the audit tool "
+            f"crashed (traceback or killed by signal, exit {code}); this is not "
+            "a vulnerability finding. Check the audit tool and its dependencies.",
+        )
+        write_summary(
+            cfg.environ,
+            f"Dependency audit tool crashed (exit {code}); the audit did not "
+            "complete and this is not a vulnerability finding.",
+        )
+        return "crashed", code
+    return "findings", code
+
+
 def legacy_audit(cfg: Config) -> tuple[str, int]:
-    raise AuditError("audit-task path is not implemented yet")
+    pixi_install(cfg, cfg.pixi_env)
+    _code, listing = run(
+        ["pixi", "task", "list", "-e", cfg.pixi_env],
+        cwd=cfg.project,
+        echo=False,
+        env=dict(cfg.environ),
+    )
+    # Exact task-name match: split the listing into tokens, so a longer name
+    # (e.g. audit-task-x-extra) is not mistaken for the task.
+    if cfg.task not in {tok for tok in re.split(r"[,\s]+", listing) if tok}:
+        raise AuditError(
+            f"audit-task {cfg.task!r} is not defined in pixi environment "
+            f"{cfg.pixi_env}; define it, or leave audit-task at its default to "
+            "use the built-in scan"
+        )
+    print(f"Running project audit task {cfg.task}...", flush=True)
+    code, output = run(
+        ["pixi", "run", "-e", cfg.pixi_env, cfg.task],
+        cwd=cfg.project,
+        env=dict(cfg.environ),
+    )
+    return classify_legacy(cfg, code, output)
 
 
 def main(environ: Mapping[str, str] | None = None) -> int:

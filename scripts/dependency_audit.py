@@ -13,8 +13,8 @@ Inputs arrive only through environment variables:
   PIXI_ENV                  pixi environment the legacy task runs in
   PIXI_VER                  pixi CLI version, only used in the lock-file hint
 
-Outputs written to GITHUB_OUTPUT: `status` (ok, findings, crashed or
-missing-tool) and, for the built-in scan, `grype-json` (the report path).
+Outputs to GITHUB_OUTPUT: `status` (ok, findings, crashed, missing-tool),
+`artifact-suffix`, and for the built-in scan `grype-json` (the report path).
 
 Standard library only, so the reusable workflows can run this as an inline
 `shell: python3 {0}` step. The step body in reusable-ci.yml and

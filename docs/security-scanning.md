@@ -78,6 +78,8 @@ Behaviour changes:
 
 - The audit scans `default` (was `ci`, or nothing when the consumer had no `vuln-scan` task).
 - An explicitly named `audit-task` that is not defined in the pixi environment now fails the job (`status=crashed`) instead of being skipped with a `::notice`.
+- A consumer's own `audit-task: vuln-scan` pixi task is now ignored in favour of the built-in scan.
+- Repos whose audit was previously skipped silently now run a real scan, which fails on findings at `high` because `fail-on-cve` defaults to true. Set `audit-severity-threshold` or `fail-on-cve` to adjust.
 - The `safety-check` fallback is gone.
 - `reusable-security.yml`'s `pixi install -e "$PIXI_ENV" || pixi install` fallback is gone on purpose (it silently installed a different environment).
 - The audit job no longer has an "Install Dependencies" step.

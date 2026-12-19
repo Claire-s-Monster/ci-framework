@@ -108,6 +108,7 @@ def run_audit(
     manifest: str | None = "pyproject.toml",
     files: dict[str, str] | None = None,
     runner_files: dict[str, str] | None = None,
+    extra_env: dict[str, str] | None = None,
     **env: str,
 ) -> AuditRun:
     """Run `script` under python3 in tmp_path/work with the stubs on PATH.
@@ -116,7 +117,8 @@ def run_audit(
     directory); the script is pointed at it through AUDIT_PROJECT_DIR unless the
     caller overrides that variable. `env_dirs` get a non-empty `.pixi/envs/<name>`,
     `empty_env_dirs` an empty one. `files` are written relative to the project,
-    `runner_files` relative to RUNNER_TEMP.
+    `runner_files` relative to RUNNER_TEMP. `extra_env` is a dict form of the
+    `**env` overrides for callers that build the mapping dynamically.
     """
     work = tmp_path / "work"
     proj = work / project
@@ -154,6 +156,7 @@ def run_audit(
         "AUDIT_PROJECT_DIR": project,
         "PIXI_ENV": "ci",
         "PIXI_VER": "v0.82.0",
+        **(extra_env or {}),
         **env,
     }
     proc = subprocess.run(  # noqa: S603

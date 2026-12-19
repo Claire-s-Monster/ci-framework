@@ -246,7 +246,7 @@ def run_audit_step(
     mode: str,
     audit_task: str = LEGACY_TASK,
     fake_tasks: str = LEGACY_TASK,
-    **env: str,
+    env: dict[str, str] | None = None,
 ):
     """Run the audit step's inline python3 body with fake pixi/syft/grype."""
     _s, _i, step = find_step(load(workflow), "python-dep-audit", "Run dependency audit")
@@ -258,7 +258,7 @@ def run_audit_step(
         AUDIT_TASK=audit_task,
         FAKE_TASKS=fake_tasks,
         FAKE_MODE=mode,
-        **env,
+        extra_env=env,
     )
 
 
@@ -327,7 +327,7 @@ def test_audit_step_behaviour(workflow, tmp_path, mode, rc, status):
 def test_audit_step_builtin_behaviour(workflow, tmp_path, env, rc, status):
     """The default audit-task runs the built-in syft + grype scan."""
     result = run_audit_step(
-        workflow, tmp_path, "ok", audit_task="vuln-scan", fake_tasks="", **env
+        workflow, tmp_path, "ok", audit_task="vuln-scan", fake_tasks="", env=env
     )
     assert result.outputs["status"] == status, result.proc.stdout
     assert result.proc.returncode == rc

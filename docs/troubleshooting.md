@@ -251,9 +251,24 @@ pixi update
 # not applicable) and a review-by date.
 ```
 
-`VULN_SCAN_ENV` selects the pixi env to scan (default `default`) and
-`VULN_SCAN_FAIL_ON` sets the failure threshold (default `high`).
-`safety-check` remains as a deprecated alias of `vuln-scan`.
+`VULN_SCAN_ENV` selects the pixi env to scan locally (default `default`) and
+`VULN_SCAN_FAIL_ON` sets the threshold (default `high`). In the reusable
+workflows the equivalent inputs are `audit-scan-environment` and
+`audit-severity-threshold`. `safety-check` remains a deprecated local alias of
+`vuln-scan`; the reusable workflows no longer fall back to it.
+
+CI-specific causes:
+
+- `environment <name> is missing or empty`: set `audit-scan-environment` to an
+  environment that exists, and check pixi `detached-environments` (envs placed
+  outside the project cannot be scanned).
+- `audit-task ... is not defined`: a task named in `audit-task` must exist in
+  `pixi-environment`; the job fails with `status=crashed` (it is no longer a
+  silent skip).
+- `lock file version`: raise `pixi-version` (issue #250).
+- `actions/security-scan` fails with `No pixi.toml or pyproject.toml in
+  project-dir`: `project-dir` now selects the manifest, the env dir and
+  `.grype.yaml`; point it at the directory holding the manifest.
 
 ### 6. Performance Issues
 
@@ -590,6 +605,10 @@ pixi run -e audit vuln-scan
 # 2. Add a temporary entry to .grype.yaml (vuln id, package, reason,
 #    review-by date, tracking issue #XXX)
 ```
+
+In CI the reusable workflows run the built-in syft + grype scan (no `vuln-scan`
+task needed); grype exit code 2 means findings at or above
+`audit-severity-threshold`.
 
 A line starting with `AUDIT_TOOL_ERROR:` means the scanner itself failed. The
 reusable workflows treat that as a job crash, not as a vulnerability finding.

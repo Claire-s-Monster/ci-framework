@@ -5,7 +5,7 @@ name: Release Tracking
 # merged PR through the API. pull_request_target is not used: GitHub's default
 # Actions policy blocks it on public repos (every run ended in
 # startup_failure). No checkout and no PR code runs: the script is the reusable
-# workflow's inline heredoc from the base branch (#394).
+# workflow's inline Python step (shell: python3) from the base branch (#394).
 on:
   push:
     branches: [development]

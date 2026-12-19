@@ -1,0 +1,133 @@
+---
+name: SAST Sweep (Reusable)
+
+# Scheduled whole-repo Semgrep sweep that opens or updates ONE deduplicated
+# issue per finding (labelled `sast-sweep` by default). Findings are matched to
+# issues by a fingerprint (rule + path + normalised source, not line numbers)
+# held in a hidden marker; closed issues are treated as triaged and never
+# reopened. See docs/sast-sweep.md.
+#
+# The CALLER must grant the permissions below (a called workflow cannot
+# exceed what its caller grants, or the run fails at startup):
+#   permissions:
+#     contents: read
+#     issues: write
+
+on:
+  workflow_call:
+    inputs:
+      semgrep-ci-framework-rules:
+        description: "Also scan with the Semgrep rules shipped in ci-framework (rules/semgrep)"
+        required: false
+        type: boolean
+        default: true
+      semgrep-configs:
+        description: >-
+          Space-separated Semgrep configs: registry ids (p/python) or paths in
+          the caller repository.
+        required: false
+        type: string
+        default: 'p/python p/security-audit'
+      label:
+        description: "Label applied to, and used to find, sweep issues"
+        required: false
+        type: string
+        default: sast-sweep
+      max-new-issues:
+        description: "Maximum new issues opened per sweep; the rest wait for the next run"
+        required: false
+        type: number
+        default: 20
+      close-fixed:
+        description: "Close open sweep issues whose finding is no longer detected"
+        required: false
+        type: boolean
+        default: true
+      dry-run:
+        description: "Log the intended issue actions without writing anything"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  sweep:
+    name: "🔎 SAST Sweep"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One sweep per repository and label at a time: overlapping sweeps would
+    # each work from their own issue snapshot and could create duplicate issues
+    # or close issues a newer sweep just updated. Queue, never cancel, so a
+    # started sweep is not cut off mid-write.
+    concurrency:
+      group: sast-sweep-${{ github.repository }}-${{ inputs.label || 'sast-sweep' }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout caller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - name: Fetch ci-framework rules and sweep script
+        # job.workflow_repository / job.workflow_sha resolve to the CALLED
+        # reusable workflow, so rules and script match the ci-framework version
+        # in use and no composite action tag pin is needed.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ci-framework
+          sparse-checkout: |
+            rules/semgrep
+            framework/sast
+          persist-credentials: false
+      - name: Verify ci-framework fetch
+        # The job.workflow_* contexts are not covered by any CI self-test, so
+        # fail loudly here if they resolved to nothing and the fetch was empty.
+        run: |
+          test -d .ci-framework/framework/sast \
+            && test -n "$(find .ci-framework/rules/semgrep -name '*.yml' -print -quit)" \
+            || { echo '::error::ci-framework files not fetched (job.workflow_sha/workflow_repository empty?)'; exit 1; }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.12"
+      - name: Install Semgrep
+        run: pip install "semgrep==1.180.0"  # pip-policy: allow (pinned CLI tool, not in the pixi env)
+      - name: Run Semgrep over the whole repository
+        # Whole-repo scan (not a diff). Inputs reach the script only through
+        # env. --exclude keeps the fetched ci-framework files from being scanned
+        # as caller code. Semgrep exits 0 when it finds issues, so any nonzero
+        # exit is a real scan failure: the step fails and no issue is synced or
+        # closed from an incomplete report.
+        env:
+          SEMGREP_CONFIGS: ${{ inputs.semgrep-configs }}
+          USE_FRAMEWORK_RULES: ${{ inputs.semgrep-ci-framework-rules }}
+        run: |
+          configs=()
+          for cfg in $SEMGREP_CONFIGS; do
+            configs+=(--config "$cfg")
+          done
+          if [ "$USE_FRAMEWORK_RULES" = "true" ]; then
+            configs+=(--config .ci-framework/rules/semgrep)
+          fi
+          if [ "${#configs[@]}" -eq 0 ]; then
+            echo "::error::no Semgrep configs: set semgrep-configs or enable semgrep-ci-framework-rules"
+            exit 1
+          fi
+          semgrep scan "${configs[@]}" --json --output "$RUNNER_TEMP/semgrep.json" \
+            --exclude=.ci-framework --metrics=off --quiet
+      - name: Sync findings to issues
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SWEEP_JSON: ${{ runner.temp }}/semgrep.json
+          SWEEP_LABEL: ${{ inputs.label }}
+          SWEEP_MAX_NEW: ${{ inputs.max-new-issues }}
+          SWEEP_CLOSE_FIXED: ${{ inputs.close-fixed }}
+          SWEEP_DRY_RUN: ${{ inputs.dry-run }}
+          HEAD_SHA: ${{ github.sha }}
+        run: python3 -I .ci-framework/framework/sast/sweep_issues.py

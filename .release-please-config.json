@@ -40,6 +40,10 @@
       "type": "generic"
     },
     {
+      "path": "templates/github/workflows/sast-sweep-template.yml",
+      "type": "generic"
+    },
+    {
       "path": "templates/github/workflows/security-template.yml",
       "type": "generic"
     }

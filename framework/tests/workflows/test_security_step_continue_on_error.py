@@ -110,6 +110,11 @@ SECURITY_ACTION_MARKERS = (
 # reason to fix the permissions, not a reason to fail CI on an upload.
 NON_SCANNER_ACTION_MARKERS = ("upload-sarif",)
 
+# A `shell: python3 {0}` run body carries no scanner command the regexes below
+# can see, so a step that IS a scanner declares itself with this exact comment
+# line (scripts/dependency_audit.py, #550).
+SECURITY_STEP_MARKER = "# ci-framework-security-step: dependency-audit"
+
 # Substrings of a *resolved* pixi task command that mark it as invoking a
 # secret/vulnerability/SAST scanner. Matched against the leaf command (after
 # following the `pixi run -e <env> <impl>` indirection), not the task name, so a
@@ -211,6 +216,7 @@ _INPUT_REF_RE = re.compile(r"inputs\.([A-Za-z0-9_-]+)")
 # mechanically except this guard - a workflow default and a doc are free to
 # drift independently otherwise.
 DOCS_SECURITY_SCANNING = Path("docs/security-scanning.md")
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 # A row of the "All Inputs" markdown table: `| \`name\` | type | \`default\` |
 # description |`. Matched as a whole table row (anchored to line start, cells
@@ -334,6 +340,11 @@ def runs_security_tool_directly(run_body: str) -> bool:
     )
 
 
+def has_security_step_marker(run_body: str) -> bool:
+    """True when a `run:` body declares itself a scanner via the marker comment."""
+    return any(line.strip() == SECURITY_STEP_MARKER for line in run_body.splitlines())
+
+
 def is_security_relevant_step(
     step: dict, tasks: dict, inputs: dict | None = None
 ) -> bool:
@@ -345,6 +356,8 @@ def is_security_relevant_step(
     run = step.get("run")
     if not isinstance(run, str):
         return False
+    if has_security_step_marker(run):
+        return True
     return runs_security_tool_via_pixi(
         run, tasks, step, inputs
     ) or runs_security_tool_directly(run)
@@ -635,6 +648,48 @@ def test_audit_steps_are_classified_as_scanners():
             if identifier.split("::")[1] == job
         ]
         assert hits == ["audit"], f"{workflow}::{job}: classified {hits}"
+
+
+def _python_step(body: str) -> dict:
+    return {
+        "name": "Synthetic python step",
+        "shell": "python3 {0}",
+        "run": body,
+        "continue-on-error": True,
+    }
+
+
+def _discover_synthetic(step: dict) -> list[str]:
+    doc = {"jobs": {"fake-job": {"steps": [step]}}}
+    found = discover_security_steps(Path("synthetic.yml"), doc, load_tasks())
+    return [identifier for identifier, *_rest in found]
+
+
+def test_classifier_flags_a_marker_python_step():
+    """Self-test: the marker comment classifies a `python3 {0}` body as a scanner."""
+    body = (
+        '#!/usr/bin/env python3\n"""doc"""\n'
+        "# ci-framework-security-step: dependency-audit\nprint('x')\n"
+    )
+    assert _discover_synthetic(_python_step(body)) == [
+        "synthetic.yml::fake-job::Synthetic python step"
+    ]
+
+
+def test_classifier_ignores_a_plain_python_step():
+    """Self-test: without the marker the same shape is not a scanner."""
+    body = '#!/usr/bin/env python3\n"""doc"""\nprint("x")\n'
+    assert _discover_synthetic(_python_step(body)) == []
+
+
+def test_dependency_audit_script_is_classified_by_marker_only():
+    """The marker, not DIRECT_SCANNER_RE luck, must classify the audit step."""
+    script = (REPO_ROOT / "scripts" / "dependency_audit.py").read_text()
+    assert has_security_step_marker(script)
+    assert not runs_security_tool_directly(script), (
+        "a script line starts with a scanner name; reword it so classification "
+        "stays deterministic"
+    )
 
 
 def test_unresolvable_variable_task_is_treated_as_scanner():

@@ -63,7 +63,7 @@ jobs:
     # or close issues a newer sweep just updated. Queue, never cancel, so a
     # started sweep is not cut off mid-write.
     concurrency:
-      group: sast-sweep-${{ github.repository }}-${{ inputs.label }}
+      group: sast-sweep-${{ github.repository }}-${{ inputs.label || 'sast-sweep' }}
       cancel-in-progress: false
     permissions:
       contents: read

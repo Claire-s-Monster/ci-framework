@@ -219,6 +219,32 @@ def test_close_fixed_disabled_leaves_issue_open() -> None:
     assert gh.issues[1]["state"] == "open"
 
 
+def test_main_skips_auto_close_when_semgrep_reported_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A partial scan (non-fatal Semgrep errors) must not close missing findings."""
+    gh = FakeGitHub()
+    run(gh, result())
+    partial = tmp_path / "semgrep.json"
+    partial.write_text('{"results": [], "errors": [{"type": "PartialParsing"}]}')
+    monkeypatch.setattr(si, "GitHub", lambda *_a, **_k: gh)
+    for key, value in {
+        "GITHUB_REPOSITORY": REPO,
+        "GITHUB_TOKEN": "t",
+        "SWEEP_JSON": str(partial),
+        "SWEEP_CLOSE_FIXED": "true",
+        "GITHUB_WORKSPACE": str(tmp_path),
+    }.items():
+        monkeypatch.setenv(key, value)
+    assert si.main() == 0
+    assert gh.issues[1]["state"] == "open"
+    assert "skipping auto-close" in capsys.readouterr().out
+
+    partial.write_text('{"results": [], "errors": []}')
+    assert si.main() == 0
+    assert gh.issues[1]["state"] == "closed"
+
+
 def test_unmarked_issues_are_never_touched() -> None:
     gh = FakeGitHub()
     gh.issues[1] = {"number": 1, "state": "open", "body": "hand written", "title": "x"}

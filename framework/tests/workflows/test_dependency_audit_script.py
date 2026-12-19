@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -77,4 +78,166 @@ def test_invalid_project_dir_rejected(tmp_path, value):
 def test_valid_thresholds_pass_validation(tmp_path, value):
     assert SCRIPT.is_file(), "script missing: the check below would pass vacuously"
     result = run_audit(tmp_path, SCRIPT, AUDIT_SEVERITY_THRESHOLD=value)
+    assert result.proc.returncode == 0, result.proc.stdout + result.proc.stderr
+    assert result.outputs["status"] == "ok"
     assert "invalid input" not in result.proc.stdout
+
+
+# --- built-in scan -----------------------------------------------------------
+
+
+def scan_calls(result, sbom_name="sbom.syft.json", report_name="grype-results.json"):
+    work = result.runner / "dependency-audit"
+    return work / sbom_name, work / report_name
+
+
+def test_ok_runs_install_syft_grype_in_order(tmp_path):
+    result = run_audit(tmp_path, SCRIPT)
+    out = result.proc.stdout + result.proc.stderr
+    assert result.proc.returncode == 0, out
+    assert result.outputs["status"] == "ok"
+    sbom, report = scan_calls(result)
+    env_dir = result.project / ".pixi" / "envs" / "default"
+    manifest = result.project / "pyproject.toml"
+    syft_args = f"scan dir:{env_dir} -o syft-json={sbom}"
+    grype_args = f"sbom:{sbom} --fail-on high -o json --file {report}"
+    assert result.calls == [
+        f"pixi install --manifest-path {manifest} -e default",
+        f"pixi exec -s syft>=1.57 syft {syft_args}",
+        f"syft {syft_args}",
+        f"pixi exec -s grype>=0.122 grype {grype_args}",
+        f"grype {grype_args}",
+    ]
+
+
+def test_findings_exit_code_2_maps_to_findings(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_RC="2")
+    assert result.proc.returncode == 2
+    assert result.outputs["status"] == "findings"
+
+
+@pytest.mark.parametrize("rc", ["1", "100", "137"])
+def test_other_grype_exit_codes_are_crashed(tmp_path, rc):
+    result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_RC=rc)
+    assert result.proc.returncode == 1
+    assert result.outputs["status"] == "crashed"
+    assert "::error" in result.proc.stdout
+
+
+def test_install_failure_is_crashed_and_stops(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, FAKE_INSTALL_RC="1")
+    assert result.outputs["status"] == "crashed"
+    assert len(result.calls) == 1, result.calls
+
+
+def test_lock_schema_hint_is_printed(tmp_path):
+    result = run_audit(
+        tmp_path,
+        SCRIPT,
+        files={"pixi.lock": "version: 7\nenvironments: {}\n"},
+        FAKE_INSTALL_RC="1",
+        FAKE_INSTALL_OUT="Error: lock file version 7 is not supported",
+        PIXI_VER="v0.60.0",
+    )
+    assert result.outputs["status"] == "crashed"
+    assert (
+        "::error title=pixi lock schema unsupported::pixi.lock uses lock-file "
+        "schema v7, which the pinned pixi CLI (v0.60.0) cannot read."
+    ) in result.proc.stdout
+    assert "schema v7 requires pixi >= v0.68.0" in result.proc.stdout
+
+
+def test_missing_env_dir_is_crashed_and_names_detached_environments(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, env_dirs=())
+    assert result.outputs["status"] == "crashed"
+    assert "detached-environments" in result.proc.stdout
+    assert "'default'" in result.proc.stdout
+    assert len(result.calls) == 1, "syft must never run on a missing env"
+
+
+def test_empty_env_dir_is_crashed(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, env_dirs=(), empty_env_dirs=("default",))
+    assert result.outputs["status"] == "crashed"
+    assert len(result.calls) == 1
+
+
+def test_missing_manifest_is_crashed(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, manifest=None)
+    assert result.outputs["status"] == "crashed"
+    assert result.calls == []
+
+
+def test_pixi_toml_is_preferred_over_pyproject(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, files={"pixi.toml": ""})
+    assert result.calls[0].startswith(
+        f"pixi install --manifest-path {result.project / 'pixi.toml'} "
+    )
+
+
+def test_syft_failure_is_crashed_and_skips_grype(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, FAKE_SYFT_RC="1")
+    assert result.outputs["status"] == "crashed"
+    assert not any(c.startswith("grype ") for c in result.calls)
+
+
+def test_empty_sbom_is_crashed(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, FAKE_SYFT_EMPTY="1")
+    assert result.outputs["status"] == "crashed"
+    assert not any(c.startswith("grype ") for c in result.calls)
+
+
+def test_empty_grype_report_is_crashed(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, FAKE_GRYPE_EMPTY="1")
+    assert result.outputs["status"] == "crashed"
+
+
+def test_stale_sbom_is_removed_not_trusted(tmp_path):
+    result = run_audit(
+        tmp_path,
+        SCRIPT,
+        runner_files={"dependency-audit/sbom.syft.json": "stale"},
+        FAKE_SYFT_EMPTY="1",
+    )
+    assert result.outputs["status"] == "crashed"
+
+
+def test_stale_report_is_removed_not_trusted(tmp_path):
+    result = run_audit(
+        tmp_path,
+        SCRIPT,
+        runner_files={"dependency-audit/grype-results.json": '{"matches": []}'},
+        FAKE_GRYPE_EMPTY="1",
+    )
+    assert result.outputs["status"] == "crashed"
+
+
+def test_grype_config_passed_only_when_present(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    with_cfg = run_audit(tmp_path / "a", SCRIPT, files={".grype.yaml": "ignore: []\n"})
+    grype_line = next(c for c in with_cfg.calls if c.startswith("grype "))
+    assert grype_line.endswith(f"--config {with_cfg.project / '.grype.yaml'}")
+    without = run_audit(tmp_path / "b", SCRIPT)
+    assert "--config" not in " ".join(without.calls)
+
+
+def test_tool_version_specs_match_the_pyproject_audit_feature():
+    """The inline matchspecs must track pyproject.toml's audit feature (128-129)."""
+    deps = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "tool"
+    ]["pixi"]["feature"]["audit"]["dependencies"]
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert f'SYFT_SPEC = "syft{deps["syft"]}"' in text
+    assert f'GRYPE_SPEC = "grype{deps["grype"]}"' in text
+
+
+def test_threshold_reaches_grype(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, AUDIT_SEVERITY_THRESHOLD="critical")
+    assert any("--fail-on critical" in c for c in result.calls)
+
+
+def test_scan_env_selects_install_and_dir(tmp_path):
+    result = run_audit(tmp_path, SCRIPT, env_dirs=("prod",), AUDIT_SCAN_ENV="prod")
+    assert result.outputs["status"] == "ok"
+    assert result.calls[0].endswith(" -e prod")
+    assert f"dir:{result.project / '.pixi' / 'envs' / 'prod'}" in result.calls[1]

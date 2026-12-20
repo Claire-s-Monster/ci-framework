@@ -88,7 +88,11 @@ def test_pyproject_project_runs_dep_audit(tmp_path):
 
 def test_dep_audit_gate_and_output_wired():
     jobs = _wf()["jobs"]
-    assert "python_deps" in jobs["detect-changes"]["outputs"]
+    assert (
+        jobs["detect-changes"]["outputs"]["python_deps"]
+        == "${{ steps.detect.outputs.python_deps }}"
+    )
+    assert _detect_step()["id"] == "detect"
     assert (
         jobs["python-dep-audit"]["if"]
         == "needs.detect-changes.outputs.python_deps == 'true'"

@@ -1210,6 +1210,34 @@ def test_file_listing_exemption_rejects_write_requests(run: str):
     assert bare_github_token_steps([step]) == ["None"]
 
 
+CALLER = REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml"
+
+
+def caller_secrets() -> dict:
+    doc = yaml.safe_load(CALLER.read_text(encoding="utf-8"))
+    jobs = doc["jobs"]
+    assert len(jobs) == 1, "expected exactly one caller job"
+    secrets = next(iter(jobs.values())).get("secrets")
+    assert isinstance(secrets, dict), "caller must pass explicit secrets, not inherit"
+    return secrets
+
+
+def test_caller_passes_app_secrets_explicitly():
+    assert caller_secrets() == {
+        "APP_CLIENT_ID": "${{ secrets.APP_CLIENT_ID }}",
+        "APP_PRIVATE_KEY": "${{ secrets.APP_PRIVATE_KEY }}",
+    }
+
+
+def test_caller_passes_every_required_reusable_secret():
+    declared = on_block(load())["workflow_call"]["secrets"]
+    assert declared, "reusable declares no secrets"
+    required = {n for n, spec in declared.items() if spec.get("required")}
+    passed = caller_secrets()
+    assert required <= set(passed)
+    assert set(passed) <= set(declared), "caller passes an undeclared secret"
+
+
 def test_fetch_metadata_is_sha_pinned():
     meta = next(s for s in steps() if s.get("id") == "metadata")
     assert re.fullmatch(r"dependabot/fetch-metadata@[0-9a-f]{40}", meta["uses"])

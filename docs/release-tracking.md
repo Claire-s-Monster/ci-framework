@@ -76,9 +76,14 @@ jobs:
       - id: pr
         env:
           GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.ref_name }}
         run: |
-          number=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" |
-            jq -r '[.[] | select(.merged_at != null and .base.ref == "development")] | first | .number // empty')
+          # Two statements, not a pipeline: the default shell has no pipefail,
+          # so a failed `gh api` piped into jq would yield an empty number.
+          pulls=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls")
+          number=$(jq -r --arg base "${BASE}" \
+            '[.[] | select(.merged_at != null and .base.ref == $base)] | first | .number // empty' \
+            <<<"${pulls}")
           echo "number=${number}" >> "${GITHUB_OUTPUT}"
 
   fixed:

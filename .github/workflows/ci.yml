@@ -23,6 +23,7 @@ jobs:
   lint-and-format:
     name: "🧹 Lint & Format"
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: "Set up Pixi"
@@ -39,6 +40,13 @@ jobs:
         run: |
           echo "Running comprehensive lint checks..."
           pixi run -e quality lint-full
+      - name: "Run Run-Block Size Guard"
+        run: |
+          # Must stay BEFORE actionlint (#566): an oversize bash run block
+          # deadlocks actionlint (rhysd/actionlint #712), so the guard fails
+          # fast with a pointer to the offending block instead of the lint
+          # job hanging until its timeout.
+          pixi run -e quality pytest framework/tests/workflows/test_run_block_size.py -v --no-cov
       - name: "Run Action Lint"
         run: |
           # Lint ALL workflows (no hand-maintained file list): a prior

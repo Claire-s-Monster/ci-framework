@@ -313,6 +313,14 @@ on:
         required: false
         type: boolean
         default: false
+      postgres-image:
+        description: >-
+          Image for the enable-postgres service container. Empty uses
+          public.ecr.aws/docker/library/postgres:16, a mirror that avoids
+          anonymous Docker Hub rate limits (#553).
+        required: false
+        type: string
+        default: 'public.ecr.aws/docker/library/postgres:16'
     secrets:
       CODECOV_TOKEN:
         description: "Token for uploading coverage reports to Codecov"
@@ -369,6 +377,7 @@ jobs:
       performance: ${{ steps.changes.outputs.performance }}
       security: ${{ steps.changes.outputs.security }}
       python: ${{ steps.detect.outputs.python }}
+      python_deps: ${{ steps.detect.outputs.python_deps }}
       rust: ${{ steps.detect.outputs.rust }}
       c_cpp: ${{ steps.detect.outputs.c_cpp }}
       cython: ${{ steps.detect.outputs.cython }}
@@ -411,6 +420,14 @@ jobs:
             echo "python=true" >> "$GITHUB_OUTPUT"
           else
             echo "python=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Python deps (#574): also true for pixi-only projects (pixi.toml),
+          # which the syft+grype audit supports without pyproject.toml/setup.py.
+          if [ -f pyproject.toml ] || [ -f setup.py ] || [ -f pixi.toml ]; then
+            echo "python_deps=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "python_deps=false" >> "$GITHUB_OUTPUT"
           fi
 
           # Rust: Cargo.toml
@@ -1169,7 +1186,7 @@ jobs:
     permissions:
       contents: read
     needs: detect-changes
-    if: needs.detect-changes.outputs.python == 'true'
+    if: needs.detect-changes.outputs.python_deps == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -2068,7 +2085,9 @@ jobs:
        needs.detect-changes.outputs.tests == 'true')
     services:
       postgres:
-        image: postgres:16
+        # Empty input (callers pass '' explicitly) falls back to the ECR mirror
+        # (#553): anonymous Docker Hub pulls hit 429 rate limits.
+        image: ${{ inputs.postgres-image || 'public.ecr.aws/docker/library/postgres:16' }}
         env:
           POSTGRES_USER: ci
           POSTGRES_PASSWORD: ci
@@ -2308,6 +2327,7 @@ jobs:
           DETECT_CHANGES_RESULT: ${{ needs.detect-changes.result }}
           HYGIENE_EXPECTED: ${{ inputs.enable-hygiene-check }}
           PYTHON_EXPECTED: ${{ needs.detect-changes.outputs.python == 'true' }}
+          PYTHON_DEP_AUDIT_EXPECTED: ${{ needs.detect-changes.outputs.python_deps == 'true' }}
           RUST_EXPECTED: ${{ needs.detect-changes.outputs.rust == 'true' }}
           C_CPP_EXPECTED: ${{ needs.detect-changes.outputs.c_cpp == 'true' }}
           CYTHON_EXPECTED: ${{ needs.detect-changes.outputs.cython == 'true' }}
@@ -2422,7 +2442,7 @@ jobs:
           check "C/C++ Lint" "$CPP_LINT_RESULT" "$C_CPP_EXPECTED"
           check "Cython Lint" "$CYTHON_LINT_RESULT" "$CYTHON_EXPECTED"
           check "JS/TS Lint" "$JS_LINT_RESULT" "$JS_TS_EXPECTED"
-          check "Python Dep Audit" "$PYTHON_DEP_AUDIT_RESULT" "$PYTHON_EXPECTED"
+          check "Python Dep Audit" "$PYTHON_DEP_AUDIT_RESULT" "$PYTHON_DEP_AUDIT_EXPECTED"
           check "Rust Dep Audit" "$RUST_DEP_AUDIT_RESULT" "$RUST_EXPECTED"
           check "Rust Deny" "$RUST_DENY_RESULT" "$RUST_EXPECTED"
           check "JS/TS Dep Audit" "$JS_DEP_AUDIT_RESULT" "$JS_TS_EXPECTED"

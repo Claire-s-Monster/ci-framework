@@ -138,8 +138,23 @@ def test_intentional_skip_passes(tmp_path):
         PYTHON_QUALITY_RESULT="skipped",
         PYTHON_DEP_AUDIT_RESULT="skipped",
         PYTHON_EXPECTED="false",
+        PYTHON_DEP_AUDIT_EXPECTED="false",
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_dep_audit_expected_but_skipped_fails(tmp_path):
+    proc = _run(
+        tmp_path,
+        PYTHON_QUALITY_RESULT="skipped",
+        PYTHON_DEP_AUDIT_RESULT="skipped",
+        PYTHON_EXPECTED="false",
+        PYTHON_DEP_AUDIT_EXPECTED="true",
+    )
+    assert proc.returncode != 0
+    assert "Python Dep Audit was skipped but was expected to run" in (
+        proc.stdout + proc.stderr
+    )
 
 
 def test_skip_behind_failed_dependency_fails(tmp_path):

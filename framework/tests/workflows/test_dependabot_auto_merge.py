@@ -1213,13 +1213,25 @@ def test_file_listing_exemption_rejects_write_requests(run: str):
 CALLER = REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml"
 
 
-def caller_secrets() -> dict:
+CALLER_USES = "./.github/workflows/reusable-dependabot-auto-merge.yml"
+
+
+def caller_job() -> dict:
     doc = yaml.safe_load(CALLER.read_text(encoding="utf-8"))
     jobs = doc["jobs"]
     assert len(jobs) == 1, "expected exactly one caller job"
-    secrets = next(iter(jobs.values())).get("secrets")
+    return next(iter(jobs.values()))
+
+
+def caller_secrets() -> dict:
+    secrets = caller_job().get("secrets")
     assert isinstance(secrets, dict), "caller must pass explicit secrets, not inherit"
     return secrets
+
+
+def test_caller_job_uses_the_auto_merge_reusable():
+    assert caller_job()["uses"] == CALLER_USES
+    assert (REPO_ROOT / CALLER_USES).resolve() == WORKFLOW.resolve()
 
 
 def test_caller_passes_app_secrets_explicitly():
@@ -1229,13 +1241,24 @@ def test_caller_passes_app_secrets_explicitly():
     }
 
 
-def test_caller_passes_every_required_reusable_secret():
-    declared = on_block(load())["workflow_call"]["secrets"]
+def assert_secrets_match(declared: dict, passed: dict) -> None:
+    """Declared secrets (required or not) and passed secrets must be the same set."""
     assert declared, "reusable declares no secrets"
-    required = {n for n, spec in declared.items() if spec.get("required")}
-    passed = caller_secrets()
-    assert required <= set(passed)
-    assert set(passed) <= set(declared), "caller passes an undeclared secret"
+    assert set(passed) == set(declared), (sorted(passed), sorted(declared))
+
+
+def test_caller_passes_exactly_the_reusable_declared_secrets():
+    assert_secrets_match(on_block(load())["workflow_call"]["secrets"], caller_secrets())
+
+
+def test_secret_set_check_rejects_missing_extra_and_empty():
+    declared = {"A": {"required": False}, "B": {"required": False}}
+    assert_secrets_match(declared, {"A": "x", "B": "y"})
+    for passed in ({"A": "x"}, {"A": "x", "B": "y", "C": "z"}, {}):
+        with pytest.raises(AssertionError):
+            assert_secrets_match(declared, passed)
+    with pytest.raises(AssertionError, match="declares no secrets"):
+        assert_secrets_match({}, {})
 
 
 def test_fetch_metadata_is_sha_pinned():

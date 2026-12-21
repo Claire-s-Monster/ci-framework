@@ -1799,7 +1799,7 @@ jobs:
         continue-on-error: true
       - name: Upload SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3  # v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
         with:
           sarif_file: semgrep.sarif
           category: semgrep
@@ -1838,7 +1838,7 @@ jobs:
         with:
           token: ${{ secrets.CI_BOT_TOKEN }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3  # v4
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
         with:
           languages: ${{ matrix.language }}
           # c-cpp uses build-mode: none so a repo with no C/C++ build system
@@ -1850,8 +1850,8 @@ jobs:
           config-file: ${{ inputs.codeql-config-file }}
           packs: ${{ inputs.codeql-packs }}
       - if: matrix.language != 'c-cpp'
-        uses: github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3  # v4
-      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3  # v4
+        uses: github/codeql-action/autobuild@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
         with:
           upload: false
           # Outside the checkout on purpose: a PR must not be able to commit a
@@ -1859,7 +1859,7 @@ jobs:
           output: ${{ runner.temp }}/codeql-results
           category: codeql-${{ matrix.language }}
       - name: Upload CodeQL SARIF
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3  # v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
         with:
           # A directory, not a file: analyze names its SARIF after the CodeQL
           # language (cpp.sarif, javascript.sarif), not the matrix alias
@@ -1949,7 +1949,7 @@ jobs:
           results_format: sarif
           publish_results: true
       - name: Upload Scorecard SARIF
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3  # v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
         with:
           sarif_file: scorecard.sarif
           category: scorecard

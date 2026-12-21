@@ -192,6 +192,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       python: ${{ steps.detect.outputs.python }}
+      python_deps: ${{ steps.detect.outputs.python_deps }}
       rust: ${{ steps.detect.outputs.rust }}
       c_cpp: ${{ steps.detect.outputs.c_cpp }}
       cython: ${{ steps.detect.outputs.cython }}
@@ -215,6 +216,12 @@ jobs:
                 echo "${lang}=false" >> "$GITHUB_OUTPUT"
               fi
             done
+            # Forced languages: the dependency audit follows the python flag
+            if grep -q "^python=true$" "$GITHUB_OUTPUT"; then
+              echo "python_deps=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "python_deps=false" >> "$GITHUB_OUTPUT"
+            fi
             exit 0
           fi
 
@@ -223,6 +230,13 @@ jobs:
             echo "python=true" >> "$GITHUB_OUTPUT"
           else
             echo "python=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Python dependency audit: also covers pixi-only projects (#577)
+          if [ -f pyproject.toml ] || [ -f setup.py ] || [ -f pixi.toml ]; then
+            echo "python_deps=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "python_deps=false" >> "$GITHUB_OUTPUT"
           fi
 
           # Rust: Cargo.toml
@@ -276,7 +290,7 @@ jobs:
     permissions:
       contents: read
     needs: detect-languages
-    if: needs.detect-languages.outputs.python == 'true'
+    if: needs.detect-languages.outputs.python_deps == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7

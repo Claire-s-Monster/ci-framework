@@ -17,3 +17,7 @@ jobs:
       contents: write
       pull-requests: write
     uses: ./.github/workflows/reusable-dependabot-auto-merge.yml
+    # Dependabot-triggered runs read secrets.* from the Dependabot secrets store.
+    secrets:
+      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

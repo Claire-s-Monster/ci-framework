@@ -179,9 +179,10 @@ def test_dependabot_auto_merge_template_shape():
         "include-major": False,
     }
     text = AUTO_MERGE_TEMPLATE.read_text()
-    assert re.search(r"^\s*#\s+APP_CLIENT_ID:", text, re.MULTILINE)
-    assert re.search(r"^\s*#\s+APP_PRIVATE_KEY:", text, re.MULTILINE)
-    assert "secrets" not in job
+    assert job["secrets"] == {
+        "APP_CLIENT_ID": "${{ secrets.APP_CLIENT_ID }}",
+        "APP_PRIVATE_KEY": "${{ secrets.APP_PRIVATE_KEY }}",
+    }
     marked = [
         line
         for line in text.splitlines()

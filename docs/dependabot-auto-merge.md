@@ -10,7 +10,10 @@ Copy a template to `.github/workflows/dependabot-auto-merge.yml`. There are two
 modes.
 
 **`github.token` mode**: `templates/github/workflows/dependabot-auto-merge-template.yml`.
-The job needs write permissions:
+The job needs write permissions. The template passes `APP_CLIENT_ID` and
+`APP_PRIVATE_KEY` from the Dependabot secrets store; when they are set, the App
+token is used (workflow-file PRs auto-merge too), and when they are absent it
+falls back to `github.token`:
 
 ```yaml
 name: Dependabot Auto-Merge
@@ -23,6 +26,9 @@ jobs:
       contents: write
       pull-requests: write
     uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-dependabot-auto-merge.yml@vX.Y.Z
+    secrets:
+      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 ```
 
 **App mode**: `templates/github/workflows/dependabot-auto-merge-app-template.yml`.

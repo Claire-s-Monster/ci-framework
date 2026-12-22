@@ -3,8 +3,11 @@
 # manual unless include-major is true. Requires the repository setting
 # "Allow auto-merge" and required status checks on the base branch. See
 # docs/dependabot-auto-merge.md.
-# This is the github.token-mode caller, so the job needs write permissions. To
-# use a GitHub App token with read-only job permissions, use
+# APP_CLIENT_ID and APP_PRIVATE_KEY come from the repository's or organization's
+# Dependabot secrets store (not Actions secrets). When present, the GitHub App
+# token is used and PRs that edit workflow files auto-merge too. When absent, the
+# workflow falls back to github.token, so the job needs write permissions. To
+# require the App token with read-only job permissions, use
 # dependabot-auto-merge-app-template.yml instead.
 
 name: Dependabot Auto-Merge
@@ -26,6 +29,6 @@ jobs:
       merge-method: squash  # merge | squash | rebase
       approve: true  # false if approving PRs with github.token is not allowed
       include-major: false  # true also auto-merges semver-major updates
-    # secrets:  # optional GitHub App token; store these as Dependabot secrets
-    #   APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
-    #   APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+    secrets:
+      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

@@ -597,6 +597,16 @@ def test_app_template_requires_app_token_and_token_template_does_not():
     assert "require-app-token" not in template_with(TOKEN_TEMPLATE)
 
 
+def test_token_template_passes_app_secrets_explicitly():
+    doc = yaml.safe_load(TOKEN_TEMPLATE.read_text(encoding="utf-8"))
+    job_def = next(iter(doc["jobs"].values()))
+    assert job_def["secrets"] == {
+        "APP_CLIENT_ID": "${{ secrets.APP_CLIENT_ID }}",
+        "APP_PRIVATE_KEY": "${{ secrets.APP_PRIVATE_KEY }}",
+    }
+    assert job_def.get("with", {}).get("require-app-token") is not True
+
+
 def test_metadata_uses_github_token_not_app_token():
     meta = next(s for s in steps() if s.get("id") == "metadata")
     assert meta["with"]["github-token"] == "${{ github.token }}"

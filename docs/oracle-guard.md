@@ -394,8 +394,11 @@ Once the approver App's checks are pinned as required in the ruleset (section
 4), the approver tooling must post **both** checks (every name in
 `required-check-names`, by default `oracle-audit` and `cross-model-review`) on
 **every** PR to the protected branch, not only on oracle-changing ones.
-Ruleset required status checks apply to every PR targeting the branch, and as
-far as we know they can't be scoped by path (unverified). A PR that touches no
+Ruleset required status checks apply to every PR targeting the branch. GitHub's
+ruleset documentation offers no path or file-pattern condition for them (file
+patterns exist only for the required-reviewers and restrict-file-paths rules; see
+[Available rules for rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)).
+A PR that touches no
 oracle path, such as a Dependabot bump, would otherwise block forever on a
 pinned check nobody posts. The guard itself ends green on such a PR (see "What
 the workflow checks", step 5), but that doesn't satisfy the pinned approver
@@ -410,8 +413,9 @@ the approver App, on every PR that does change the oracle.
 
 What the guard reads from a check-run is only `name`, `app.id`, `head_sha` and
 `conclusion`. It does not read `output` or `details_url`, so the summary is for
-humans only. Per name, the latest run (highest id) must be `success`: a later
-non-success run with the same name overrides an earlier success. Any push
+humans only. Per name, the latest run (highest id) must be `success`
+(`sort_by(.id) | last` in `.github/workflows/reusable-oracle-guard.yml`): a
+later non-success run with the same name overrides an earlier success. Any push
 changes the head SHA, so both checks must be posted again at the new head.
 
 #### Who posts the checks

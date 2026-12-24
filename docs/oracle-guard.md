@@ -385,7 +385,55 @@ cross-model reviewer. Their check-runs are the approval record.
   and reviewer tooling holds it. Anyone who can read the key can post approval
   check-runs.
 - The guard does not re-trigger when the App posts its check-runs. If the guard
-  ran first, re-run its failed job once both check-runs are `success`.
+  ran first, re-run its failed job once both check-runs are `success`. See
+  "Re-running the guard after the checks land" below.
+
+#### Coverage: post both checks on every PR
+
+Once the approver App's checks are pinned as required in the ruleset (section
+4), the approver tooling must post **both** checks (every name in
+`required-check-names`, by default `oracle-audit` and `cross-model-review`) on
+**every** PR to the protected branch, not only on oracle-changing ones.
+Ruleset required status checks apply to every PR targeting the branch, and as
+far as we know they can't be scoped by path (unverified). A PR that touches no
+oracle path, such as a Dependabot bump, would otherwise block forever on a
+pinned check nobody posts. The guard itself ends green on such a PR (see "What
+the workflow checks", step 5), but that doesn't satisfy the pinned approver
+checks.
+
+Suggested convention for a PR that changes no oracle path: decide that from the
+trusted base (the same scope the guard computes, never from the PR's own
+workflow files), and post each check with conclusion `success` and the summary
+`not applicable: no oracle paths changed`. This is mechanical and can't approve
+an oracle change: the pins above still require the real approver checks, from
+the approver App, on every PR that does change the oracle.
+
+What the guard reads from a check-run is only `name`, `app.id`, `head_sha` and
+`conclusion`. It does not read `output` or `details_url`, so the summary is for
+humans only. Per name, the latest run (highest id) must be `success`: a later
+non-success run with the same name overrides an earlier success. Any push
+changes the head SHA, so both checks must be posted again at the new head.
+
+#### Who posts the checks
+
+The standard doesn't say whether the poster is a person or automation. Either
+way, the implementing agent that wrote the change must not be able to post a
+`success` on its own. For example, gate the poster on the code owner's
+`APPROVED` review at the current head SHA, and have it hold the approver key
+outside anything the implementer can run (see the hard requirement above).
+
+#### Re-running the guard after the checks land
+
+The guard doesn't re-run when the checks are posted, so the run that finished
+before them stays failed. Whoever operates the approver tooling (or the repo
+owner, by hand) re-runs the failed `oracle-guard / Oracle Guard` job after both
+checks are `success` at the head SHA, from the PR's Checks tab, `gh run rerun
+<run-id> --failed`, or `POST /repos/{o}/{r}/actions/runs/{run_id}/rerun-failed-jobs`.
+That needs the **Actions: write** permission (repository write access for a
+person, or Actions: write on a token or App). The approver App as specified
+here has no Actions permission, so it can't do this itself: grant it
+deliberately or leave the re-run to a person. Don't give the guard App write
+access for this.
 
 #### Approver obligations
 
@@ -500,7 +548,10 @@ contain:
   sole-code-owner author merge with zero approvals (#540).
 - **Require status checks to pass**, listing `oracle-audit` and
   `cross-model-review` with the source set to the approver App (not "any
-  source"), plus the caller stub's check if you use it.
+  source"), plus the caller stub's check if you use it. These pins apply to
+  every PR to the branch, so the approver must post both checks on every PR
+  (see "Coverage: post both checks on every PR"). Until approver tooling
+  exists, see section 6.
 - **Bypass list: empty.** No roles, teams, apps or deploy keys. A bypass actor
   turns every rule above into a suggestion. The repository owner attests this
   (see "Owner obligations"); neither the guard nor the approver can see the
@@ -526,6 +577,42 @@ Every file that configures the gate is owned by the oracle owners:
 Also add any scripts or config that produce oracle rows or steer the guard
 (T1 lesson 3). You can validate the syntax with
 `GET /repos/{owner}/{repo}/codeowners/errors`.
+
+### 6. Rollout order and staging before a poster exists
+
+**Rollout order.** A caller stub added in a PR can't run on that PR:
+`pull_request_target` takes the workflow from the base branch, which doesn't
+have it yet. So:
+
+1. Merge the caller stub (with its CODEOWNERS lines and, for a public repo, the
+   Actions event policy) first.
+2. Open a follow-up PR and check the recorded check context string. For the
+   stub it is `oracle-guard / Oracle Guard`; copy it from the PR's checks, not
+   from memory.
+3. Only then add it as a required status check in the ruleset.
+
+Making it required before it has ever run leaves every PR pending forever.
+
+**Staging before a poster exists.** Between wiring the guard and having
+approver tooling that posts `oracle-audit` and `cross-model-review`, require
+only `oracle-guard / Oracle Guard`. Don't pin the approver checks yet, because
+every PR would then block on checks nobody posts. In this stage oracle changes
+stay frozen: the guard fails closed on any PR that changes the oracle, because
+the branch-rules step finds no required check pinned to `approver-app-id`. That
+is intended.
+
+For a rare oracle PR during staging, the owner can open a manual pin window:
+
+1. The owner adds the pinned approver checks to the ruleset.
+2. The owner's tooling runs the approver obligations and posts both checks at
+   the head SHA.
+3. Re-run the guard (see "Re-running the guard after the checks land").
+4. Merge.
+5. Remove the pin.
+
+While the pin is in place, every other PR to the branch needs both checks too
+(see "Coverage"), so keep the window short. Once a poster covers every PR, keep
+the pin permanently.
 
 ## The rules-API check (fail closed)
 

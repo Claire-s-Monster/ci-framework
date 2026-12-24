@@ -411,6 +411,15 @@ workflow files), and post each check with conclusion `success` and the summary
 an oracle change: the pins above still require the real approver checks, from
 the approver App, on every PR that does change the oracle.
 
+A `not applicable` success is only valid for the scope it was computed against.
+The guard doesn't read the summary: it accepts any `success` at the candidate
+head SHA. If the base branch moves, or the merge candidate otherwise changes so
+that it now includes oracle paths, while the PR head SHA stays the same, an
+earlier `not applicable` success would still satisfy the guard. The poster must
+recompute the scope against the current base whenever the base changes, and for
+a PR that now touches the oracle must post a non-success check (a later run
+with the same name overrides the earlier success) until a real audit passes.
+
 What the guard reads from a check-run is only `name`, `app.id`, `head_sha` and
 `conclusion`. It does not read `output` or `details_url`, so the summary is for
 humans only. Per name, the latest run (highest id) must be `success`
@@ -589,11 +598,21 @@ Also add any scripts or config that produce oracle rows or steer the guard
 have it yet. So:
 
 1. Merge the caller stub (with its CODEOWNERS lines and, for a public repo, the
-   Actions event policy) first.
+   Actions event policy) first. GitHub evaluates required code-owner review
+   against the CODEOWNERS file on the **base** branch, so the new ownership
+   lines in this bootstrap PR do not protect it. Have a trusted human (the
+   repository owner or an existing code owner) review and approve this PR, and
+   don't rely on the ruleset's code-owner rule to do it. Merging an unreviewed
+   `pull_request_target` stub lets whoever wrote it run with access to Actions
+   secrets on later PRs.
 2. Open a follow-up PR and check the recorded check context string. For the
    stub it is `oracle-guard / Oracle Guard`; copy it from the PR's checks, not
    from memory.
 3. Only then add it as a required status check in the ruleset.
+
+Until step 3 is done the guard can fail without blocking a merge. Keep oracle
+changes frozen from the moment the stub merges until the ruleset requires its
+check, or an oracle change merged in that interval lands unguarded.
 
 Making it required before it has ever run leaves every PR pending forever.
 

@@ -25,13 +25,34 @@ development branch:
 - Adds `fixed-in-development`, posts a comment carrying a hidden marker with
   the merge sha, and closes the issue as completed. Re-runs do not post a
   second comment.
+- Re-runs are no-ops: once the merge sha's marker is on the issue and it
+  carries either label, the issue is left alone. A re-run never strips a
+  `released` label applied since, and never re-closes an issue someone
+  reopened. A marker with neither label (a run that died mid-way) gets its
+  labels re-applied.
 
 **Released mode** (`tag` input set), run after a release is created:
 
 - Looks at closed issues labelled `fixed-in-development`.
 - If every marker sha is contained in the tag (GitHub compare status `ahead`
-  or `identical`), comments with a link to the release, adds `released` and
-  removes `fixed-in-development`. Otherwise the issue is left untouched.
+  or `identical`), adds `released`, removes `fixed-in-development` and
+  comments with a link to the release. Otherwise the issue is left untouched.
+
+### Concurrent fixed and released runs
+
+A fixed-mode run can post a new marker on an issue while a released-mode run
+is processing it (#559). Released mode re-reads the issue's markers right
+before it writes labels (changed: the issue is skipped with a notice) and
+again right after (changed: the swap is rolled back to `fixed-in-development`).
+The release comment is posted only once the swap has held. Fixed mode posts
+its marker before writing labels, so whichever way the two runs interleave,
+an issue with a newer, unreleased fix ends labelled `fixed-in-development`.
+A skipped issue is picked up by the next released-mode run for that tag
+(`workflow_dispatch` with `tag`).
+
+There is deliberately no repository-wide `concurrency` group: GitHub keeps one
+pending run per group and cancels the pending one when another is queued, so
+a shared group would silently drop fixed or released runs.
 
 ## How this repo wires it
 

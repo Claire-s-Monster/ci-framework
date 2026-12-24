@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,9 @@ class FakeGitHub:
         self.labels: set[str] = set()
         self.compare: dict[str, str] = {}
         self.calls: list[tuple[str, str, Any]] = []
+        # Called with (method, path) before each request: lets a test land a
+        # concurrent run's writes mid-run (#559).
+        self.on_request: Callable[[str, str], None] | None = None
 
     def add_issue(self, num: int, state: str = "open", labels=(), **extra) -> None:
         self.issues[num] = {
@@ -71,6 +75,8 @@ class FakeGitHub:
 
     def request(self, method: str, path: str, body: Any = None) -> Any:
         self.calls.append((method, path, body))
+        if self.on_request is not None:
+            self.on_request(method, path)
         parts = path.strip("/").split("/")
         if method == "POST" and path == "/labels":
             if body["name"] in self.labels:
@@ -296,6 +302,50 @@ def test_fixed_without_refs_creates_no_label():
     assert gh.labels == set()
 
 
+def _issue_writes(gh: FakeGitHub, num: int) -> list[tuple[str, str, Any]]:
+    return [c for c in gh.writes() if c[1].startswith(f"/issues/{num}")]
+
+
+def test_fixed_rerun_does_not_undo_a_release():
+    # The sha's marker is there and released mode has since relabelled the
+    # issue: re-running fixed mode for the same merge must not revert it (#559).
+    gh = FakeGitHub()
+    gh.add_issue(10, state="closed", labels=[RELEASED])
+    gh.comments[10] = [_marker_comment(SHA)]
+    _fixed(gh, _event("Closes #10"))
+    assert gh.label_names(10) == [RELEASED]
+    assert _issue_writes(gh, 10) == []
+
+
+def test_fixed_rerun_leaves_a_reopened_issue_open():
+    gh = FakeGitHub()
+    gh.add_issue(10, state="open", labels=[FIXED])
+    gh.comments[10] = [_marker_comment(SHA)]
+    _fixed(gh, _event("Closes #10"))
+    assert gh.issues[10]["state"] == "open"
+    assert _issue_writes(gh, 10) == []
+
+
+def test_fixed_reapplies_labels_when_marker_has_no_label():
+    # A run that died after posting the marker is finished by the next one.
+    gh = FakeGitHub()
+    gh.add_issue(10)
+    gh.comments[10] = [_marker_comment(SHA)]
+    _fixed(gh, _event("Closes #10"))
+    assert gh.label_names(10) == [FIXED]
+    assert gh.issues[10]["state"] == "closed"
+    assert len(gh.comments[10]) == 1
+
+
+def test_fixed_new_fix_supersedes_an_earlier_release():
+    gh = FakeGitHub()
+    gh.add_issue(10, state="closed", labels=[RELEASED])
+    gh.comments[10] = [_marker_comment(SHA2)]
+    _fixed(gh, _event("Closes #10"))
+    assert gh.label_names(10) == [FIXED]
+    assert rt.marker_shas(gh.comments[10]) == {SHA, SHA2}
+
+
 # --- run_released -----------------------------------------------------------
 
 
@@ -336,6 +386,51 @@ def test_released_without_marker_warns_and_leaves_issue(capsys):
     _released(gh)
     assert "::warning" in capsys.readouterr().out
     assert gh.label_names(10) == [FIXED]
+
+
+def _land_fix_on(gh: FakeGitHub, method: str, prefix: str) -> None:
+    """On the first matching request, a fixed-mode run posts a new marker."""
+
+    def hook(m: str, path: str) -> None:
+        if m == method and path.startswith(prefix) and gh.on_request is hook:
+            gh.on_request = None
+            gh.comments[10].append(_marker_comment(SHA2, pr=51))
+
+    gh.on_request = hook
+
+
+def test_released_skips_when_a_fix_lands_during_the_compare():
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.compare[SHA] = "ahead"
+    _land_fix_on(gh, "GET", "/compare/")
+    _released(gh)
+    assert gh.label_names(10) == [FIXED]
+    assert not [c for c in _issue_writes(gh, 10) if c[1].endswith("/labels")]
+    assert not any("Released in" in (c["body"] or "") for c in gh.comments[10])
+
+
+def test_released_rolls_back_when_a_fix_lands_during_relabelling():
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.compare[SHA] = "ahead"
+    _land_fix_on(gh, "DELETE", f"/issues/10/labels/{FIXED}")
+    _released(gh)
+    assert gh.label_names(10) == [FIXED]
+    assert not any("Released in" in (c["body"] or "") for c in gh.comments[10])
+
+
+def test_released_comment_follows_the_label_swap():
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.compare[SHA] = "ahead"
+    _released(gh)
+    paths = [c[1] for c in _issue_writes(gh, 10)]
+    assert paths == [
+        "/issues/10/labels",
+        f"/issues/10/labels/{FIXED}",
+        "/issues/10/comments",
+    ]
 
 
 def test_released_url_quotes_the_tag():

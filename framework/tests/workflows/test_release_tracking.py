@@ -13,6 +13,10 @@ push-triggered caller free of any checkout and of pull_request_target.
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
+import shutil
+import subprocess
 import urllib.error
 import urllib.parse
 from pathlib import Path
@@ -458,6 +462,142 @@ def test_caller_resolves_pr_and_passes_it_to_fixed_mode():
     assert fixed["needs"] == "resolve"
     assert fixed["with"]["pr-number"] == "${{ needs.resolve.outputs.pr-number }}"
     assert "pr-number != ''" in fixed["if"]
+
+
+# --- resolver step, executed (#562) ----------------------------------------
+#
+# The resolve step's bash is run for real under `bash -e` (the runner's default
+# shell) with a stub `gh` on PATH, so a logic break that keeps the asserted
+# substrings above (jq precedence, an inverted base test) still fails here.
+
+GH_STUB = """#!/usr/bin/env bash
+# Stub gh: replays canned responses in call order; the last one repeats.
+n=$(( $(cat "${STUB_DIR}/count") + 1 ))
+printf '%s\\n' "${n}" > "${STUB_DIR}/count"
+printf '%s\\n' "$*" >> "${STUB_DIR}/args"
+total=$(cat "${STUB_DIR}/total")
+if [ "${n}" -gt "${total}" ]; then n="${total}"; fi
+cat "${STUB_DIR}/${n}.out"
+exit "$(cat "${STUB_DIR}/${n}.code")"
+"""
+
+needs_bash_and_jq = pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None,
+    reason="the resolver harness needs bash and jq on PATH",
+)
+
+
+def _resolver_run() -> str:
+    resolve = _caller()["jobs"]["resolve"]
+    return next(s for s in resolve["steps"] if s.get("id") == "pr")["run"]
+
+
+def _pull(number: int, base: str = "development", merged: bool = True) -> dict:
+    merged_at = "2026-12-01T00:00:00Z" if merged else None
+    return {"number": number, "merged_at": merged_at, "base": {"ref": base}}
+
+
+def _run_resolver(
+    tmp_path: Path, responses: list[tuple[int, Any]], script: str | None = None
+) -> tuple[subprocess.CompletedProcess[str], str, list[str]]:
+    """Run the resolver under `bash -e` against a stub `gh`.
+
+    ``responses`` holds one (exit code, JSON payload or raw text) per gh call;
+    the last repeats. Returns the process, the GITHUB_OUTPUT text and the
+    argument line of every gh call.
+    """
+    stub, bindir = tmp_path / "stub", tmp_path / "bin"
+    stub.mkdir(parents=True)
+    bindir.mkdir()
+    for i, (code, payload) in enumerate(responses, 1):
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        (stub / f"{i}.out").write_text(f"{text}\n")
+        (stub / f"{i}.code").write_text(f"{code}\n")
+    (stub / "total").write_text(f"{len(responses)}\n")
+    (stub / "count").write_text("0\n")
+    gh = bindir / "gh"
+    gh.write_text(GH_STUB)
+    gh.chmod(0o755)
+    step = tmp_path / "resolve.sh"
+    step.write_text(_resolver_run() if script is None else script)
+    output = tmp_path / "github_output"
+    output.write_text("")
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "STUB_DIR": str(stub),
+        "GITHUB_OUTPUT": str(output),
+        "REPO": REPO,
+        "SHA": SHA,
+        "BASE": "development",
+        "RESOLVE_DELAY": "0",
+    }
+    proc = subprocess.run(
+        ["bash", "-e", str(step)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    args = stub / "args"
+    calls = args.read_text().splitlines() if args.exists() else []
+    return proc, output.read_text(), calls
+
+
+@needs_bash_and_jq
+@pytest.mark.parametrize(
+    ("pulls", "expected"),
+    [
+        pytest.param([_pull(7)], "7", id="merged-to-development"),
+        pytest.param(
+            [_pull(8, base="main"), _pull(9, merged=False), _pull(7)],
+            "7",
+            id="development-pr-among-others",
+        ),
+        pytest.param([_pull(7), _pull(6)], "7", id="first-of-several"),
+        pytest.param([_pull(8, base="main")], "", id="merged-to-other-base"),
+        pytest.param([_pull(9, merged=False)], "", id="unmerged"),
+        pytest.param([], "", id="empty"),
+    ],
+)
+def test_resolver_emits_the_merged_development_pr(tmp_path, pulls, expected):
+    proc, output, calls = _run_resolver(tmp_path, [(0, pulls)])
+    assert proc.returncode == 0, proc.stderr
+    assert output == f"number={expected}\n"
+    assert calls[0] == f"api repos/{REPO}/commits/{SHA}/pulls"
+    assert ("::notice" in proc.stdout) is (expected == "")
+
+
+@needs_bash_and_jq
+def test_resolver_fails_when_gh_fails(tmp_path):
+    # A failed lookup must fail the job, never pass as a direct push.
+    proc, output, calls = _run_resolver(tmp_path, [(1, "")])
+    assert proc.returncode != 0
+    assert output == ""
+    assert calls
+
+
+@needs_bash_and_jq
+@pytest.mark.parametrize(
+    ("needle", "mutant", "pulls"),
+    [
+        pytest.param(
+            ".base.ref == $base", ".base.ref != $base", [_pull(7)], id="inverted-base"
+        ),
+        pytest.param(
+            "merged_at != null and ", "", [_pull(9, merged=False)], id="no-merged-test"
+        ),
+    ],
+)
+def test_resolver_harness_detects_logic_breaks(tmp_path, needle, mutant, pulls):
+    # Self-test: the harness must tell a broken resolver from the real one.
+    run = _resolver_run()
+    assert needle in run
+    real = _run_resolver(tmp_path / "real", [(0, pulls)])[1]
+    mutated = run.replace(needle, mutant)
+    broken = _run_resolver(tmp_path / "mutant", [(0, pulls)], mutated)[1]
+    assert real != broken
 
 
 def test_caller_concurrency_never_drops_a_push():

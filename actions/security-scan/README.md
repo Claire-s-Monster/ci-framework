@@ -235,6 +235,7 @@ jobs:
 The action generates several artifacts:
 
 ### Security Reports
+- `pixi-install.log` - full `pixi install` output for the scan environment (its last 50 lines are also printed to the job log when the install fails)
 - `bandit-results.json` - Bandit scan results
 - `sbom.syft.json` - syft SBOM of the pixi environment
 - `grype-results.json` - grype vulnerability results

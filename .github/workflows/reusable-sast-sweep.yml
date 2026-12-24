@@ -4,8 +4,8 @@ name: SAST Sweep (Reusable)
 # Scheduled whole-repo Semgrep sweep that opens or updates ONE deduplicated
 # issue per finding (labelled `sast-sweep` by default). Findings are matched to
 # issues by a fingerprint (rule + path + normalised source, not line numbers)
-# held in a hidden marker; closed issues are treated as triaged and never
-# reopened. See docs/sast-sweep.md.
+# held in a hidden marker; issues closed by a person are treated as triaged and
+# never reopened. See docs/sast-sweep.md.
 #
 # The CALLER must grant the permissions below (a called workflow cannot
 # exceed what its caller grants, or the run fails at startup):
@@ -122,6 +122,8 @@ jobs:
           semgrep scan "${configs[@]}" --json --output "$RUNNER_TEMP/semgrep.json" \
             --exclude=.ci-framework --metrics=off --quiet
       - name: Sync findings to issues
+        # HEAD_REF lets the script skip the sync when HEAD_SHA is no longer the
+        # head of the scanned branch: the queued newer sweep owns the results.
         env:
           GITHUB_TOKEN: ${{ github.token }}
           SWEEP_JSON: ${{ runner.temp }}/semgrep.json
@@ -130,4 +132,5 @@ jobs:
           SWEEP_CLOSE_FIXED: ${{ inputs.close-fixed }}
           SWEEP_DRY_RUN: ${{ inputs.dry-run }}
           HEAD_SHA: ${{ github.sha }}
+          HEAD_REF: ${{ github.ref }}
         run: python3 -I .ci-framework/framework/sast/sweep_issues.py

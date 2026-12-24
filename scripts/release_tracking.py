@@ -12,6 +12,10 @@ Two modes, chosen by RELEASE_TAG:
   labelled ``fixed-in-development`` whose marker shas are all contained in the
   tag is relabelled ``released`` and told which tag shipped it.
 
+With SWEEP_DAYS set (and no RELEASE_TAG), fixed mode runs for every PR merged
+into the development branch in that many days: a catch-up for merges the push
+trigger missed (#560).
+
 Standard library only, so the reusable workflow can run this as an inline
 `shell: python3 {0}` step without checking out ci-framework. The step body in
 .github/workflows/reusable-release-tracking.yml must stay byte-identical to
@@ -27,6 +31,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 MARKER_RE = re.compile(r"<!-- release-tracking: fixed-in=([0-9a-f]{7,40}) pr=(\d+) -->")
@@ -276,6 +281,47 @@ def release_issue(
     print(f"#{num}: released in {tag}.")
 
 
+def sweep_cutoff(days: str, now: datetime) -> str:
+    """ISO-8601 UTC instant ``days`` whole days before ``now``."""
+    count = int(days)
+    if count < 1:
+        raise ValueError(f"sweep window must be at least 1 day, got {days!r}")
+    return (now - timedelta(days=count)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def merged_since(gh: Client, branch: str, cutoff: str) -> list[dict[str, Any]]:
+    """Pull requests merged into ``branch`` at or after ``cutoff``.
+
+    Pages through closed PRs, most recently updated first, and stops after the
+    first page reaching past the cutoff: a PR is never updated before it merged.
+    """
+    base = urllib.parse.quote(branch, safe="")
+    path = f"/pulls?state=closed&base={base}&sort=updated&direction=desc&per_page=100"
+    found: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        batch = gh.request("GET", f"{path}&page={page}")
+        found += [p for p in batch if (p.get("merged_at") or "") >= cutoff]
+        if len(batch) < 100 or (batch[-1].get("updated_at") or "") < cutoff:
+            return found
+        page += 1
+
+
+def run_sweep(gh: Client, cutoff: str, branch: str, fixed: str, released: str) -> int:
+    """Fixed mode for every PR merged into ``branch`` since ``cutoff`` (#560).
+
+    Catches up merges a push-triggered caller missed: a commit-to-PR lookup
+    that was still empty, or a merge made with GITHUB_TOKEN, which starts no
+    push workflow. Already tracked issues are left alone by track_issue.
+    """
+    prs = sorted(merged_since(gh, branch, cutoff), key=lambda p: p["merged_at"])
+    print(f"Sweeping {len(prs)} PR(s) merged into {branch} since {cutoff}.")
+    for pr in prs:
+        # The list endpoint carries merged_at but no `merged` flag.
+        run_fixed(gh, {"pull_request": {**pr, "merged": True}}, branch, fixed, released)
+    return 0
+
+
 def load_event(gh: Client, pr_number: str, event_path: str) -> dict[str, Any]:
     """Event payload for fixed mode.
 
@@ -302,10 +348,14 @@ def main() -> int:
     if tag:
         server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
         return run_released(gh, tag, fixed, released, server)
+    branch = os.environ.get("DEVELOPMENT_BRANCH") or "development"
+    sweep_days = os.environ.get("SWEEP_DAYS") or ""
+    if sweep_days:
+        cutoff = sweep_cutoff(sweep_days, datetime.now(UTC))
+        return run_sweep(gh, cutoff, branch, fixed, released)
     event = load_event(
         gh, os.environ.get("PR_NUMBER") or "", os.environ.get("GITHUB_EVENT_PATH") or ""
     )
-    branch = os.environ.get("DEVELOPMENT_BRANCH") or "development"
     return run_fixed(gh, event, branch, fixed, released)
 
 

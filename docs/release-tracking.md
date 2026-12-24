@@ -61,7 +61,18 @@ a shared group would silently drop fixed or released runs.
   released mode. A `resolve` job maps the pushed commit to its merged PR
   (`GET /repos/{owner}/{repo}/commits/{sha}/pulls`, base `development`) and
   passes the number as `pr-number`; with no PR (a direct push) it skips with a
-  notice. There is no checkout and no PR code runs.
+  notice. The association can lag the push, so an empty answer or a failed
+  call is retried (5 attempts, 10 s apart) first; a lookup that still fails
+  fails the job instead of passing as a direct push. There is no checkout and
+  no PR code runs.
+- Catch-up sweep (#560): a `schedule` (daily) and a `workflow_dispatch` with
+  an empty `tag` run the `sweep` job, which calls the reusable workflow with
+  `sweep-days: "7"`. It runs fixed mode for every PR merged into `development`
+  in that window. This catches merges the push trigger never saw, most notably
+  merges made with `GITHUB_TOKEN` (the Dependabot auto-merge fallback), which
+  start no push workflow. Already tracked issues are left alone, so the sweep
+  is safe to repeat. Scheduled runs use the default branch's copy of the
+  workflow, so the sweep starts once this file reaches `main`.
 - Why `push` and not `pull_request_target`: the earlier trigger only existed to
   get a write token (`issues: write`) on fork and Dependabot PRs, since a plain
   `pull_request` token is read-only for them. Since 2026-12-02 GitHub's default
@@ -101,10 +112,23 @@ jobs:
         run: |
           # Two statements, not a pipeline: the default shell has no pipefail,
           # so a failed `gh api` piped into jq would yield an empty number.
-          pulls=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls")
-          number=$(jq -r --arg base "${BASE}" \
-            '[.[] | select(.merged_at != null and .base.ref == $base)] | first | .number // empty' \
-            <<<"${pulls}")
+          # The commit-to-PR association can lag the push: retry, and fail if
+          # the call itself never succeeds.
+          number=""
+          failed=0
+          for ((i = 1; i <= 5; i++)); do
+            if pulls=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls"); then
+              failed=0
+              number=$(jq -r --arg base "${BASE}" \
+                '[.[] | select(.merged_at != null and .base.ref == $base)] | first | .number // empty' \
+                <<<"${pulls}")
+              if [ -n "${number}" ]; then break; fi
+            else
+              failed=1
+            fi
+            if [ "${i}" -lt 5 ]; then sleep 10; fi
+          done
+          if [ -z "${number}" ] && [ "${failed}" -eq 1 ]; then exit 1; fi
           echo "number=${number}" >> "${GITHUB_OUTPUT}"
 
   fixed:
@@ -122,6 +146,20 @@ jobs:
 Callers that still trigger on a merged `pull_request` event can omit
 `pr-number`; the workflow then reads the event payload.
 
+Catch-up sweep, for merges the push trigger missed (add `schedule:` to `on:`):
+
+```yaml
+  sweep:
+    if: github.event_name == 'schedule'
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-release-tracking.yml@<tag>
+    with:
+      sweep-days: "7"
+```
+
 Released mode, called right after your release is created:
 
 ```yaml
@@ -137,8 +175,9 @@ Released mode, called right after your release is created:
       tag: ${{ needs.release.outputs.tag_name }}
 ```
 
-Optional inputs: `pr-number` (fixed mode from a `push` caller), `development-branch` (default `development`), `fixed-label`,
-`released-label`.
+Optional inputs: `pr-number` (fixed mode from a `push` caller), `sweep-days`
+(catch-up sweep window in days), `development-branch` (default
+`development`), `fixed-label`, `released-label`.
 
 ## Requirements
 

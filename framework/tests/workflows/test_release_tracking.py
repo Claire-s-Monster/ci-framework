@@ -59,6 +59,7 @@ class FakeGitHub:
         self.commits: list[str] = []
         self.labels: set[str] = set()
         self.compare: dict[str, str] = {}
+        self.pulls: list[dict[str, Any]] = []  # closed PRs, newest update first
         self.calls: list[tuple[str, str, Any]] = []
         # Called with (method, path) before each request: lets a test land a
         # concurrent run's writes mid-run (#559).
@@ -77,6 +78,11 @@ class FakeGitHub:
         self.calls.append((method, path, body))
         if self.on_request is not None:
             self.on_request(method, path)
+        if path.startswith("/pulls?"):
+            page = int(
+                urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["page"][0]
+            )
+            return self.pulls[(page - 1) * 100 : page * 100]
         parts = path.strip("/").split("/")
         if method == "POST" and path == "/labels":
             if body["name"] in self.labels:
@@ -731,6 +737,145 @@ def test_load_event_reads_event_file_without_number(tmp_path):
 def test_load_event_rejects_non_numeric_pr_number():
     with pytest.raises(ValueError):
         rt.load_event(FakeGitHub(), "50/../x", "")
+
+
+# --- catch-up sweep (#560) --------------------------------------------------
+
+CUTOFF = "2026-12-17T00:00:00Z"
+
+
+def _listed_pr(
+    number: int,
+    body: str,
+    sha: str = SHA,
+    merged_at: str | None = "2026-12-20T00:00:00Z",
+    updated_at: str = "2026-12-20T00:00:00Z",
+) -> dict:
+    return {
+        "number": number,
+        "title": "fix: thing",
+        "body": body,
+        "merge_commit_sha": sha,
+        "merged_at": merged_at,
+        "updated_at": updated_at,
+        "base": {"ref": "development"},
+    }
+
+
+def test_sweep_cutoff_counts_whole_days_back_in_utc():
+    now = rt.datetime(2026, 12, 24, 12, 30, tzinfo=rt.UTC)
+    assert rt.sweep_cutoff("7", now) == "2026-12-17T12:30:00Z"
+
+
+@pytest.mark.parametrize("days", ["0", "-1", "x", "1.5"])
+def test_sweep_cutoff_rejects_bad_windows(days):
+    with pytest.raises(ValueError):
+        rt.sweep_cutoff(days, rt.datetime.now(rt.UTC))
+
+
+def test_merged_since_filters_and_stops_at_the_cutoff_page():
+    gh = FakeGitHub()
+    recent = [_listed_pr(n, "") for n in range(100)]
+    recent[0]["merged_at"] = None  # closed unmerged
+    recent[1]["merged_at"] = "2026-12-01T00:00:00Z"  # merged before the window
+    stale = "2026-11-01T00:00:00Z"
+    old = [
+        _listed_pr(n, "", merged_at=stale, updated_at=stale) for n in range(100, 250)
+    ]
+    gh.pulls = recent + old
+    found = rt.merged_since(gh, "development", CUTOFF)
+    assert [p["number"] for p in found] == list(range(2, 100))
+    pages = [c[1] for c in gh.calls if c[1].startswith("/pulls?")]
+    assert len(pages) == 2  # page 2 reaches past the cutoff; page 3 is never read
+    assert "base=development" in pages[0]
+    assert "sort=updated&direction=desc" in pages[0]
+
+
+def _sweep_setup() -> FakeGitHub:
+    gh = FakeGitHub()
+    gh.add_issue(10)  # merge missed by the push trigger
+    gh.add_issue(11, state="closed", labels=[FIXED])  # already tracked
+    gh.comments[11] = [_marker_comment(SHA2, pr=61)]
+    gh.add_issue(12)
+    gh.pulls = [
+        _listed_pr(60, "Closes #10"),
+        _listed_pr(61, "Fixes #11", sha=SHA2),
+        _listed_pr(62, "Closes #12", merged_at=None),
+    ]
+    return gh
+
+
+def _sweep(gh: FakeGitHub) -> int:
+    return rt.run_sweep(gh, CUTOFF, "development", FIXED, RELEASED)
+
+
+def test_sweep_tracks_missed_merges_only():
+    gh = _sweep_setup()
+    assert _sweep(gh) == 0
+    assert rt.marker_shas(gh.comments[10]) == {SHA}
+    assert gh.label_names(10) == [FIXED]
+    assert gh.issues[10]["state"] == "closed"
+    assert _issue_writes(gh, 11) == []
+    assert _issue_writes(gh, 12) == []  # PR 62 never merged
+
+
+def test_sweep_is_idempotent():
+    gh = _sweep_setup()
+    _sweep(gh)
+    gh.calls.clear()
+    _sweep(gh)
+    assert [c for c in gh.writes() if c[1].startswith("/issues/")] == []
+
+
+@needs_bash_and_jq
+def test_resolver_retries_an_empty_answer(tmp_path):
+    proc, output, calls = _run_resolver(tmp_path, [(0, []), (0, [_pull(7)])])
+    assert proc.returncode == 0, proc.stderr
+    assert output == "number=7\n"
+    assert len(calls) == 2
+    assert "::notice" not in proc.stdout
+
+
+@needs_bash_and_jq
+def test_resolver_retries_a_failed_call(tmp_path):
+    proc, output, calls = _run_resolver(tmp_path, [(1, ""), (0, [_pull(7)])])
+    assert proc.returncode == 0, proc.stderr
+    assert output == "number=7\n"
+    assert len(calls) == 2
+
+
+@needs_bash_and_jq
+def test_resolver_retries_are_bounded(tmp_path):
+    proc, output, calls = _run_resolver(tmp_path, [(0, [])])
+    assert proc.returncode == 0, proc.stderr
+    assert output == "number=\n"
+    assert len(calls) == 5
+    proc, output, calls = _run_resolver(tmp_path / "failing", [(1, "")])
+    assert proc.returncode != 0
+    assert output == ""
+    assert len(calls) == 5
+
+
+def test_caller_sweeps_on_schedule_and_tagless_dispatch():
+    doc = _caller()
+    trigger = _caller_triggers()
+    assert trigger["schedule"][0]["cron"]
+    assert trigger["workflow_dispatch"]["inputs"]["tag"]["required"] is False
+    sweep = doc["jobs"]["sweep"]
+    assert sweep["uses"] == "./.github/workflows/reusable-release-tracking.yml"
+    assert int(sweep["with"]["sweep-days"]) >= 1
+    assert "github.event_name == 'schedule'" in sweep["if"]
+    assert "inputs.tag == ''" in sweep["if"]
+    assert sweep["permissions"] == doc["jobs"]["fixed"]["permissions"]
+    assert "inputs.tag != ''" in doc["jobs"]["released"]["if"]
+
+
+def test_reusable_accepts_sweep_days_input():
+    doc = yaml.safe_load(REUSABLE.read_text())
+    inputs = (doc.get(True) or doc["on"])["workflow_call"]["inputs"]
+    assert inputs["sweep-days"]["default"] == ""
+    assert "inputs.sweep-days != ''" in doc["jobs"]["track"]["if"]
+    assert _track_step()["env"]["SWEEP_DAYS"] == "${{ inputs.sweep-days }}"
 
 
 def test_release_please_calls_release_tracking_with_tag_name():

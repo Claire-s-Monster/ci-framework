@@ -648,6 +648,32 @@ class TestSecurityIntegration:
             for c in ast.walk(stmt)
         )
 
+    def test_security_sarif_stale_cleanup_tolerates_directory_collision(
+        self, security_scan_script, tmp_path
+    ):
+        """A directory named like the unified file must not abort cleanup (#592)"""
+        helper = _compile_method(security_scan_script, "_remove_stale_unified_sarif")
+        collision = tmp_path / "security-unified.sarif"
+        collision.mkdir()
+        helper(_scanner(security_scan_script, tmp_path))
+        assert collision.is_dir()
+
+    def test_security_sarif_stale_removed_in_setup_before_scan(
+        self, security_scan_action
+    ):
+        """Setup removes a leftover unified file right after mkdir, before any
+        step that can fail, so the always() artifact upload cannot ship it (#592)"""
+        scripts = [
+            s["run"]
+            for s in security_scan_action["runs"]["steps"]
+            if 'mkdir -p "$REPORTS_DIR"' in s.get("run", "")
+        ]
+        assert len(scripts) == 1
+        script = scripts[0]
+        mkdir_at = script.index('mkdir -p "$REPORTS_DIR"')
+        rm_at = script.index('rm -f "$REPORTS_DIR/security-unified.sarif"')
+        assert mkdir_at < rm_at < script.index("pixi install")
+
     def test_security_sarif_is_uploaded_by_action(self, security_scan_action):
         """The action exposes the SARIF path and uploads exactly that file"""
         output = security_scan_action["outputs"]["sarif-file"]["value"]

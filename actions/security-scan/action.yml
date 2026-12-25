@@ -399,6 +399,13 @@ runs:
         # Create reports directory
         mkdir -p "$REPORTS_DIR"
 
+        # Drop a unified SARIF left by an earlier run before anything can fail
+        # or be cancelled, so the always() artifact upload never ships it as
+        # current results (#592).
+        if [[ -f "$REPORTS_DIR/security-unified.sarif" || -L "$REPORTS_DIR/security-unified.sarif" ]]; then
+          rm -f "$REPORTS_DIR/security-unified.sarif"
+        fi
+
         # Install security environment using PIXI. The manifest comes from
         # project-dir so a nested project installs its own environment (#558);
         # a project-dir without a manifest is an error, not a silent fallback to
@@ -870,9 +877,14 @@ runs:
             def _remove_stale_unified_sarif(self) -> None:
                 """Delete a leftover unified SARIF so an empty sarif-file output means no file."""
                 stale = self.reports_dir / "security-unified.sarif"
-                if stale.exists():
-                    stale.unlink(missing_ok=True)
-                    print("🧹 Removed stale security-unified.sarif")
+                if stale.is_file() or stale.is_symlink():
+                    try:
+                        stale.unlink(missing_ok=True)
+                        print("🧹 Removed stale security-unified.sarif")
+                    except OSError as e:
+                        print(f"Warning: could not remove stale {stale}: {e}")
+                elif stale.exists():
+                    print(f"Warning: {stale} is not a regular file; leaving it")
 
             def generate_unified_sarif(self) -> str:
                 """Generate unified SARIF report from all tools."""

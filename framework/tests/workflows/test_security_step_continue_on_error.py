@@ -96,6 +96,12 @@ SECURITY_ACTION_MARKERS = (
     # cargo-audit ships only as an Action, so no pixi task resolution can ever
     # reach it and SECURITY_TOOL_MARKERS below cannot see it (#304).
     "actions-rust-lang/audit",
+    # The composite wrapper of scripts/dependency_audit.py (#567). It matches
+    # both the local `./.github/actions/dependency-audit` and the pinned remote
+    # `Claire-s-Monster/ci-framework/.github/actions/dependency-audit@vX.Y.Z`
+    # forms, so the `audit` steps stay classified once they switch from the
+    # inline marker body to `uses:`.
+    ".github/actions/dependency-audit",
 )
 
 # `uses:` references matching a marker above that are NOT scanners: they ship an
@@ -680,6 +686,43 @@ def test_classifier_ignores_a_plain_python_step():
     """Self-test: without the marker the same shape is not a scanner."""
     body = '#!/usr/bin/env python3\n"""doc"""\nprint("x")\n'
     assert _discover_synthetic(_python_step(body)) == []
+
+
+@pytest.mark.parametrize(
+    "uses",
+    [
+        "./.github/actions/dependency-audit",
+        "Claire-s-Monster/ci-framework/.github/actions/dependency-audit@v9.9.9",
+    ],
+)
+def test_classifier_flags_the_dependency_audit_action(uses):
+    """Self-test (#567): a `uses:` of the audit action is a scanner, either form."""
+    step = {
+        "name": "Run dependency audit",
+        "id": "audit",
+        "uses": uses,
+        "continue-on-error": True,
+    }
+    assert _discover_synthetic(step) == [
+        "synthetic.yml::fake-job::Run dependency audit"
+    ]
+
+
+def test_classifier_ignores_an_unrelated_ci_framework_action():
+    """Self-test (#567): the audit-action marker does not match its siblings."""
+    step = {
+        "name": "Verify CI_BOT_TOKEN is valid",
+        "uses": "Claire-s-Monster/ci-framework/.github/actions/verify-ci-bot-token@v9.9.9",
+        "continue-on-error": True,
+    }
+    assert _discover_synthetic(step) == []
+
+
+def test_dependency_audit_action_marker_names_a_real_action():
+    """Non-vacuity (#567): the marker must point at an action that exists."""
+    marker = ".github/actions/dependency-audit"
+    assert marker in SECURITY_ACTION_MARKERS
+    assert (REPO_ROOT / marker / "action.yml").is_file()
 
 
 def test_dependency_audit_script_is_classified_by_marker_only():

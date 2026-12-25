@@ -889,6 +889,7 @@ class TestSecurityScanGrype:
         pixi.write_text('#!/usr/bin/env bash\necho "$*" >> "$FAKE_LOG"\n')
         pixi.chmod(0o755)
         (tmp_path / "pkg").mkdir()
+        (tmp_path / "reports").mkdir()
         if manifest:
             (tmp_path / "pkg" / manifest).write_text("")
         log = tmp_path / "calls.log"
@@ -902,6 +903,7 @@ class TestSecurityScanGrype:
                 "FAKE_LOG": str(log),
                 "PROJECT_DIR": "pkg",
                 "PIXI_ENVIRONMENT": "ci",
+                "REPORTS_DIR": "reports",
             },
             capture_output=True,
             text=True,
@@ -917,6 +919,71 @@ class TestSecurityScanGrype:
             return
         assert result.returncode == 0, result.stderr
         assert log.read_text().splitlines() == [expected]
+        assert (tmp_path / "reports" / "pixi-install.log").is_file()
+
+    def _run_install_snippet(self, tmp_path, pixi_body: str):
+        source = SECURITY_SCAN_YML.read_text()
+        snippet = _extract(
+            source,
+            "# Install security environment using PIXI",
+            "# Execute security scans using Python",
+        )
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        pixi = bindir / "pixi"
+        pixi.write_text("#!/usr/bin/env bash\n" + pixi_body)
+        pixi.chmod(0o755)
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "pixi.toml").write_text("")
+        (tmp_path / "reports").mkdir()
+        return subprocess.run(
+            ["bash", "-c", "set -e\n" + snippet],
+            cwd=tmp_path,
+            env={
+                "PATH": f"{bindir}:{os.environ['PATH']}",
+                "HOME": str(tmp_path),
+                "PROJECT_DIR": "pkg",
+                "PIXI_ENVIRONMENT": "ci",
+                "REPORTS_DIR": "reports",
+            },
+            capture_output=True,
+            text=True,
+        )
+
+    def test_pixi_install_output_is_logged_to_reports_dir(self, tmp_path):
+        """#575: the install output lands in reports-dir, not the job log."""
+        result = self._run_install_snippet(
+            tmp_path, 'echo "resolving ci"\necho "warn: on stderr" >&2\n'
+        )
+
+        assert result.returncode == 0, result.stderr
+        logged = (tmp_path / "reports" / "pixi-install.log").read_text()
+        assert logged.splitlines() == ["resolving ci", "warn: on stderr"]
+        assert "resolving ci" not in result.stdout
+        assert "pixi install output written to reports/pixi-install.log" in (
+            result.stdout
+        )
+
+    def test_pixi_install_failure_prints_log_tail_and_keeps_exit_code(self, tmp_path):
+        """#575: a failed install surfaces its last 50 lines and pixi's rc."""
+        result = self._run_install_snippet(
+            tmp_path,
+            'for i in $(seq 1 60); do echo "line $i"; done\n'
+            'echo "boom: lock file version 9" >&2\nexit 4\n',
+        )
+
+        assert result.returncode == 4, result.stdout
+        out = result.stdout.splitlines()
+        error = (
+            "::error::pixi install failed (exit 4) for environment 'ci'; "
+            "last 50 lines of reports/pixi-install.log:"
+        )
+        assert error in out, result.stdout
+        assert out[out.index(error) + 1 :] == [f"line {i}" for i in range(12, 61)] + [
+            "boom: lock file version 9"
+        ]
+        logged = (tmp_path / "reports" / "pixi-install.log").read_text()
+        assert logged.splitlines()[0] == "line 1", "the full output stays in the log"
 
     @pytest.mark.parametrize("value", ["false", "true"])
     def test_enable_safety_warning_and_safety_not_run(self, value):

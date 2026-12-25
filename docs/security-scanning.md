@@ -62,7 +62,7 @@ All inputs are optional. The workflow will auto-detect your languages and use se
 
 ### Dependency audit (built-in scan)
 
-Both reusable workflows run the dependency audit as an inline `shell: python3 {0}` step (the canonical source is `scripts/dependency_audit.py`; a parity test pins them equal). The audit job has no `pixi install` / "Install Dependencies" step of its own; the script installs what it needs. A caller-named legacy `audit-task` is still supported.
+Both reusable workflows run the dependency audit as an inline `shell: python3 {0}` step (the canonical source is `scripts/dependency_audit.py`; a parity test pins them equal). The composite action `.github/actions/dependency-audit` runs the same script with inputs `project-dir`, `audit-scan-environment`, `audit-severity-threshold`, `audit-task`, `pixi-environment` and `pixi-version`, and outputs `status`, `grype-json` and `artifact-suffix`. The reusable workflows switch to it, pinned to a release tag, once a release contains it (#567); until then the inline step stays. The audit job has no `pixi install` / "Install Dependencies" step of its own; the script installs what it needs. A caller-named legacy `audit-task` is still supported. Composite action steps do not support `timeout-minutes`, so a caller of the action must set a job-level `timeout-minutes` to bound a stalled pixi or grype call (both reusable `python-dep-audit` jobs set 30).
 
 What runs:
 

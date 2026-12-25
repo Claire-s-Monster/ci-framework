@@ -1,0 +1,98 @@
+---
+name: 'Dependency Audit'
+description: >-
+  Python dependency audit of a pixi project. The built-in scan installs one
+  pixi environment, builds a syft SBOM of it and scans that SBOM with grype;
+  any other `audit-task` runs that pixi task instead (the legacy path). The
+  step fails on findings at or above `severity-threshold`, so callers pair it
+  with `continue-on-error: true` and a later step that fails on its outcome.
+  Composite steps do not support `timeout-minutes`, so callers must set a
+  job-level `timeout-minutes` to bound a stalled pixi or grype call.
+
+# This action runs scripts/dependency_audit.py, the single source of the audit
+# logic (#550, #567). A remote `uses:` downloads the whole repository at the
+# pinned ref, so the script sits three levels above GITHUB_ACTION_PATH.
+#
+# Rollout (#567), the same two phases as verify-ci-bot-token (#482):
+#   1. (this phase) The action exists; reusable-ci.yml and reusable-security.yml
+#      still run the script as an inline `shell: python3 {0}` step, kept
+#      byte-identical to the script by test_dependency_audit_workflows.py.
+#      A reusable workflow cannot use the `./` form (it resolves against the
+#      CALLER's checkout, #262), and no release tag contains this action yet.
+#   2. After the next release, both `python-dep-audit` jobs switch to the
+#      remote form pinned to that tag with the x-release-please-version marker,
+#      keeping step id `audit`, and the inline copies are deleted.
+#
+# Inputs reach the script only through `env:`, never spliced into code. A
+# composite action exports every input even when it is empty; the script treats
+# an empty value as unset (`environ.get(key) or default`), so the defaults
+# below and the script's own defaults agree (pinned by
+# test_dependency_audit_action.py).
+
+inputs:
+  project-dir:
+    description: >-
+      Project directory, relative to the workspace (`package-path` in
+      reusable-ci.yml, `.` in reusable-security.yml). Must not contain `..`.
+    required: false
+    default: '.'
+  audit-scan-environment:
+    description: >-
+      Pixi environment the built-in audit installs and scans. Must match
+      `^[A-Za-z0-9][A-Za-z0-9_-]*$`.
+    required: false
+    default: 'default'
+  audit-severity-threshold:
+    description: >-
+      Lowest grype severity that fails the built-in audit (negligible, low,
+      medium, high or critical).
+    required: false
+    default: 'high'
+  audit-task:
+    description: >-
+      `vuln-scan` (or empty) runs the built-in syft + grype scan. Any other
+      value runs that pixi task in `pixi-environment` (the legacy path).
+    required: false
+    default: 'vuln-scan'
+  pixi-environment:
+    description: >-
+      Pixi environment the legacy `audit-task` runs in. Unused by the built-in
+      scan.
+    required: false
+    default: 'ci'
+  pixi-version:
+    description: >-
+      Pixi CLI version in use. Only quoted in the hint printed when the
+      consumer's pixi.lock is newer than this pixi can read.
+    required: false
+    default: ''
+
+outputs:
+  status:
+    description: >-
+      `ok`, `findings`, `crashed` or `missing-tool`. `crashed` means the
+      dependencies were not audited; callers fail on it regardless of
+      fail-on-cve.
+    value: ${{ steps.audit.outputs.status }}
+  grype-json:
+    description: >-
+      Path of the grype JSON report (built-in scan only; empty otherwise).
+    value: ${{ steps.audit.outputs.grype-json }}
+  artifact-suffix:
+    description: >-
+      `-<slug>` of project-dir (empty for the root), for unique artifact names.
+    value: ${{ steps.audit.outputs.artifact-suffix }}
+
+runs:
+  using: composite
+  steps:
+    - id: audit
+      shell: bash
+      env:
+        AUDIT_PROJECT_DIR: ${{ inputs.project-dir }}
+        AUDIT_SCAN_ENV: ${{ inputs.audit-scan-environment }}
+        AUDIT_SEVERITY_THRESHOLD: ${{ inputs.audit-severity-threshold }}
+        AUDIT_TASK: ${{ inputs.audit-task }}
+        PIXI_ENV: ${{ inputs.pixi-environment }}
+        PIXI_VER: ${{ inputs.pixi-version }}
+      run: python3 "$GITHUB_ACTION_PATH/../../../scripts/dependency_audit.py"

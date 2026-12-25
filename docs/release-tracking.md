@@ -25,26 +25,31 @@ development branch:
 - Adds `fixed-in-development`, posts a comment carrying a hidden marker with
   the merge sha, and closes the issue as completed. Re-runs do not post a
   second comment.
-- Re-runs are no-ops: once the merge sha's marker is on the issue and it
-  carries either label, the issue is left alone. A re-run never strips a
+- Re-runs are no-ops once the merge sha's marker is on the issue and it is
+  fully tracked: labelled `fixed-in-development` alone, or `released` alone
+  with a release comment posted after the marker. A re-run never strips a
   `released` label applied since, and never re-closes an issue someone
-  reopened. A marker with neither label (a run that died mid-way) gets its
-  labels re-applied.
+  reopened. Any other state is a run that died mid-way and is finished: no
+  label, both labels, or a `released` label left from an older release that
+  this fix supersedes.
 
 **Released mode** (`tag` input set), run after a release is created:
 
 - Looks at closed issues labelled `fixed-in-development`.
 - If every marker sha is contained in the tag (GitHub compare status `ahead`
-  or `identical`), adds `released`, removes `fixed-in-development` and
-  comments with a link to the release. Otherwise the issue is left untouched.
+  or `identical`), comments with a link to the release, then adds `released`
+  and removes `fixed-in-development`. Otherwise the issue is left untouched.
+  The comment comes first, so a run that fails part-way leaves
+  `fixed-in-development` and the next run retries the issue; a retry reuses an
+  existing comment for the same tag.
 
 ### Concurrent fixed and released runs
 
 A fixed-mode run can post a new marker on an issue while a released-mode run
 is processing it (#559). Released mode re-reads the issue's markers right
 before it writes labels (changed: the issue is skipped with a notice) and
-again right after (changed: the swap is rolled back to `fixed-in-development`).
-The release comment is posted only once the swap has held. Fixed mode posts
+again right after (changed: the swap is rolled back to `fixed-in-development`
+and the release comment is deleted). Fixed mode posts
 its marker before writing labels, so whichever way the two runs interleave,
 an issue with a newer, unreleased fix ends labelled `fixed-in-development`.
 A skipped issue is picked up by the next released-mode run for that tag
@@ -52,7 +57,10 @@ A skipped issue is picked up by the next released-mode run for that tag
 
 There is deliberately no repository-wide `concurrency` group: GitHub keeps one
 pending run per group and cancels the pending one when another is queued, so
-a shared group would silently drop fixed or released runs.
+a shared group would silently drop fixed or released runs. This repo's caller
+groups per event, tag and commit only, which de-duplicates re-runs of one
+push without letting the daily sweep and tagged dispatches (all on the default
+branch's commit) displace each other.
 
 ## How this repo wires it
 
@@ -71,7 +79,10 @@ a shared group would silently drop fixed or released runs.
   in that window. This catches merges the push trigger never saw, most notably
   merges made with `GITHUB_TOKEN` (the Dependabot auto-merge fallback), which
   start no push workflow. Already tracked issues are left alone, so the sweep
-  is safe to repeat. Scheduled runs use the default branch's copy of the
+  is safe to repeat. It then runs released mode against the latest release
+  (`GET /releases/latest`), so a caught-up merge that already shipped ends
+  `released`, and a release swap that failed part-way is retried. Scheduled
+  runs use the default branch's copy of the
   workflow, so the sweep starts once this file reaches `main`.
 - Why `push` and not `pull_request_target`: the earlier trigger only existed to
   get a write token (`issues: write`) on fork and Dependabot PRs, since a plain

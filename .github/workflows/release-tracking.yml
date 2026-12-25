@@ -29,11 +29,13 @@ on:
 permissions:
   contents: read
 
-# One group per commit, not per ref: a per-ref group keeps a single pending
-# run and replaces it when a newer push arrives, which would silently drop the
-# displaced push's tracking. Per-SHA still de-duplicates re-runs of one push.
+# A group keeps a single pending run and replaces it when another is queued,
+# silently dropping the displaced run. So the group is per commit, not per ref
+# (a newer push must not drop an older one), and also per event and per tag:
+# the daily sweep and tagged dispatches all run on the default branch's SHA and
+# must not displace each other. Re-runs of one push still share a group.
 concurrency:
-  group: release-tracking-${{ github.sha }}
+  group: release-tracking-${{ github.event_name }}-${{ inputs.tag }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:

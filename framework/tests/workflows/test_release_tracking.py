@@ -60,6 +60,8 @@ class FakeGitHub:
         self.labels: set[str] = set()
         self.compare: dict[str, str] = {}
         self.pulls: list[dict[str, Any]] = []  # closed PRs, newest update first
+        self.latest: str | None = None  # tag of the latest release, if any
+        self.next_comment_id = 1
         self.calls: list[tuple[str, str, Any]] = []
         # Called with (method, path) before each request: lets a test land a
         # concurrent run's writes mid-run (#559).
@@ -94,6 +96,15 @@ class FakeGitHub:
             if sha not in self.compare:
                 raise _http_error(404)
             return {"status": self.compare[sha]}
+        if path == "/releases/latest":
+            if self.latest is None:
+                raise _http_error(404)
+            return {"tag_name": self.latest}
+        if method == "DELETE" and parts[:2] == ["issues", "comments"]:
+            cid = int(parts[2])
+            for comments in self.comments.values():
+                comments[:] = [c for c in comments if c.get("id") != cid]
+            return None
         num = int(parts[1])
         if num not in self.issues:
             raise _http_error(404)
@@ -104,8 +115,10 @@ class FakeGitHub:
             issue.update(state=body["state"], state_reason=body["state_reason"])
             return issue
         if parts[2] == "comments":
-            self.comments[num].append({"body": body["body"]})
-            return None
+            comment = {"id": self.next_comment_id, "body": body["body"]}
+            self.next_comment_id += 1
+            self.comments[num].append(comment)
+            return comment
         names = [x["name"] for x in issue["labels"]]
         if method == "POST":
             names += [n for n in body["labels"] if n not in names]
@@ -159,6 +172,11 @@ def _released(gh: FakeGitHub, tag: str = "v4.1.0") -> int:
 
 def _marker_comment(sha: str, pr: int = 50) -> dict:
     return {"body": f"Fixed.\n\n{rt.marker(sha, pr)}"}
+
+
+def _release_note(tag: str = "v4.1.0") -> dict:
+    url = f"https://github.com/{REPO}/releases/tag/{tag}"
+    return {"id": 9000, "body": f"Released in [{tag}]({url})."}
 
 
 # --- closing_refs -----------------------------------------------------------
@@ -317,10 +335,35 @@ def test_fixed_rerun_does_not_undo_a_release():
     # issue: re-running fixed mode for the same merge must not revert it (#559).
     gh = FakeGitHub()
     gh.add_issue(10, state="closed", labels=[RELEASED])
-    gh.comments[10] = [_marker_comment(SHA)]
+    gh.comments[10] = [_marker_comment(SHA), _release_note()]
     _fixed(gh, _event("Closes #10"))
     assert gh.label_names(10) == [RELEASED]
     assert _issue_writes(gh, 10) == []
+
+
+def test_fixed_rerun_finishes_when_only_an_older_release_label_is_left():
+    # A reopened, already released issue gets a new fix; the run posts the
+    # marker, then dies before the label writes. The `released` label left over
+    # is the older release's (its note precedes the marker), so the re-run must
+    # finish the job rather than read it as "released since".
+    gh = FakeGitHub()
+    gh.add_issue(10, state="open", labels=[RELEASED])
+    gh.comments[10] = [_marker_comment(SHA2), _release_note("v4.0.0")]
+    gh.comments[10].append(_marker_comment(SHA))
+    _fixed(gh, _event("Closes #10"))
+    assert gh.label_names(10) == [FIXED]
+    assert gh.issues[10]["state"] == "closed"
+    assert len(gh.comments[10]) == 3
+
+
+def test_fixed_rerun_finishes_a_half_written_label_swap():
+    # The run added `fixed` and died before removing `released` (and closing).
+    gh = FakeGitHub()
+    gh.add_issue(10, state="open", labels=[RELEASED, FIXED])
+    gh.comments[10] = [_marker_comment(SHA)]
+    _fixed(gh, _event("Closes #10"))
+    assert gh.label_names(10) == [FIXED]
+    assert gh.issues[10]["state"] == "closed"
 
 
 def test_fixed_rerun_leaves_a_reopened_issue_open():
@@ -426,17 +469,60 @@ def test_released_rolls_back_when_a_fix_lands_during_relabelling():
     assert not any("Released in" in (c["body"] or "") for c in gh.comments[10])
 
 
-def test_released_comment_follows_the_label_swap():
+def test_released_rollback_deletes_its_release_note():
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.compare[SHA] = "ahead"
+    _land_fix_on(gh, "DELETE", f"/issues/10/labels/{FIXED}")
+    _released(gh)
+    assert ("DELETE", "/issues/comments/1", None) in gh.calls
+
+
+def test_released_note_precedes_the_label_swap():
+    # A run that fails after the note still leaves `fixed`, so a re-run
+    # selects the issue again and retries the swap.
     gh = FakeGitHub()
     _released_issue(gh, 10, SHA)
     gh.compare[SHA] = "ahead"
     _released(gh)
     paths = [c[1] for c in _issue_writes(gh, 10)]
     assert paths == [
+        "/issues/10/comments",
         "/issues/10/labels",
         f"/issues/10/labels/{FIXED}",
-        "/issues/10/comments",
     ]
+
+
+def test_released_retries_after_the_note_failed():
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.compare[SHA] = "ahead"
+
+    def fail_note(method: str, path: str) -> None:
+        if method == "POST" and path == "/issues/10/comments":
+            gh.on_request = None
+            raise _http_error(502)
+
+    gh.on_request = fail_note
+    with pytest.raises(urllib.error.HTTPError):
+        _released(gh)
+    assert gh.label_names(10) == [FIXED]
+    _released(gh)
+    assert gh.label_names(10) == [RELEASED]
+    notes = [c for c in gh.comments[10] if c["body"].startswith("Released in")]
+    assert len(notes) == 1
+
+
+def test_released_rerun_reuses_an_existing_note():
+    # The note was posted, then the run died before the swap.
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.comments[10].append(_release_note())
+    gh.compare[SHA] = "ahead"
+    _released(gh)
+    assert gh.label_names(10) == [RELEASED]
+    assert len(gh.comments[10]) == 2
+    assert not [c for c in _issue_writes(gh, 10) if c[1] == "/issues/10/comments"]
 
 
 def test_released_url_quotes_the_tag():
@@ -701,11 +787,15 @@ def test_resolver_harness_detects_logic_breaks(tmp_path, needle, mutant, pulls):
     assert real != broken
 
 
-def test_caller_concurrency_never_drops_a_push():
-    # Per-ref groups keep one pending run and cancel the displaced one, which
-    # would lose that push's tracking. The group must be exactly per-SHA.
+def test_caller_concurrency_never_drops_a_run():
+    # A group keeps one pending run and cancels the displaced one. Per-ref
+    # groups would lose a push's tracking; a group shared by the daily sweep and
+    # tagged dispatches on one default-branch SHA would let one replace another.
+    # So the group is per event, per tag and per SHA.
     conc = _caller()["concurrency"]
-    assert conc["group"] == "release-tracking-${{ github.sha }}"
+    assert conc["group"] == (
+        "release-tracking-${{ github.event_name }}-${{ inputs.tag }}-${{ github.sha }}"
+    )
     assert conc["cancel-in-progress"] is False
 
 
@@ -806,7 +896,29 @@ def _sweep_setup() -> FakeGitHub:
 
 
 def _sweep(gh: FakeGitHub) -> int:
-    return rt.run_sweep(gh, CUTOFF, "development", FIXED, RELEASED)
+    return rt.run_sweep(
+        gh, CUTOFF, "development", FIXED, RELEASED, "https://github.com"
+    )
+
+
+def test_sweep_releases_a_missed_merge_already_in_the_latest_release():
+    # The merge was missed by the push trigger and shipped in v4.1.0 before the
+    # sweep caught it up: it must end `released`, not `fixed-in-development`.
+    gh = _sweep_setup()
+    gh.latest = "v4.1.0"
+    gh.compare[SHA] = "ahead"
+    _sweep(gh)
+    assert gh.label_names(10) == [RELEASED]
+    assert "v4.1.0" in gh.comments[10][-1]["body"]
+    assert gh.label_names(11) == [FIXED]  # SHA2 is not in the release
+
+
+def test_sweep_without_a_release_only_tracks():
+    gh = _sweep_setup()
+    gh.compare[SHA] = "ahead"
+    _sweep(gh)
+    assert gh.label_names(10) == [FIXED]
+    assert not [c for c in gh.calls if c[1].startswith("/compare/")]
 
 
 def test_sweep_tracks_missed_merges_only():

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
+
+from framework.sast import sweep_issues as si
 
 WORKFLOW = Path(".github/workflows/reusable-sast-sweep.yml")
 TEMPLATE = Path("templates/github/workflows/sast-sweep-template.yml")
@@ -82,15 +86,77 @@ def test_verify_step_follows_fetch() -> None:
     assert "exit 1" in verify["run"]
 
 
+_EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}")
+_LITERAL_RE = re.compile(r"'([^']*)'")
+_PATH_RE = re.compile(r"[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)+")
+
+
+def _evaluate(expr: str, context: dict[str, Any]) -> str:
+    """Evaluate the `a.b || 'lit'` subset of GitHub expressions; fail on the rest.
+
+    `||` yields the first truthy operand, else the last one, as in Actions.
+    Anything outside the subset raises, so the render can never pass vacuously
+    on an expression it did not understand.
+    """
+    values: list[Any] = []
+    for operand in (part.strip() for part in expr.split("||")):
+        if literal := _LITERAL_RE.fullmatch(operand):
+            values.append(literal.group(1))
+        elif _PATH_RE.fullmatch(operand):
+            node: Any = context
+            for key in operand.split("."):
+                if not isinstance(node, dict) or key not in node:
+                    raise KeyError(f"unknown context {operand!r}")
+                node = node[key]
+            values.append(node)
+        else:
+            raise ValueError(f"unsupported expression operand {operand!r}")
+    return str(next((v for v in values if v), values[-1]))
+
+
+def _render(template: str, *, label: str, repository: str = "acme/widgets") -> str:
+    context = {"github": {"repository": repository}, "inputs": {"label": label}}
+    return _EXPR_RE.sub(lambda m: _evaluate(m.group(1), context), template)
+
+
+def _group() -> str:
+    job = next(iter(_load(WORKFLOW)["jobs"].values()))
+    return job["concurrency"]["group"]
+
+
 def test_sweeps_are_serialised_per_repository_and_label() -> None:
     job = next(iter(_load(WORKFLOW)["jobs"].values()))
-    conc = job["concurrency"]
-    assert "github.repository" in conc["group"]
-    assert "inputs.label" in conc["group"]
+    assert job["concurrency"]["cancel-in-progress"] is False
+    group = _group()
     # An empty label is normalised to the default by sweep_issues.py, so the
     # lock must normalise it the same way or two sweeps could run at once.
-    assert "inputs.label || 'sast-sweep'" in conc["group"]
-    assert conc["cancel-in-progress"] is False
+    assert _render(group, label="") == _render(group, label="sast-sweep")
+    for label in ("", "sast-sweep", "custom"):
+        # The lock key is exactly the label the script will act on.
+        assert (
+            _render(group, label=label)
+            == f"sast-sweep-acme/widgets-{si.resolve_label(label)}"
+        )
+    assert _render(group, label="custom") != _render(group, label="")
+    assert _render(group, label="x", repository="o/r") != _render(group, label="x")
+
+
+def test_label_default_matches_the_script_default() -> None:
+    doc = _load(WORKFLOW)
+    inputs = (doc.get("on") or doc[True])["workflow_call"]["inputs"]
+    assert inputs["label"]["default"] == si.DEFAULT_LABEL
+
+
+def test_group_render_self_test_detects_an_unnormalised_label() -> None:
+    """The render must tell the bug apart from the fix, or the test is vacuous."""
+    bare = "sast-sweep-${{ github.repository }}-${{ inputs.label }}"
+    assert _render(bare, label="") != _render(bare, label="sast-sweep")
+    fixed = "sast-sweep-${{ github.repository }}-${{ inputs.label || 'sast-sweep' }}"
+    assert _render(fixed, label="") == _render(fixed, label="sast-sweep")
+    with pytest.raises(ValueError, match="unsupported"):
+        _render("${{ format('{0}', inputs.label) }}", label="")
+    with pytest.raises(KeyError, match="unknown context"):
+        _render("${{ inputs.lable || 'x' }}", label="")
 
 
 def test_semgrep_failure_fails_the_scan_step() -> None:
@@ -135,6 +201,9 @@ def test_script_invoked_isolated() -> None:
         "HEAD_SHA",
     ):
         assert key in env
+    # The stale-run check compares HEAD_SHA with the head of this ref.
+    assert env["HEAD_SHA"] == "${{ github.sha }}"
+    assert env["HEAD_REF"] == "${{ github.ref }}"
 
 
 def test_template_calls_reusable_with_least_privilege() -> None:

@@ -69,6 +69,51 @@ def _compile_method(script: str, name: str) -> Callable[..., Any]:
     return namespace[name]
 
 
+def _subprocess_commands(func: ast.FunctionDef) -> list[list[Any]]:
+    """Constant command lists that `func` really passes to `subprocess.run`.
+
+    Follows one level of indirection (`cmd = [...]; subprocess.run(cmd)`), so a
+    command list that is built but never executed is not reported.
+    """
+    bound: dict[str, list[Any]] = {}
+    for node in ast.walk(func):
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.List)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            bound[node.targets[0].id] = [
+                e.value for e in node.value.elts if isinstance(e, ast.Constant)
+            ]
+    commands: list[list[Any]] = []
+    for node in ast.walk(func):
+        if (
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "subprocess.run"
+            and node.args
+        ):
+            arg = node.args[0]
+            if isinstance(arg, ast.List):
+                commands.append(
+                    [e.value for e in arg.elts if isinstance(e, ast.Constant)]
+                )
+            elif isinstance(arg, ast.Name) and arg.id in bound:
+                commands.append(bound[arg.id])
+    return commands
+
+
+def _invoked_tokens(run_text: str) -> set[str]:
+    """Shell tokens on lines that execute something (not comments or echo/printf)."""
+    tokens: set[str] = set()
+    for raw in run_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", "echo ", "printf ")):
+            continue
+        tokens.update(line.split())
+    return tokens
+
+
 def _class_node(tree: ast.Module, class_name: str) -> ast.ClassDef:
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == class_name:
@@ -88,22 +133,42 @@ def _class_test_names(source: str, class_name: str) -> list[str]:
 def _stub_only_tests(source: str, class_name: str) -> list[str]:
     """Names of tests in `class_name` that only exercise test-local helpers.
 
-    A test is stub-only when it calls a non-test method of its own class via
-    `self` and is not linked to anything outside the class: no fixture
-    parameters and no reference to a module-level def/assignment/class.
-    Imports do not count as links (a mocked `subprocess.run` proves nothing).
+    A test is stub-only when it calls a test-local helper (a non-test method of
+    its class via `self`, or a module-level helper that is not itself tied to
+    production) and has no production link. Production links are: a
+    module-level `@pytest.fixture` that the test body actually uses (declaring
+    but ignoring a fixture proves nothing), a module-level constant, or a
+    module-level helper that transitively references one. Imports and test
+    classes are not links (a mocked `subprocess.run` proves nothing).
     """
     tree = ast.parse(source)
     cls = _class_node(tree, class_name)
-    module_names = {
-        n.name for n in tree.body if isinstance(n, ast.FunctionDef | ast.ClassDef)
-    } | {
+
+    def is_fixture(fn: ast.FunctionDef) -> bool:
+        return any("fixture" in ast.unparse(d) for d in fn.decorator_list)
+
+    module_funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+    fixtures = {f.name for f in module_funcs if is_fixture(f)}
+    constants = {
         t.id
         for n in tree.body
         if isinstance(n, ast.Assign)
         for t in n.targets
         if isinstance(t, ast.Name)
     }
+    plain = [f for f in module_funcs if not is_fixture(f)]
+    production = set(constants)  # names whose use links a test to production
+    changed = True
+    while changed:  # fixpoint: helpers reading constants/other prod helpers
+        changed = False
+        for fn in plain:
+            if fn.name in production:
+                continue
+            used = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
+            if used & production:
+                production.add(fn.name)
+                changed = True
+    stub_funcs = {f.name for f in plain} - production
     helpers = {
         n.name
         for n in cls.body
@@ -113,20 +178,17 @@ def _stub_only_tests(source: str, class_name: str) -> list[str]:
     for func in cls.body:
         if not (isinstance(func, ast.FunctionDef) and func.name.startswith("test_")):
             continue
-        if len(func.args.args) > 1:  # fixtures beyond `self`
-            continue
         nodes = list(ast.walk(func))
-        calls_helper = any(
+        names = {n.id for n in nodes if isinstance(n, ast.Name)}
+        calls_stub = any(
             isinstance(n, ast.Attribute)
             and isinstance(n.value, ast.Name)
             and n.value.id == "self"
             and n.attr in helpers
             for n in nodes
-        )
-        links_outside = any(
-            isinstance(n, ast.Name) and n.id in module_names for n in nodes
-        )
-        if calls_helper and not links_outside:
+        ) or bool(names & stub_funcs)
+        linked = bool(names & (fixtures | production))
+        if calls_stub and not linked:
             stub_only.append(func.name)
     return stub_only
 
@@ -466,13 +528,8 @@ class TestSecurityIntegration:
         }
         for method, tool in expected.items():
             func = _find_function(tree, method)
-            commands = [
-                [e.value for e in node.elts if isinstance(e, ast.Constant)]
-                for node in ast.walk(func)
-                if isinstance(node, ast.List)
-            ]
-            assert any(tool in cmd for cmd in commands), (
-                f"{method} builds no command list containing {tool!r}"
+            assert any(tool in cmd for cmd in _subprocess_commands(func)), (
+                f"{method} never passes a {tool!r} command to subprocess.run"
             )
 
         # The tools are actually dispatched, not merely defined
@@ -493,11 +550,17 @@ class TestSecurityIntegration:
         reports = tmp_path / "reports"
         reports.mkdir()
         for name in ("bandit", "grype"):
+            finding = {"ruleId": f"{name}-rule", "message": {"text": f"{name} hit"}}
             (reports / f"{name}.sarif").write_text(
                 json.dumps(
                     {
                         "version": "2.1.0",
-                        "runs": [{"tool": {"driver": {"name": name}}, "results": []}],
+                        "runs": [
+                            {
+                                "tool": {"driver": {"name": name}},
+                                "results": [finding],
+                            }
+                        ],
                     }
                 )
             )
@@ -513,6 +576,10 @@ class TestSecurityIntegration:
             "bandit",
             "grype",
         ]
+        # Findings must survive the merge, not just the run/tool names.
+        assert sorted(
+            res["ruleId"] for run in unified["runs"] for res in run["results"]
+        ) == ["bandit-rule", "grype-rule"]
 
     def test_security_sarif_skipped_when_no_tool_emits_sarif(
         self, security_scan_script, tmp_path
@@ -524,7 +591,15 @@ class TestSecurityIntegration:
 
     def test_security_sarif_is_uploaded_by_action(self, security_scan_action):
         """The action exposes the SARIF path and uploads exactly that file"""
-        assert "sarif-file" in security_scan_action["outputs"]
+        output = security_scan_action["outputs"]["sarif-file"]["value"]
+        assert output == "${{ steps.security-scan.outputs.sarif-file }}"
+        scan_steps = [
+            s
+            for s in security_scan_action["runs"]["steps"]
+            if s.get("id") == "security-scan"
+        ]
+        assert len(scan_steps) == 1, "no unique step with id 'security-scan'"
+        assert scan_steps[0]["name"] == SECURITY_SCAN_STEP
         upload = [
             step
             for step in security_scan_action["runs"]["steps"]
@@ -550,8 +625,9 @@ class TestSecurityIntegration:
             for step in template["jobs"]["security-audit"]["steps"]
             if "run" in step
         )
+        invoked = _invoked_tokens(run_text)
         for tool in ("grype", "bandit", "pip-audit"):
-            assert tool in run_text, f"security-audit job never invokes {tool}"
+            assert tool in invoked, f"security-audit job never invokes {tool}"
 
 
 class TestStubOnlyTestClassifier:
@@ -574,16 +650,47 @@ class TestStub:
         subprocess.run(["grype"])
 """
 
+    # Canned results moved out of the class into a module-level function.
+    MODULE_STUB_SAMPLE = """
+def _canned_audit():
+    return {"grype": 0}
+
+class TestModuleStub:
+    def test_runs_tools(self):
+        assert _canned_audit()["grype"] == 0
+"""
+
+    # Declares a fixture but never uses it; the body only touches a stub.
+    UNUSED_FIXTURE_SAMPLE = """
+class TestUnusedFixture:
+    def test_runs_tools(self, tmp_path):
+        assert self._run_audit()
+
+    def _run_audit(self):
+        return True
+"""
+
     LINKED_SAMPLE = """
+import pytest
+
+ACTION = "action.yml"
+
+@pytest.fixture
+def production_fixture():
+    return 1
+
 def _load_production():
-    return {}
+    return ACTION
 
 class TestLinked:
     def test_module_helper(self):
-        assert _load_production() == {}
+        assert _load_production() == "action.yml"
 
     def test_fixture(self, production_fixture):
         assert production_fixture
+
+    def test_fixture_with_local_helper(self, production_fixture):
+        assert self._unused_helper() == production_fixture
 
     def test_no_helper(self):
         assert 1 + 1 == 2
@@ -594,6 +701,40 @@ class TestLinked:
 
     def test_classifier_flags_stub_only_test(self):
         assert _stub_only_tests(self.STUB_SAMPLE, "TestStub") == ["test_runs_tools"]
+
+    def test_classifier_flags_module_level_stub_helper(self):
+        assert _stub_only_tests(self.MODULE_STUB_SAMPLE, "TestModuleStub") == [
+            "test_runs_tools"
+        ]
+
+    def test_classifier_flags_unused_fixture_parameter(self):
+        assert _stub_only_tests(self.UNUSED_FIXTURE_SAMPLE, "TestUnusedFixture") == [
+            "test_runs_tools"
+        ]
+
+    def test_subprocess_commands_ignores_unexecuted_command_list(self):
+        src = textwrap.dedent(
+            """
+            def dead():
+                cmd = ["grype", "scan"]
+                return 1
+
+            def live():
+                cmd = ["grype", "scan"]
+                subprocess.run(cmd)
+                subprocess.run(["bandit"])
+            """
+        )
+        tree = ast.parse(src)
+        assert _subprocess_commands(_find_function(tree, "dead")) == []
+        assert _subprocess_commands(_find_function(tree, "live")) == [
+            ["grype", "scan"],
+            ["bandit"],
+        ]
+
+    def test_invoked_tokens_ignores_comments_and_echo(self):
+        run_text = "# grype scan\necho running bandit\nprintf pip-audit\npixi exec x\n"
+        assert _invoked_tokens(run_text) == {"pixi", "exec", "x"}
 
     def test_classifier_accepts_production_linked_tests(self):
         assert _stub_only_tests(self.LINKED_SAMPLE, "TestLinked") == []

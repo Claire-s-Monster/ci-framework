@@ -13,8 +13,13 @@ push-triggered caller free of any checkout and of pull_request_target.
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
+import shutil
+import subprocess
 import urllib.error
 import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +59,13 @@ class FakeGitHub:
         self.commits: list[str] = []
         self.labels: set[str] = set()
         self.compare: dict[str, str] = {}
+        self.pulls: list[dict[str, Any]] = []  # closed PRs, newest update first
+        self.latest: str | None = None  # tag of the latest release, if any
+        self.next_comment_id = 1
         self.calls: list[tuple[str, str, Any]] = []
+        # Called with (method, path) before each request: lets a test land a
+        # concurrent run's writes mid-run (#559).
+        self.on_request: Callable[[str, str], None] | None = None
 
     def add_issue(self, num: int, state: str = "open", labels=(), **extra) -> None:
         self.issues[num] = {
@@ -67,6 +78,13 @@ class FakeGitHub:
 
     def request(self, method: str, path: str, body: Any = None) -> Any:
         self.calls.append((method, path, body))
+        if self.on_request is not None:
+            self.on_request(method, path)
+        if path.startswith("/pulls?"):
+            page = int(
+                urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["page"][0]
+            )
+            return self.pulls[(page - 1) * 100 : page * 100]
         parts = path.strip("/").split("/")
         if method == "POST" and path == "/labels":
             if body["name"] in self.labels:
@@ -78,6 +96,15 @@ class FakeGitHub:
             if sha not in self.compare:
                 raise _http_error(404)
             return {"status": self.compare[sha]}
+        if path == "/releases/latest":
+            if self.latest is None:
+                raise _http_error(404)
+            return {"tag_name": self.latest}
+        if method == "DELETE" and parts[:2] == ["issues", "comments"]:
+            cid = int(parts[2])
+            for comments in self.comments.values():
+                comments[:] = [c for c in comments if c.get("id") != cid]
+            return None
         num = int(parts[1])
         if num not in self.issues:
             raise _http_error(404)
@@ -88,8 +115,10 @@ class FakeGitHub:
             issue.update(state=body["state"], state_reason=body["state_reason"])
             return issue
         if parts[2] == "comments":
-            self.comments[num].append({"body": body["body"]})
-            return None
+            comment = {"id": self.next_comment_id, "body": body["body"]}
+            self.next_comment_id += 1
+            self.comments[num].append(comment)
+            return comment
         names = [x["name"] for x in issue["labels"]]
         if method == "POST":
             names += [n for n in body["labels"] if n not in names]
@@ -143,6 +172,11 @@ def _released(gh: FakeGitHub, tag: str = "v4.1.0") -> int:
 
 def _marker_comment(sha: str, pr: int = 50) -> dict:
     return {"body": f"Fixed.\n\n{rt.marker(sha, pr)}"}
+
+
+def _release_note(tag: str = "v4.1.0") -> dict:
+    url = f"https://github.com/{REPO}/releases/tag/{tag}"
+    return {"id": 9000, "body": f"Released in [{tag}]({url})."}
 
 
 # --- closing_refs -----------------------------------------------------------
@@ -292,6 +326,75 @@ def test_fixed_without_refs_creates_no_label():
     assert gh.labels == set()
 
 
+def _issue_writes(gh: FakeGitHub, num: int) -> list[tuple[str, str, Any]]:
+    return [c for c in gh.writes() if c[1].startswith(f"/issues/{num}")]
+
+
+def test_fixed_rerun_does_not_undo_a_release():
+    # The sha's marker is there and released mode has since relabelled the
+    # issue: re-running fixed mode for the same merge must not revert it (#559).
+    gh = FakeGitHub()
+    gh.add_issue(10, state="closed", labels=[RELEASED])
+    gh.comments[10] = [_marker_comment(SHA), _release_note()]
+    _fixed(gh, _event("Closes #10"))
+    assert gh.label_names(10) == [RELEASED]
+    assert _issue_writes(gh, 10) == []
+
+
+def test_fixed_rerun_finishes_when_only_an_older_release_label_is_left():
+    # A reopened, already released issue gets a new fix; the run posts the
+    # marker, then dies before the label writes. The `released` label left over
+    # is the older release's (its note precedes the marker), so the re-run must
+    # finish the job rather than read it as "released since".
+    gh = FakeGitHub()
+    gh.add_issue(10, state="open", labels=[RELEASED])
+    gh.comments[10] = [_marker_comment(SHA2), _release_note("v4.0.0")]
+    gh.comments[10].append(_marker_comment(SHA))
+    _fixed(gh, _event("Closes #10"))
+    assert gh.label_names(10) == [FIXED]
+    assert gh.issues[10]["state"] == "closed"
+    assert len(gh.comments[10]) == 3
+
+
+def test_fixed_rerun_finishes_a_half_written_label_swap():
+    # The run added `fixed` and died before removing `released` (and closing).
+    gh = FakeGitHub()
+    gh.add_issue(10, state="open", labels=[RELEASED, FIXED])
+    gh.comments[10] = [_marker_comment(SHA)]
+    _fixed(gh, _event("Closes #10"))
+    assert gh.label_names(10) == [FIXED]
+    assert gh.issues[10]["state"] == "closed"
+
+
+def test_fixed_rerun_leaves_a_reopened_issue_open():
+    gh = FakeGitHub()
+    gh.add_issue(10, state="open", labels=[FIXED])
+    gh.comments[10] = [_marker_comment(SHA)]
+    _fixed(gh, _event("Closes #10"))
+    assert gh.issues[10]["state"] == "open"
+    assert _issue_writes(gh, 10) == []
+
+
+def test_fixed_reapplies_labels_when_marker_has_no_label():
+    # A run that died after posting the marker is finished by the next one.
+    gh = FakeGitHub()
+    gh.add_issue(10)
+    gh.comments[10] = [_marker_comment(SHA)]
+    _fixed(gh, _event("Closes #10"))
+    assert gh.label_names(10) == [FIXED]
+    assert gh.issues[10]["state"] == "closed"
+    assert len(gh.comments[10]) == 1
+
+
+def test_fixed_new_fix_supersedes_an_earlier_release():
+    gh = FakeGitHub()
+    gh.add_issue(10, state="closed", labels=[RELEASED])
+    gh.comments[10] = [_marker_comment(SHA2)]
+    _fixed(gh, _event("Closes #10"))
+    assert gh.label_names(10) == [FIXED]
+    assert rt.marker_shas(gh.comments[10]) == {SHA, SHA2}
+
+
 # --- run_released -----------------------------------------------------------
 
 
@@ -332,6 +435,94 @@ def test_released_without_marker_warns_and_leaves_issue(capsys):
     _released(gh)
     assert "::warning" in capsys.readouterr().out
     assert gh.label_names(10) == [FIXED]
+
+
+def _land_fix_on(gh: FakeGitHub, method: str, prefix: str) -> None:
+    """On the first matching request, a fixed-mode run posts a new marker."""
+
+    def hook(m: str, path: str) -> None:
+        if m == method and path.startswith(prefix) and gh.on_request is hook:
+            gh.on_request = None
+            gh.comments[10].append(_marker_comment(SHA2, pr=51))
+
+    gh.on_request = hook
+
+
+def test_released_skips_when_a_fix_lands_during_the_compare():
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.compare[SHA] = "ahead"
+    _land_fix_on(gh, "GET", "/compare/")
+    _released(gh)
+    assert gh.label_names(10) == [FIXED]
+    assert not [c for c in _issue_writes(gh, 10) if c[1].endswith("/labels")]
+    assert not any("Released in" in (c["body"] or "") for c in gh.comments[10])
+
+
+def test_released_rolls_back_when_a_fix_lands_during_relabelling():
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.compare[SHA] = "ahead"
+    _land_fix_on(gh, "DELETE", f"/issues/10/labels/{FIXED}")
+    _released(gh)
+    assert gh.label_names(10) == [FIXED]
+    assert not any("Released in" in (c["body"] or "") for c in gh.comments[10])
+
+
+def test_released_rollback_deletes_its_release_note():
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.compare[SHA] = "ahead"
+    _land_fix_on(gh, "DELETE", f"/issues/10/labels/{FIXED}")
+    _released(gh)
+    assert ("DELETE", "/issues/comments/1", None) in gh.calls
+
+
+def test_released_note_precedes_the_label_swap():
+    # A run that fails after the note still leaves `fixed`, so a re-run
+    # selects the issue again and retries the swap.
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.compare[SHA] = "ahead"
+    _released(gh)
+    paths = [c[1] for c in _issue_writes(gh, 10)]
+    assert paths == [
+        "/issues/10/comments",
+        "/issues/10/labels",
+        f"/issues/10/labels/{FIXED}",
+    ]
+
+
+def test_released_retries_after_the_note_failed():
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.compare[SHA] = "ahead"
+
+    def fail_note(method: str, path: str) -> None:
+        if method == "POST" and path == "/issues/10/comments":
+            gh.on_request = None
+            raise _http_error(502)
+
+    gh.on_request = fail_note
+    with pytest.raises(urllib.error.HTTPError):
+        _released(gh)
+    assert gh.label_names(10) == [FIXED]
+    _released(gh)
+    assert gh.label_names(10) == [RELEASED]
+    notes = [c for c in gh.comments[10] if c["body"].startswith("Released in")]
+    assert len(notes) == 1
+
+
+def test_released_rerun_reuses_an_existing_note():
+    # The note was posted, then the run died before the swap.
+    gh = FakeGitHub()
+    _released_issue(gh, 10, SHA)
+    gh.comments[10].append(_release_note())
+    gh.compare[SHA] = "ahead"
+    _released(gh)
+    assert gh.label_names(10) == [RELEASED]
+    assert len(gh.comments[10]) == 2
+    assert not [c for c in _issue_writes(gh, 10) if c[1] == "/issues/10/comments"]
 
 
 def test_released_url_quotes_the_tag():
@@ -460,11 +651,151 @@ def test_caller_resolves_pr_and_passes_it_to_fixed_mode():
     assert "pr-number != ''" in fixed["if"]
 
 
-def test_caller_concurrency_never_drops_a_push():
-    # Per-ref groups keep one pending run and cancel the displaced one, which
-    # would lose that push's tracking. The group must be exactly per-SHA.
+# --- resolver step, executed (#562) ----------------------------------------
+#
+# The resolve step's bash is run for real under `bash -e` (the runner's default
+# shell) with a stub `gh` on PATH, so a logic break that keeps the asserted
+# substrings above (jq precedence, an inverted base test) still fails here.
+
+GH_STUB = """#!/usr/bin/env bash
+# Stub gh: replays canned responses in call order; the last one repeats.
+n=$(( $(cat "${STUB_DIR}/count") + 1 ))
+printf '%s\\n' "${n}" > "${STUB_DIR}/count"
+printf '%s\\n' "$*" >> "${STUB_DIR}/args"
+total=$(cat "${STUB_DIR}/total")
+if [ "${n}" -gt "${total}" ]; then n="${total}"; fi
+cat "${STUB_DIR}/${n}.out"
+exit "$(cat "${STUB_DIR}/${n}.code")"
+"""
+
+needs_bash_and_jq = pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("jq") is None,
+    reason="the resolver harness needs bash and jq on PATH",
+)
+
+
+def _resolver_run() -> str:
+    resolve = _caller()["jobs"]["resolve"]
+    return next(s for s in resolve["steps"] if s.get("id") == "pr")["run"]
+
+
+def _pull(number: int, base: str = "development", merged: bool = True) -> dict:
+    merged_at = "2026-12-01T00:00:00Z" if merged else None
+    return {"number": number, "merged_at": merged_at, "base": {"ref": base}}
+
+
+def _run_resolver(
+    tmp_path: Path, responses: list[tuple[int, Any]], script: str | None = None
+) -> tuple[subprocess.CompletedProcess[str], str, list[str]]:
+    """Run the resolver under `bash -e` against a stub `gh`.
+
+    ``responses`` holds one (exit code, JSON payload or raw text) per gh call;
+    the last repeats. Returns the process, the GITHUB_OUTPUT text and the
+    argument line of every gh call.
+    """
+    stub, bindir = tmp_path / "stub", tmp_path / "bin"
+    stub.mkdir(parents=True)
+    bindir.mkdir()
+    for i, (code, payload) in enumerate(responses, 1):
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        (stub / f"{i}.out").write_text(f"{text}\n")
+        (stub / f"{i}.code").write_text(f"{code}\n")
+    (stub / "total").write_text(f"{len(responses)}\n")
+    (stub / "count").write_text("0\n")
+    gh = bindir / "gh"
+    gh.write_text(GH_STUB)
+    gh.chmod(0o755)
+    step = tmp_path / "resolve.sh"
+    step.write_text(_resolver_run() if script is None else script)
+    output = tmp_path / "github_output"
+    output.write_text("")
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "STUB_DIR": str(stub),
+        "GITHUB_OUTPUT": str(output),
+        "REPO": REPO,
+        "SHA": SHA,
+        "BASE": "development",
+        "RESOLVE_DELAY": "0",
+    }
+    proc = subprocess.run(
+        ["bash", "-e", str(step)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    args = stub / "args"
+    calls = args.read_text().splitlines() if args.exists() else []
+    return proc, output.read_text(), calls
+
+
+@needs_bash_and_jq
+@pytest.mark.parametrize(
+    ("pulls", "expected"),
+    [
+        pytest.param([_pull(7)], "7", id="merged-to-development"),
+        pytest.param(
+            [_pull(8, base="main"), _pull(9, merged=False), _pull(7)],
+            "7",
+            id="development-pr-among-others",
+        ),
+        pytest.param([_pull(7), _pull(6)], "7", id="first-of-several"),
+        pytest.param([_pull(8, base="main")], "", id="merged-to-other-base"),
+        pytest.param([_pull(9, merged=False)], "", id="unmerged"),
+        pytest.param([], "", id="empty"),
+    ],
+)
+def test_resolver_emits_the_merged_development_pr(tmp_path, pulls, expected):
+    proc, output, calls = _run_resolver(tmp_path, [(0, pulls)])
+    assert proc.returncode == 0, proc.stderr
+    assert output == f"number={expected}\n"
+    assert calls[0] == f"api repos/{REPO}/commits/{SHA}/pulls"
+    assert ("::notice" in proc.stdout) is (expected == "")
+
+
+@needs_bash_and_jq
+def test_resolver_fails_when_gh_fails(tmp_path):
+    # A failed lookup must fail the job, never pass as a direct push.
+    proc, output, calls = _run_resolver(tmp_path, [(1, "")])
+    assert proc.returncode != 0
+    assert output == ""
+    assert calls
+
+
+@needs_bash_and_jq
+@pytest.mark.parametrize(
+    ("needle", "mutant", "pulls"),
+    [
+        pytest.param(
+            ".base.ref == $base", ".base.ref != $base", [_pull(7)], id="inverted-base"
+        ),
+        pytest.param(
+            "merged_at != null and ", "", [_pull(9, merged=False)], id="no-merged-test"
+        ),
+    ],
+)
+def test_resolver_harness_detects_logic_breaks(tmp_path, needle, mutant, pulls):
+    # Self-test: the harness must tell a broken resolver from the real one.
+    run = _resolver_run()
+    assert needle in run
+    real = _run_resolver(tmp_path / "real", [(0, pulls)])[1]
+    mutated = run.replace(needle, mutant)
+    broken = _run_resolver(tmp_path / "mutant", [(0, pulls)], mutated)[1]
+    assert real != broken
+
+
+def test_caller_concurrency_never_drops_a_run():
+    # A group keeps one pending run and cancels the displaced one. Per-ref
+    # groups would lose a push's tracking; a group shared by the daily sweep and
+    # tagged dispatches on one default-branch SHA would let one replace another.
+    # So the group is per event, per tag and per SHA.
     conc = _caller()["concurrency"]
-    assert conc["group"] == "release-tracking-${{ github.sha }}"
+    assert conc["group"] == (
+        "release-tracking-${{ github.event_name }}-${{ inputs.tag }}-${{ github.sha }}"
+    )
     assert conc["cancel-in-progress"] is False
 
 
@@ -496,6 +827,167 @@ def test_load_event_reads_event_file_without_number(tmp_path):
 def test_load_event_rejects_non_numeric_pr_number():
     with pytest.raises(ValueError):
         rt.load_event(FakeGitHub(), "50/../x", "")
+
+
+# --- catch-up sweep (#560) --------------------------------------------------
+
+CUTOFF = "2026-12-17T00:00:00Z"
+
+
+def _listed_pr(
+    number: int,
+    body: str,
+    sha: str = SHA,
+    merged_at: str | None = "2026-12-20T00:00:00Z",
+    updated_at: str = "2026-12-20T00:00:00Z",
+) -> dict:
+    return {
+        "number": number,
+        "title": "fix: thing",
+        "body": body,
+        "merge_commit_sha": sha,
+        "merged_at": merged_at,
+        "updated_at": updated_at,
+        "base": {"ref": "development"},
+    }
+
+
+def test_sweep_cutoff_counts_whole_days_back_in_utc():
+    now = rt.datetime(2026, 12, 24, 12, 30, tzinfo=rt.UTC)
+    assert rt.sweep_cutoff("7", now) == "2026-12-17T12:30:00Z"
+
+
+@pytest.mark.parametrize("days", ["0", "-1", "x", "1.5"])
+def test_sweep_cutoff_rejects_bad_windows(days):
+    with pytest.raises(ValueError):
+        rt.sweep_cutoff(days, rt.datetime.now(rt.UTC))
+
+
+def test_merged_since_filters_and_stops_at_the_cutoff_page():
+    gh = FakeGitHub()
+    recent = [_listed_pr(n, "") for n in range(100)]
+    recent[0]["merged_at"] = None  # closed unmerged
+    recent[1]["merged_at"] = "2026-12-01T00:00:00Z"  # merged before the window
+    stale = "2026-11-01T00:00:00Z"
+    old = [
+        _listed_pr(n, "", merged_at=stale, updated_at=stale) for n in range(100, 250)
+    ]
+    gh.pulls = recent + old
+    found = rt.merged_since(gh, "development", CUTOFF)
+    assert [p["number"] for p in found] == list(range(2, 100))
+    pages = [c[1] for c in gh.calls if c[1].startswith("/pulls?")]
+    assert len(pages) == 2  # page 2 reaches past the cutoff; page 3 is never read
+    assert "base=development" in pages[0]
+    assert "sort=updated&direction=desc" in pages[0]
+
+
+def _sweep_setup() -> FakeGitHub:
+    gh = FakeGitHub()
+    gh.add_issue(10)  # merge missed by the push trigger
+    gh.add_issue(11, state="closed", labels=[FIXED])  # already tracked
+    gh.comments[11] = [_marker_comment(SHA2, pr=61)]
+    gh.add_issue(12)
+    gh.pulls = [
+        _listed_pr(60, "Closes #10"),
+        _listed_pr(61, "Fixes #11", sha=SHA2),
+        _listed_pr(62, "Closes #12", merged_at=None),
+    ]
+    return gh
+
+
+def _sweep(gh: FakeGitHub) -> int:
+    return rt.run_sweep(
+        gh, CUTOFF, "development", FIXED, RELEASED, "https://github.com"
+    )
+
+
+def test_sweep_releases_a_missed_merge_already_in_the_latest_release():
+    # The merge was missed by the push trigger and shipped in v4.1.0 before the
+    # sweep caught it up: it must end `released`, not `fixed-in-development`.
+    gh = _sweep_setup()
+    gh.latest = "v4.1.0"
+    gh.compare[SHA] = "ahead"
+    _sweep(gh)
+    assert gh.label_names(10) == [RELEASED]
+    assert "v4.1.0" in gh.comments[10][-1]["body"]
+    assert gh.label_names(11) == [FIXED]  # SHA2 is not in the release
+
+
+def test_sweep_without_a_release_only_tracks():
+    gh = _sweep_setup()
+    gh.compare[SHA] = "ahead"
+    _sweep(gh)
+    assert gh.label_names(10) == [FIXED]
+    assert not [c for c in gh.calls if c[1].startswith("/compare/")]
+
+
+def test_sweep_tracks_missed_merges_only():
+    gh = _sweep_setup()
+    assert _sweep(gh) == 0
+    assert rt.marker_shas(gh.comments[10]) == {SHA}
+    assert gh.label_names(10) == [FIXED]
+    assert gh.issues[10]["state"] == "closed"
+    assert _issue_writes(gh, 11) == []
+    assert _issue_writes(gh, 12) == []  # PR 62 never merged
+
+
+def test_sweep_is_idempotent():
+    gh = _sweep_setup()
+    _sweep(gh)
+    gh.calls.clear()
+    _sweep(gh)
+    assert [c for c in gh.writes() if c[1].startswith("/issues/")] == []
+
+
+@needs_bash_and_jq
+def test_resolver_retries_an_empty_answer(tmp_path):
+    proc, output, calls = _run_resolver(tmp_path, [(0, []), (0, [_pull(7)])])
+    assert proc.returncode == 0, proc.stderr
+    assert output == "number=7\n"
+    assert len(calls) == 2
+    assert "::notice" not in proc.stdout
+
+
+@needs_bash_and_jq
+def test_resolver_retries_a_failed_call(tmp_path):
+    proc, output, calls = _run_resolver(tmp_path, [(1, ""), (0, [_pull(7)])])
+    assert proc.returncode == 0, proc.stderr
+    assert output == "number=7\n"
+    assert len(calls) == 2
+
+
+@needs_bash_and_jq
+def test_resolver_retries_are_bounded(tmp_path):
+    proc, output, calls = _run_resolver(tmp_path, [(0, [])])
+    assert proc.returncode == 0, proc.stderr
+    assert output == "number=\n"
+    assert len(calls) == 5
+    proc, output, calls = _run_resolver(tmp_path / "failing", [(1, "")])
+    assert proc.returncode != 0
+    assert output == ""
+    assert len(calls) == 5
+
+
+def test_caller_sweeps_on_schedule_and_tagless_dispatch():
+    doc = _caller()
+    trigger = _caller_triggers()
+    assert trigger["schedule"][0]["cron"]
+    assert trigger["workflow_dispatch"]["inputs"]["tag"]["required"] is False
+    sweep = doc["jobs"]["sweep"]
+    assert sweep["uses"] == "./.github/workflows/reusable-release-tracking.yml"
+    assert int(sweep["with"]["sweep-days"]) >= 1
+    assert "github.event_name == 'schedule'" in sweep["if"]
+    assert "inputs.tag == ''" in sweep["if"]
+    assert sweep["permissions"] == doc["jobs"]["fixed"]["permissions"]
+    assert "inputs.tag != ''" in doc["jobs"]["released"]["if"]
+
+
+def test_reusable_accepts_sweep_days_input():
+    doc = yaml.safe_load(REUSABLE.read_text())
+    inputs = (doc.get(True) or doc["on"])["workflow_call"]["inputs"]
+    assert inputs["sweep-days"]["default"] == ""
+    assert "inputs.sweep-days != ''" in doc["jobs"]["track"]["if"]
+    assert _track_step()["env"]["SWEEP_DAYS"] == "${{ inputs.sweep-days }}"
 
 
 def test_release_please_calls_release_tracking_with_tag_name():

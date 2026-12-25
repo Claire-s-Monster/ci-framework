@@ -7,9 +7,14 @@ Target: 95%+ coverage for workflow logic
 Framework: pytest with pytest-workflow for GitHub Actions testing
 """
 
+import ast
 import itertools
+import json
 import os
+import textwrap
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
@@ -18,6 +23,174 @@ import yaml
 
 # Import workflow testing framework
 pytest_plugins = ["pytest_workflow"]
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SECURITY_SCAN_ACTION = REPO_ROOT / "actions" / "security-scan" / "action.yml"
+SECURITY_SCAN_STEP = "Execute Security Scans"
+_HEREDOC_OPEN = "python3 << 'EOF'"
+
+
+@pytest.fixture(scope="module")
+def security_scan_action() -> dict[str, Any]:
+    """Parsed production actions/security-scan/action.yml."""
+    return yaml.safe_load(SECURITY_SCAN_ACTION.read_text())
+
+
+@pytest.fixture(scope="module")
+def security_scan_script(security_scan_action: dict[str, Any]) -> str:
+    """Python scanner embedded as a heredoc in the 'Execute Security Scans' step."""
+    steps = [
+        s
+        for s in security_scan_action["runs"]["steps"]
+        if s.get("name") == SECURITY_SCAN_STEP
+    ]
+    assert len(steps) == 1, f"expected one {SECURITY_SCAN_STEP!r} step"
+    lines = steps[0]["run"].splitlines()
+    start = next(i for i, ln in enumerate(lines) if _HEREDOC_OPEN in ln)
+    end = next(i for i in range(start + 1, len(lines)) if lines[i].strip() == "EOF")
+    script = "\n".join(lines[start + 1 : end])
+    assert script.strip(), "extracted scanner script is empty"
+    return script
+
+
+def _find_function(tree: ast.AST, name: str) -> ast.FunctionDef:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    raise LookupError(f"function {name!r} not found in scanner script")
+
+
+def _compile_method(script: str, name: str) -> Callable[..., Any]:
+    """Compile one scanner method into a plain callable taking `self` first."""
+    func = _find_function(ast.parse(script), name)
+    lines = script.splitlines()[func.lineno - 1 : func.end_lineno]
+    namespace: dict[str, Any] = {"json": json, "Path": Path, "Any": Any, "Dict": dict}
+    exec(textwrap.dedent("\n".join(lines)), namespace)  # noqa: S102 - repo-owned source
+    return namespace[name]
+
+
+def _subprocess_commands(func: ast.FunctionDef) -> list[list[Any]]:
+    """Constant command lists that `func` really passes to `subprocess.run`.
+
+    Follows one level of indirection (`cmd = [...]; subprocess.run(cmd)`), so a
+    command list that is built but never executed is not reported.
+    """
+    bound: dict[str, list[Any]] = {}
+    for node in ast.walk(func):
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.List)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            bound[node.targets[0].id] = [
+                e.value for e in node.value.elts if isinstance(e, ast.Constant)
+            ]
+    commands: list[list[Any]] = []
+    for node in ast.walk(func):
+        if (
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "subprocess.run"
+            and node.args
+        ):
+            arg = node.args[0]
+            if isinstance(arg, ast.List):
+                commands.append(
+                    [e.value for e in arg.elts if isinstance(e, ast.Constant)]
+                )
+            elif isinstance(arg, ast.Name) and arg.id in bound:
+                commands.append(bound[arg.id])
+    return commands
+
+
+def _invoked_tokens(run_text: str) -> set[str]:
+    """Shell tokens on lines that execute something (not comments or echo/printf)."""
+    tokens: set[str] = set()
+    for raw in run_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", "echo ", "printf ")):
+            continue
+        tokens.update(line.split())
+    return tokens
+
+
+def _class_node(tree: ast.Module, class_name: str) -> ast.ClassDef:
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            return node
+    raise LookupError(f"class {class_name!r} not found")
+
+
+def _class_test_names(source: str, class_name: str) -> list[str]:
+    cls = _class_node(ast.parse(source), class_name)
+    return [
+        n.name
+        for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")
+    ]
+
+
+def _stub_only_tests(source: str, class_name: str) -> list[str]:
+    """Names of tests in `class_name` that only exercise test-local helpers.
+
+    A test is stub-only when it calls a test-local helper (a non-test method of
+    its class via `self`, or a module-level helper that is not itself tied to
+    production) and has no production link. Production links are: a
+    module-level `@pytest.fixture` that the test body actually uses (declaring
+    but ignoring a fixture proves nothing), a module-level constant, or a
+    module-level helper that transitively references one. Imports and test
+    classes are not links (a mocked `subprocess.run` proves nothing).
+    """
+    tree = ast.parse(source)
+    cls = _class_node(tree, class_name)
+
+    def is_fixture(fn: ast.FunctionDef) -> bool:
+        return any("fixture" in ast.unparse(d) for d in fn.decorator_list)
+
+    module_funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+    fixtures = {f.name for f in module_funcs if is_fixture(f)}
+    constants = {
+        t.id
+        for n in tree.body
+        if isinstance(n, ast.Assign)
+        for t in n.targets
+        if isinstance(t, ast.Name)
+    }
+    plain = [f for f in module_funcs if not is_fixture(f)]
+    production = set(constants)  # names whose use links a test to production
+    changed = True
+    while changed:  # fixpoint: helpers reading constants/other prod helpers
+        changed = False
+        for fn in plain:
+            if fn.name in production:
+                continue
+            used = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
+            if used & production:
+                production.add(fn.name)
+                changed = True
+    stub_funcs = {f.name for f in plain} - production
+    helpers = {
+        n.name
+        for n in cls.body
+        if isinstance(n, ast.FunctionDef) and not n.name.startswith("test_")
+    }
+    stub_only = []
+    for func in cls.body:
+        if not (isinstance(func, ast.FunctionDef) and func.name.startswith("test_")):
+            continue
+        nodes = list(ast.walk(func))
+        names = {n.id for n in nodes if isinstance(n, ast.Name)}
+        calls_stub = any(
+            isinstance(n, ast.Attribute)
+            and isinstance(n.value, ast.Name)
+            and n.value.id == "self"
+            and n.attr in helpers
+            for n in nodes
+        ) or bool(names & stub_funcs)
+        linked = bool(names & (fixtures | production))
+        if calls_stub and not linked:
+            stub_only.append(func.name)
+    return stub_only
 
 
 class TestWorkflowStructure:
@@ -338,73 +511,247 @@ class TestPerformanceBenchmarking:
 
 
 class TestSecurityIntegration:
-    """Test security audit integration and SARIF reporting"""
+    """Assert against the production security artefacts, not test-local stubs (#563).
 
-    def test_security_audit_runs_all_tools(self):
-        """Test that security audit runs grype, bandit, and pip-audit"""
+    The scanner lives in a Python heredoc inside actions/security-scan/action.yml;
+    it is extracted from the YAML, parsed with ast, and its SARIF merge method
+    is executed for real.
+    """
+
+    def test_security_audit_runs_all_tools(self, security_scan_script):
+        """The production scanner invokes bandit, grype (via syft) and pip-audit"""
+        tree = ast.parse(security_scan_script)
+        expected = {
+            "run_bandit": "bandit",
+            "run_grype": "grype",
+            "run_pip_audit": "pip-audit",
+        }
+        for method, tool in expected.items():
+            func = _find_function(tree, method)
+            assert any(tool in cmd for cmd in _subprocess_commands(func)), (
+                f"{method} never passes a {tool!r} command to subprocess.run"
+            )
+
+        # The tools are actually dispatched, not merely defined
+        dispatch = {
+            key.value: value.attr
+            for node in ast.walk(_find_function(tree, "run_all_scans"))
+            if isinstance(node, ast.Dict)
+            for key, value in zip(node.keys, node.values, strict=True)
+            if isinstance(key, ast.Constant) and isinstance(value, ast.Attribute)
+        }
+        assert dispatch.get("bandit") == "run_bandit"
+        assert dispatch.get("grype") == "run_grype"
+        assert dispatch.get("pip-audit") == "run_pip_audit"
+
+    def test_security_sarif_report_generation(self, security_scan_script, tmp_path):
+        """The production SARIF merge emits a valid-shaped unified report"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        for name in ("bandit", "grype"):
+            finding = {"ruleId": f"{name}-rule", "message": {"text": f"{name} hit"}}
+            (reports / f"{name}.sarif").write_text(
+                json.dumps(
+                    {
+                        "version": "2.1.0",
+                        "runs": [
+                            {
+                                "tool": {"driver": {"name": name}},
+                                "results": [finding],
+                            }
+                        ],
+                    }
+                )
+            )
+        scanner = SimpleNamespace(reports_dir=reports)
+
+        unified_path = method(scanner)
+
+        assert unified_path.endswith("security-unified.sarif")
+        unified = json.loads(Path(unified_path).read_text())
+        assert unified["version"] == "2.1.0"
+        assert "$schema" in unified
+        assert sorted(r["tool"]["driver"]["name"] for r in unified["runs"]) == [
+            "bandit",
+            "grype",
+        ]
+        # Findings must survive the merge, not just the run/tool names.
+        assert sorted(
+            res["ruleId"] for run in unified["runs"] for res in run["results"]
+        ) == ["bandit-rule", "grype-rule"]
+
+    def test_security_sarif_skipped_when_no_tool_emits_sarif(
+        self, security_scan_script, tmp_path
+    ):
+        """No tool SARIF means no unified file (never a fake 'no findings' report)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        assert method(SimpleNamespace(reports_dir=tmp_path)) == ""
+        assert not (tmp_path / "security-unified.sarif").exists()
+
+    def test_security_sarif_is_uploaded_by_action(self, security_scan_action):
+        """The action exposes the SARIF path and uploads exactly that file"""
+        output = security_scan_action["outputs"]["sarif-file"]["value"]
+        assert output == "${{ steps.security-scan.outputs.sarif-file }}"
+        scan_steps = [
+            s
+            for s in security_scan_action["runs"]["steps"]
+            if s.get("id") == "security-scan"
+        ]
+        assert len(scan_steps) == 1, "no unique step with id 'security-scan'"
+        assert scan_steps[0]["name"] == SECURITY_SCAN_STEP
+        upload = [
+            step
+            for step in security_scan_action["runs"]["steps"]
+            if str(step.get("uses", "")).startswith(
+                "github/codeql-action/upload-sarif@"
+            )
+        ]
+        assert len(upload) == 1
+        assert (
+            upload[0]["with"]["sarif_file"]
+            == "${{ steps.security-scan.outputs.sarif-file }}"
+        )
+
+    def test_template_security_audit_job_runs_all_tools(self):
+        """The python-ci template's security-audit job invokes all three tools"""
+        template = yaml.safe_load(
+            (
+                REPO_ROOT / ".github/workflows/python-ci-template.yml.template"
+            ).read_text()
+        )
+        run_text = "\n".join(
+            step["run"]
+            for step in template["jobs"]["security-audit"]["steps"]
+            if "run" in step
+        )
+        invoked = _invoked_tokens(run_text)
+        for tool in ("grype", "bandit", "pip-audit"):
+            assert tool in invoked, f"security-audit job never invokes {tool}"
+
+
+class TestStubOnlyTestClassifier:
+    """Self-test for the classifier that catches tests which only exercise
+    test-local helpers (#563). Proves the classifier can fail, so the guard
+    over TestSecurityIntegration cannot pass vacuously."""
+
+    # The exact shape of the original vacuous tests.
+    STUB_SAMPLE = """
+import subprocess
+from unittest.mock import patch
+
+class TestStub:
+    def test_runs_tools(self):
         with patch("subprocess.run") as mock_run:
-            mock_run.return_value.returncode = 0
-            mock_run.return_value.stdout = ""
+            self._run_audit()
+            assert mock_run.called
 
-            # Should FAIL initially - no security audit implementation
-            self._run_security_audit()
+    def _run_audit(self):
+        subprocess.run(["grype"])
+"""
 
-            # Verify all security tools were called
-            actual_calls = [call[0][0] for call in mock_run.call_args_list]
-            for expected_tool in ["grype", "bandit", "pip-audit"]:
-                assert any(expected_tool in str(call) for call in actual_calls)
+    # Canned results moved out of the class into a module-level function.
+    MODULE_STUB_SAMPLE = """
+def _canned_audit():
+    return {"grype": 0}
 
-    def test_security_sarif_report_generation(self):
-        """Test that security results are converted to SARIF format"""
-        mock_security_results = {
-            "grype": {"matches": []},
-            "bandit": {"results": []},
-            "pip_audit": {"vulnerabilities": []},
-        }
+class TestModuleStub:
+    def test_runs_tools(self):
+        assert _canned_audit()["grype"] == 0
+"""
 
-        # Should FAIL initially - no SARIF conversion logic
-        sarif_report = self._convert_to_sarif(mock_security_results)
+    # Declares a fixture but never uses it; the body only touches a stub.
+    UNUSED_FIXTURE_SAMPLE = """
+class TestUnusedFixture:
+    def test_runs_tools(self, tmp_path):
+        assert self._run_audit()
 
-        assert "version" in sarif_report
-        assert "runs" in sarif_report
-        assert sarif_report["version"] == "2.1.0"
+    def _run_audit(self):
+        return True
+"""
 
-    def _run_security_audit(self):
-        """Helper method to run security audit"""
-        import subprocess
+    LINKED_SAMPLE = """
+import pytest
 
-        # Run grype for vulnerabilities
-        subprocess.run(
-            ["grype", "sbom:sbom.json", "-o", "json"],
-            capture_output=True,
-            text=True,
+ACTION = "action.yml"
+
+@pytest.fixture
+def production_fixture():
+    return 1
+
+def _load_production():
+    return ACTION
+
+class TestLinked:
+    def test_module_helper(self):
+        assert _load_production() == "action.yml"
+
+    def test_fixture(self, production_fixture):
+        assert production_fixture
+
+    def test_fixture_with_local_helper(self, production_fixture):
+        assert self._unused_helper() == production_fixture
+
+    def test_no_helper(self):
+        assert 1 + 1 == 2
+
+    def _unused_helper(self):
+        return 1
+"""
+
+    def test_classifier_flags_stub_only_test(self):
+        assert _stub_only_tests(self.STUB_SAMPLE, "TestStub") == ["test_runs_tools"]
+
+    def test_classifier_flags_module_level_stub_helper(self):
+        assert _stub_only_tests(self.MODULE_STUB_SAMPLE, "TestModuleStub") == [
+            "test_runs_tools"
+        ]
+
+    def test_classifier_flags_unused_fixture_parameter(self):
+        assert _stub_only_tests(self.UNUSED_FIXTURE_SAMPLE, "TestUnusedFixture") == [
+            "test_runs_tools"
+        ]
+
+    def test_subprocess_commands_ignores_unexecuted_command_list(self):
+        src = textwrap.dedent(
+            """
+            def dead():
+                cmd = ["grype", "scan"]
+                return 1
+
+            def live():
+                cmd = ["grype", "scan"]
+                subprocess.run(cmd)
+                subprocess.run(["bandit"])
+            """
         )
+        tree = ast.parse(src)
+        assert _subprocess_commands(_find_function(tree, "dead")) == []
+        assert _subprocess_commands(_find_function(tree, "live")) == [
+            ["grype", "scan"],
+            ["bandit"],
+        ]
 
-        # Run bandit security linting
-        subprocess.run(
-            ["bandit", "-r", "framework/", "-f", "json"],
-            capture_output=True,
-            text=True,
-        )
+    def test_invoked_tokens_ignores_comments_and_echo(self):
+        run_text = "# grype scan\necho running bandit\nprintf pip-audit\npixi exec x\n"
+        assert _invoked_tokens(run_text) == {"pixi", "exec", "x"}
 
-        # Run pip-audit for package vulnerabilities
-        subprocess.run(
-            ["pip-audit", "--format=json"],
-            capture_output=True,
-            text=True,
-        )
+    def test_classifier_accepts_production_linked_tests(self):
+        assert _stub_only_tests(self.LINKED_SAMPLE, "TestLinked") == []
 
-    def _convert_to_sarif(self, security_results: dict[str, Any]) -> dict[str, Any]:
-        """Helper method to convert security results to SARIF"""
-        return {
-            "version": "2.1.0",
-            "runs": [
-                {
-                    "tool": {"driver": {"name": "security-audit", "version": "1.0.0"}},
-                    "results": [],
-                }
-            ],
-        }
+    def test_classifier_fails_loudly_on_missing_class(self):
+        with pytest.raises(LookupError):
+            _stub_only_tests(self.STUB_SAMPLE, "TestDoesNotExist")
+
+    def test_classifier_fails_loudly_on_unparseable_source(self):
+        with pytest.raises(SyntaxError):
+            _stub_only_tests("class TestX(:\n", "TestX")
+
+    def test_security_integration_has_no_stub_only_tests(self):
+        source = Path(__file__).read_text()
+        tests = _class_test_names(source, "TestSecurityIntegration")
+        assert len(tests) >= 4, "discovery found too few TestSecurityIntegration tests"
+        assert _stub_only_tests(source, "TestSecurityIntegration") == []
 
 
 class TestGitHubStatusAPI:

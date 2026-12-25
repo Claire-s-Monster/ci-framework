@@ -1,6 +1,8 @@
 # SAST Sweep Template - CI Framework
 # Weekly whole-repo Semgrep sweep that opens one deduplicated issue per finding.
-# Closed issues are treated as triaged and are not reopened. See docs/sast-sweep.md.
+# Issues closed by a person are treated as triaged and are not reopened; issues
+# the sweep closed itself as fixed are reopened if the finding returns.
+# See docs/sast-sweep.md.
 
 name: SAST Sweep
 

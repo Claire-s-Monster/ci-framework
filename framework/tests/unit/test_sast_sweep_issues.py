@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import re
 import urllib.error
+from collections.abc import Callable
 from email.message import Message
 from pathlib import Path
 from typing import Any
@@ -44,23 +45,34 @@ class FakeGitHub:
         self.calls: list[tuple[str, str, Any]] = []
         self.head: str | None = None
         self.fail_comments = False
+        self.after_comment: Callable[[], None] | None = None
         self._clock = 0
 
     @property
     def writes(self) -> list[tuple[str, str, Any]]:
         return [c for c in self.calls if c[0] != "GET"]
 
+    def _tick(self) -> str:
+        # Zero-padded so timestamps order as strings, like GitHub's ISO 8601.
+        self._clock += 1
+        return f"t{self._clock:06d}"
+
     def act(self, num: int, actor: str = PERSON, **fields: Any) -> None:
         issue = self.issues[num]
         state = fields.get("state")
+        stamp = self._tick()
         if state is not None and state != issue.get("state"):
             event = "closed" if state == "closed" else "reopened"
             self.events.setdefault(num, []).append(
-                {"event": event, "actor": {"login": actor}}
+                {"event": event, "actor": {"login": actor}, "created_at": stamp}
             )
         issue.update(fields)
-        self._clock += 1
-        issue["updated_at"] = f"t{self._clock}"
+        issue["updated_at"] = stamp
+
+    def comment(self, num: int, body: str, actor: str = PERSON) -> None:
+        self.comments.setdefault(num, []).append(
+            {"body": body, "user": {"login": actor}, "created_at": self._tick()}
+        )
 
     def request(self, method: str, path: str, body: Any = None) -> Any:
         self.calls.append((method, path, body))
@@ -87,7 +99,9 @@ class FakeGitHub:
         if method == "POST" and comment:
             if self.fail_comments:
                 raise http_error(502)
-            self.comments.setdefault(int(comment.group(1)), []).append(dict(body))
+            self.comment(int(comment.group(1)), body["body"], BOT)
+            if self.after_comment:
+                self.after_comment()
             return {}
         if method == "PATCH":
             self.act(int(path.rsplit("/", 1)[1]), BOT, **body)
@@ -671,6 +685,152 @@ def test_auto_closed_issue_without_pending_marker_gets_no_notice() -> None:
     gh.calls.clear()
     assert run(gh, sha=SHA2)["notices"] == 0
     assert gh.writes == []
+
+
+# --- PR #589 review follow-ups -----------------------------------------------
+
+
+def test_notice_from_an_earlier_close_cycle_does_not_satisfy_a_new_one() -> None:
+    gh = FakeGitHub()
+    run(gh, result())
+    run(gh, sha=SHA2)  # first close: notice posted
+    assert run(gh, result())["reopened"] == 1
+    gh.fail_comments = True
+    run(gh, sha=SHA2)  # second close: notice fails, pending marker stays
+    gh.fail_comments = False
+    assert run(gh, sha=SHA2)["notices"] == 1
+    assert len(gh.comments[1]) == 2
+    assert si.NOTICE_PENDING_MARKER not in gh.issues[1]["body"]
+
+
+def test_a_persons_comment_with_the_marker_does_not_suppress_the_notice() -> None:
+    gh = FakeGitHub()
+    run(gh, result())
+    gh.fail_comments = True
+    run(gh, sha=SHA2)
+    gh.comment(1, f"quoting the bot: {si.NOTICE_MARKER}")  # not the sweep
+    gh.fail_comments = False
+    assert run(gh, sha=SHA2)["notices"] == 1
+    authors = [c["user"]["login"] for c in gh.comments[1]]
+    assert authors == [PERSON, BOT]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("body", "edited in the same second"),
+        ("title", "renamed"),
+        ("comments", 1),
+        ("labels", [{"name": LABEL}, {"name": "triage"}]),
+        ("assignees", [{"login": PERSON}]),
+    ],
+)
+def test_same_second_change_since_the_listing_is_not_closed(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: Any
+) -> None:
+    """updated_at has one-second resolution: a change can keep the same value."""
+    gh = FakeGitHub()
+    run(gh, result())
+    stale = copy.deepcopy(si.existing_issues(gh, LABEL))
+    gh.issues[1][field] = value  # updated_at deliberately left unchanged
+    assert gh.issues[1]["updated_at"] == stale[next(iter(stale))]["updated_at"]
+    gh.calls.clear()
+    monkeypatch.setattr(si, "existing_issues", lambda *_a, **_k: stale)
+    counts = run(gh, sha=SHA2)
+    assert counts["closed"] == 0
+    assert counts["skipped"] == 1
+    assert gh.writes == []
+
+
+def test_triage_snapshot_ignores_nothing_it_claims_to_compare() -> None:
+    """Self-test for the guard above: identical copies match, each field counts."""
+    issue = {
+        "updated_at": "t1",
+        "state": "open",
+        "title": "x",
+        "body": "b",
+        "comments": 0,
+        "labels": [{"name": LABEL}],
+        "assignees": [],
+    }
+    assert si.triage_snapshot(issue) == si.triage_snapshot(copy.deepcopy(issue))
+    for key in issue:
+        changed = {**issue, key: "different"}
+        assert si.triage_snapshot(changed) != si.triage_snapshot(issue), key
+
+
+def test_retried_notice_keeps_a_persons_later_edit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = FakeGitHub()
+    run(gh, result())
+    gh.fail_comments = True
+    run(gh, sha=SHA2)
+    stale = copy.deepcopy(si.existing_issues(gh, LABEL))
+    gh.act(1, body=gh.issues[1]["body"] + "note from alice\n")
+    gh.fail_comments = False
+    monkeypatch.setattr(si, "existing_issues", lambda *_a, **_k: stale)
+    assert run(gh, sha=SHA2)["notices"] == 1
+    assert "note from alice" in gh.issues[1]["body"]
+    assert si.NOTICE_PENDING_MARKER not in gh.issues[1]["body"]
+
+
+def test_clearing_the_pending_marker_keeps_an_edit_made_meanwhile() -> None:
+    gh = FakeGitHub()
+    run(gh, result())
+    gh.after_comment = lambda: gh.act(1, body=gh.issues[1]["body"] + "edit\n")
+    run(gh, sha=SHA2)
+    assert gh.issues[1]["body"].endswith("edit\n")
+    assert si.NOTICE_PENDING_MARKER not in gh.issues[1]["body"]
+    assert si.AUTO_CLOSED_MARKER in gh.issues[1]["body"]
+
+
+def test_reappearing_finding_drops_the_obsolete_closure_notice() -> None:
+    """A pending 'Not detected' notice is moot once the finding is back."""
+    gh = FakeGitHub()
+    run(gh, result())
+    gh.fail_comments = True
+    run(gh, sha=SHA2)
+    gh.fail_comments = False
+    counts = run(gh, result())
+    assert counts["reopened"] == 1
+    assert counts["notices"] == 0
+    assert gh.comments.get(1, []) == []
+    assert si.NOTICE_PENDING_MARKER not in gh.issues[1]["body"]
+    # Gone again: the new close posts its own notice.
+    assert run(gh, sha=SHA2)["closed"] == 1
+    assert len(gh.comments[1]) == 1
+
+
+@pytest.mark.parametrize(
+    "err", [urllib.error.URLError("connection reset"), TimeoutError("timed out")]
+)
+def test_request_retries_transport_errors_for_idempotent_methods_only(
+    monkeypatch: pytest.MonkeyPatch, err: Exception
+) -> None:
+    gh, slept = _client(monkeypatch, err, b"{}")
+    assert gh.request("GET", "/issues/1") == {}
+    assert slept == [1.0]
+    gh, slept = _client(monkeypatch, *(err for _ in range(si.MAX_ATTEMPTS)))
+    with pytest.raises(type(err)):
+        gh.request("PATCH", "/issues/1", {"body": "x"})
+    assert slept == [1.0, 2.0, 4.0]
+    gh, slept = _client(monkeypatch, err, b"{}")
+    with pytest.raises(type(err)):
+        gh.request("POST", "/issues", {"title": "x"})
+    assert slept == []
+
+
+def test_main_reports_a_transport_error_instead_of_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Down(FakeGitHub):
+        def request(self, method: str, path: str, body: Any = None) -> Any:
+            raise urllib.error.URLError("unreachable")
+
+    _main_env(monkeypatch, tmp_path, Down(), '{"results": [], "errors": []}')
+    assert si.main() == 1
+    assert "::error title=sast-sweep::" in capsys.readouterr().out
 
 
 def test_resolve_label_normalises_empty_input() -> None:

@@ -65,13 +65,21 @@ The `Last seen at` sha and the sha in the location link are refreshed only
 when another part of the body changes, so an unchanged finding costs no API
 write. Rate-limited API calls (403/429 with `Retry-After` or an exhausted
 `x-ratelimit-remaining`) are retried after the requested wait, up to 4
-attempts and 120 seconds per wait; 5xx responses are retried with backoff for
-reads and edits only, never for creates, which may already have been applied.
+attempts and 120 seconds per wait; 5xx responses and transport errors
+(connection reset, timeout) are retried with backoff for reads and edits only,
+never for creates, which may already have been applied.
+
+"Changed since the listing" compares the issue's state, title, body, comment
+count, labels and assignees as well as `updated_at`, which has one-second
+resolution.
 
 The closure comment is tracked by a hidden `notice-pending` marker that is
 written with the close and cleared once the comment is posted. A sweep that
 finds the marker checks the issue's comments first, so the comment is never
-duplicated.
+duplicated; only the sweep's own notice made since the latest close counts. The
+marker is removed from a fresh read of the body, so a person's edit is kept. If
+the finding is detected again before the notice is posted, the notice is
+dropped: the issue is reopened instead.
 
 **Stale runs.** Before syncing, the sweep checks that the scanned sha is still
 the head of the scanned branch. If the branch has moved on, the run writes

@@ -20,15 +20,19 @@ Per sweep:
   detected again;
 - an OPEN issue whose fingerprint is absent is closed as completed when
   SWEEP_CLOSE_FIXED is true, after re-reading it; it is left alone if a person
-  closed or changed it since the listing, or reopened it after an auto-close;
+  closed or changed it since the listing (any triage field, not only
+  updated_at), or reopened it after an auto-close;
 - the "Not detected" closure notice is tracked by a hidden pending marker until
-  it is posted, so a failed comment is retried by a later sweep, once;
+  it is posted, so a failed comment is retried by a later sweep, once; only the
+  sweep's own notice made after the latest close counts as posted, and the
+  marker is cleared from a fresh read of the body;
 - identical matches in one file get distinct occurrence ids, one issue each;
 - issues without the marker are never touched.
 
 GitHub API calls are retried with bounded backoff on rate limits (403/429 with
 Retry-After or an exhausted x-ratelimit-remaining) and, for GET and PATCH only,
-on 5xx; a POST is never retried on 5xx because it may already have been applied.
+on 5xx and transport errors (connection reset, timeout); a POST is never resent
+after either because it may already have been applied.
 
 Finding text is untrusted: it is never passed to a shell, is length-capped, and
 has HTML comment delimiters stripped so it cannot forge a marker.
@@ -70,8 +74,15 @@ NO_SOURCE = ("", "requires login")
 MAX_ATTEMPTS = 4
 MAX_WAIT = 120.0
 RATE_LIMIT_FALLBACK_WAIT = 60.0
-# Methods safe to resend after a 5xx: the request may have been applied.
+# Methods safe to resend after a 5xx or a dropped connection: the request may
+# have been applied.
 IDEMPOTENT_METHODS = frozenset({"GET", "PATCH"})
+# Transport failures (connection reset, DNS, timeout): no HTTP status at all.
+# HTTPError subclasses URLError, so it must be handled before these.
+TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError)
+# Issue fields a person's triage changes. updated_at has one-second resolution,
+# so a change in the same second as the listing is caught by the others.
+TRIAGE_FIELDS = ("updated_at", "state", "title", "body", "comments")
 # The parts of an issue body that change on every sweep without the finding
 # changing: the last-seen sha and the sha in the location permalink.
 VOLATILE_RES = (
@@ -167,6 +178,17 @@ class GitHub:
                 print(
                     f"::notice title=sast-sweep::GitHub API {err.code} on {method} "
                     f"{path}; retrying in {delay:.0f}s"
+                )
+                self.sleep(delay)
+                attempt += 1
+                continue
+            except TRANSPORT_ERRORS as err:
+                if method not in IDEMPOTENT_METHODS or attempt + 1 >= MAX_ATTEMPTS:
+                    raise
+                delay = float(2**attempt)
+                print(
+                    f"::notice title=sast-sweep::GitHub API unreachable on {method} "
+                    f"{path} ({err}); retrying in {delay:.0f}s"
                 )
                 self.sleep(delay)
                 attempt += 1
@@ -381,6 +403,22 @@ def _login(user: Any) -> str | None:
     return (user or {}).get("login")
 
 
+def _names(items: Any, key: str) -> list[str]:
+    """Sorted names of labels/assignees (objects in API replies, or plain names)."""
+    if not isinstance(items, list):
+        return [repr(items)] if items else []
+    return sorted(str(i.get(key) if isinstance(i, dict) else i) for i in items)
+
+
+def triage_snapshot(issue: dict[str, Any]) -> tuple[Any, ...]:
+    """The issue fields a person's triage changes, for a changed-since check."""
+    return (
+        *(issue.get(key) for key in TRIAGE_FIELDS),
+        _names(issue.get("labels"), "name"),
+        _names(issue.get("assignees"), "login"),
+    )
+
+
 def last_transition(gh: Client, num: int) -> dict[str, Any] | None:
     """The issue's most recent closed/reopened event (events are oldest first)."""
     events = gh.paginate(f"/issues/{num}/events")
@@ -508,13 +546,15 @@ class _Sweep:
             self.counts["triaged"] += 1
             return
         # Changed since the listing (edit, label, comment): a person is acting
-        # on it right now, so leave it for the next sweep. Reopened by a person
-        # after an earlier auto-close: they disagree, so never re-close it.
+        # on it right now, so leave it for the next sweep. The fields are
+        # compared, not just updated_at, which has one-second resolution.
+        # Reopened by a person after an earlier auto-close: they disagree, so
+        # never re-close it.
         last = last_transition(self.gh, num)
         reopened_by_person = bool(
             last and last.get("event") == "reopened" and not by_sweep(last, issue)
         )
-        if current.get("updated_at") != issue.get("updated_at") or reopened_by_person:
+        if triage_snapshot(current) != triage_snapshot(issue) or reopened_by_person:
             print(f"skip closing #{num}: changed by a person ({fp})")
             self.counts["skipped"] += 1
             return
@@ -534,27 +574,52 @@ class _Sweep:
             },
         )
         self.counts["closed"] += 1
-        self.notify(num, closed_body, check_existing=False)
+        self.notify(issue, check_existing=False)
 
-    def notify(self, num: int, closed_body: str, *, check_existing: bool) -> None:
-        """Post the closure notice once, then clear the pending marker."""
+    def notify(self, issue: dict[str, Any], *, check_existing: bool) -> None:
+        """Post the closure notice once, then clear the pending marker.
+
+        The marker is cleared from a fresh read of the body, so an edit made
+        since the listing (or during the comment POST) is kept.
+        """
+        num = issue["number"]
         try:
-            if not (check_existing and self.notice_posted(num)):
+            if not (check_existing and self.notice_posted(issue)):
                 self.write(
                     "POST",
                     f"/issues/{num}/comments",
                     {"body": f"Not detected in sweep at {self.sha}\n\n{NOTICE_MARKER}"},
                 )
-            self.write("PATCH", f"/issues/{num}", {"body": closed_body})
-        except urllib.error.URLError as err:
+            if self.dry_run:
+                return
+            latest = (self.gh.request("GET", f"/issues/{num}") or {}).get("body") or ""
+            if NOTICE_PENDING_MARKER in latest:
+                self.write("PATCH", f"/issues/{num}", {"body": without_pending(latest)})
+        except TRANSPORT_ERRORS as err:
             print(
                 f"::warning title=sast-sweep::closure notice for #{num} not posted "
                 f"({err}); a later sweep retries it."
             )
 
-    def notice_posted(self, num: int) -> bool:
+    def notice_posted(self, issue: dict[str, Any]) -> bool:
+        """Whether the sweep already posted this close's notice.
+
+        Only the sweep's own marked comment counts, and only one made at or
+        after the latest close: a notice from an earlier close/reopen cycle, or
+        a person quoting the marker, does not satisfy the current close.
+        """
+        num = issue["number"]
+        last = last_transition(self.gh, num)
+        if not last or last.get("event") != "closed":
+            return False
+        since = str(last.get("created_at") or "")
         comments = self.gh.paginate(f"/issues/{num}/comments")
-        return any(NOTICE_MARKER in (c.get("body") or "") for c in comments)
+        return any(
+            NOTICE_MARKER in (c.get("body") or "")
+            and by_sweep({"actor": c.get("user")}, issue)
+            and str(c.get("created_at") or "") >= since
+            for c in comments
+        )
 
     def retry_notices(self, findings: dict[str, Any], known: dict[str, Any]) -> None:
         for fp, issue in known.items():
@@ -567,7 +632,7 @@ class _Sweep:
             ):
                 continue
             print(f"{self.tag}post the missing closure notice on #{issue['number']}")
-            self.notify(issue["number"], without_pending(body), check_existing=True)
+            self.notify(issue, check_existing=True)
             self.counts["notices"] += 1
 
 
@@ -709,6 +774,9 @@ def main() -> int:
         )
     except urllib.error.HTTPError as err:
         print(f"::error title=sast-sweep::GitHub API error {err.code} on {err.url}")
+        return 1
+    except TRANSPORT_ERRORS as err:
+        print(f"::error title=sast-sweep::GitHub API unreachable: {err}")
         return 1
     _report_line(summary_line(len(findings), counts, dry_run))
     return 0

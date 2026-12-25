@@ -867,6 +867,13 @@ runs:
                     self.failed_tools.append("trivy")
                     return {"success": False, "error": str(e)}
 
+            def _remove_stale_unified_sarif(self) -> None:
+                """Delete a leftover unified SARIF so an empty sarif-file output means no file."""
+                stale = self.reports_dir / "security-unified.sarif"
+                if stale.exists():
+                    stale.unlink(missing_ok=True)
+                    print("🧹 Removed stale security-unified.sarif")
+
             def generate_unified_sarif(self) -> str:
                 """Generate unified SARIF report from all tools."""
                 print("📊 Generating unified SARIF report...")
@@ -894,6 +901,7 @@ runs:
 
                 if not unified_sarif["runs"]:
                     print("⚠️  No tool produced SARIF - skipping unified SARIF")
+                    self._remove_stale_unified_sarif()
                     return ""
 
                 # Write unified SARIF
@@ -974,6 +982,8 @@ runs:
                 sarif_file = ""
                 if _flag("SARIF_UPLOAD", "true"):
                     sarif_file = self.generate_unified_sarif()
+                else:
+                    self._remove_stale_unified_sarif()
 
                 # Determine overall success
                 total_vulns = sum(self.vulnerabilities.values())

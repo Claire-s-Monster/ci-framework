@@ -86,6 +86,9 @@ runs:
   steps:
     - id: audit
       shell: bash
+      # Bound a stalled pixi install/grype call so it cannot hold a runner
+      # until the job-level limit (sourcery review on #591).
+      timeout-minutes: 30
       env:
         AUDIT_PROJECT_DIR: ${{ inputs.project-dir }}
         AUDIT_SCAN_ENV: ${{ inputs.audit-scan-environment }}

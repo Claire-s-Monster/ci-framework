@@ -7,7 +7,8 @@ name: Release Tracking (Reusable)
 #
 # Fixed mode (no `tag`): call from a `push` workflow on the development
 # branch, passing the merged PR as `pr-number`, or from a
-# `pull_request(_target): types: [closed]` workflow. Released mode: call with `tag` right
+# `pull_request(_target): types: [closed]` workflow. Catch-up sweep: call with
+# `sweep-days` on a schedule. Released mode: call with `tag` right
 # after creating the release. See docs/release-tracking.md.
 
 on:
@@ -25,6 +26,14 @@ on:
           Merged pull request number (fixed mode). Set by callers triggered by
           a push, where the event carries no pull request. Leave empty to read
           a pull_request(_target) event instead.
+        required: false
+        type: string
+        default: ''
+      sweep-days:
+        description: >-
+          Catch-up sweep (fixed mode): re-run fixed mode for every pull request
+          merged into the development branch in the last N days, for merges a
+          push-triggered caller missed. Idempotent. Leave empty otherwise.
         required: false
         type: string
         default: ''
@@ -57,6 +66,7 @@ jobs:
     if: >-
       inputs.tag != '' ||
       inputs.pr-number != '' ||
+      inputs.sweep-days != '' ||
       (github.event.pull_request.merged == true &&
       github.event.pull_request.base.ref == inputs.development-branch)
     steps:
@@ -66,6 +76,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
           PR_NUMBER: ${{ inputs.pr-number }}
+          SWEEP_DAYS: ${{ inputs.sweep-days }}
           DEVELOPMENT_BRANCH: ${{ inputs.development-branch }}
           FIXED_LABEL: ${{ inputs.fixed-label }}
           RELEASED_LABEL: ${{ inputs.released-label }}
@@ -85,6 +96,10 @@ jobs:
             labelled ``fixed-in-development`` whose marker shas are all contained in the
             tag is relabelled ``released`` and told which tag shipped it.
 
+          With SWEEP_DAYS set (and no RELEASE_TAG), fixed mode runs for every PR merged
+          into the development branch in that many days: a catch-up for merges the push
+          trigger missed (#560). Released mode then runs against the latest release.
+
           Standard library only, so the reusable workflow can run this as an inline
           `shell: python3 {0}` step without checking out ci-framework. The step body in
           .github/workflows/reusable-release-tracking.yml must stay byte-identical to
@@ -100,6 +115,7 @@ jobs:
           import urllib.error
           import urllib.parse
           import urllib.request
+          from datetime import UTC, datetime, timedelta
           from typing import Any, Protocol
 
           MARKER_RE = re.compile(r"<!-- release-tracking: fixed-in=([0-9a-f]{7,40}) pr=(\d+) -->")
@@ -114,6 +130,8 @@ jobs:
               "**Not yet in a tagged release.** This issue is relabelled `{released}` "
               "once a release tag contains the fix.\n\n{marker}"
           )
+          RELEASED_COMMENT = "Released in [{tag}]({url})."
+          RELEASE_NOTE_RE = re.compile(r"Released in \[")
 
 
           class Client(Protocol):
@@ -232,34 +250,77 @@ jobs:
                   gh, fixed, "fbca04", "Fixed on the development branch, not yet released"
               )
               for num in issues:
-                  try:
-                      issue = gh.request("GET", f"/issues/{num}")
-                  except urllib.error.HTTPError as err:
-                      _ignore(err, 404, 410)
-                      print(f"::warning title=release-tracking::#{num} not found; skipping.")
-                      continue
-                  if "pull_request" in issue:
-                      print(f"#{num} is a pull request; skipping.")
-                      continue
-                  if sha not in marker_shas(gh.paginate(f"/issues/{num}/comments")):
-                      body = FIXED_COMMENT.format(
-                          branch=branch,
-                          pr=number,
-                          sha=sha,
-                          released=released,
-                          marker=marker(sha, number),
-                      )
-                      gh.request("POST", f"/issues/{num}/comments", {"body": body})
-                  gh.request("POST", f"/issues/{num}/labels", {"labels": [fixed]})
-                  remove_label(gh, num, released)  # a new, unreleased fix supersedes it
-                  if issue.get("state") != "closed":
-                      gh.request(
-                          "PATCH",
-                          f"/issues/{num}",
-                          {"state": "closed", "state_reason": "completed"},
-                      )
-                  print(f"#{num}: labelled {fixed} (fixed by #{number}, {sha}).")
+                  track_issue(gh, num, number, sha, branch, fixed, released)
               return 0
+
+
+          def track_issue(
+              gh: Client, num: int, pr: int, sha: str, branch: str, fixed: str, released: str
+          ) -> None:
+              """Mark issue ``num`` fixed by merge ``sha`` of PR ``pr``.
+
+              The marker comment is posted before the labels are written: released mode
+              re-reads the markers after its own label writes, so a marker posted before
+              that re-read makes it roll back, and one posted after it means these label
+              writes land last (#559). Once this sha's marker exists and the issue is
+              fully tracked (see ``is_tracked``), it is left alone, so a re-run never
+              undoes a later release or re-closes an issue someone reopened. Any other
+              state is a run that stopped part-way, and the writes are finished.
+              """
+              try:
+                  issue = gh.request("GET", f"/issues/{num}")
+              except urllib.error.HTTPError as err:
+                  _ignore(err, 404, 410)
+                  print(f"::warning title=release-tracking::#{num} not found; skipping.")
+                  return
+              if "pull_request" in issue:
+                  print(f"#{num} is a pull request; skipping.")
+                  return
+              labels = {x["name"] for x in issue.get("labels") or []}
+              comments = gh.paginate(f"/issues/{num}/comments")
+              if sha in marker_shas(comments):
+                  if is_tracked(comments, sha, labels, fixed, released):
+                      print(f"#{num}: already tracked for {sha}; nothing to do.")
+                      return
+              else:
+                  body = FIXED_COMMENT.format(
+                      branch=branch, pr=pr, sha=sha, released=released, marker=marker(sha, pr)
+                  )
+                  gh.request("POST", f"/issues/{num}/comments", {"body": body})
+              gh.request("POST", f"/issues/{num}/labels", {"labels": [fixed]})
+              remove_label(gh, num, released)  # a new, unreleased fix supersedes it
+              if issue.get("state") != "closed":
+                  gh.request(
+                      "PATCH",
+                      f"/issues/{num}",
+                      {"state": "closed", "state_reason": "completed"},
+                  )
+              print(f"#{num}: labelled {fixed} (fixed by #{pr}, {sha}).")
+
+
+          def is_tracked(
+              comments: list[dict[str, Any]],
+              sha: str,
+              labels: set[str],
+              fixed: str,
+              released: str,
+          ) -> bool:
+              """True when an issue carrying ``sha``'s marker needs no more writes.
+
+              Labelled ``fixed`` alone, or ``released`` alone with a release note posted
+              after the marker (a release has shipped the fix since). A ``released``
+              label with no later note belongs to an older release this fix supersedes,
+              and both labels at once are a label swap that stopped part-way.
+              """
+              ours = labels & {fixed, released}
+              if ours == {fixed}:
+                  return True
+              if ours != {released}:
+                  return False
+              first = next(i for i, c in enumerate(comments) if sha in marker_shas([c]))
+              return any(
+                  RELEASE_NOTE_RE.match(c.get("body") or "") for c in comments[first + 1 :]
+              )
 
 
           def compare_status(gh: Client, sha: str, tag: str) -> str | None:
@@ -280,7 +341,7 @@ jobs:
                   if "pull_request" in issue:
                       continue
                   num = issue["number"]
-                  shas = marker_shas(gh.paginate(f"/issues/{num}/comments"))
+                  shas = issue_markers(gh, num)
                   if not shas:
                       print(
                           f"::warning title=release-tracking::#{num} has no fix marker; skipping."
@@ -290,14 +351,112 @@ jobs:
                   if not is_released(statuses):
                       print(f"#{num}: not every fix is in {tag} ({statuses}).")
                       continue
-                  url = f"{server}/{gh.repo}/releases/tag/{urllib.parse.quote(tag, safe='')}"
-                  gh.request(
-                      "POST", f"/issues/{num}/comments", {"body": f"Released in [{tag}]({url})."}
-                  )
-                  gh.request("POST", f"/issues/{num}/labels", {"labels": [released]})
-                  remove_label(gh, num, fixed)
-                  print(f"#{num}: released in {tag}.")
+                  release_issue(gh, num, shas, tag, fixed, released, server)
               return 0
+
+
+          def issue_markers(gh: Client, num: int) -> set[str]:
+              return marker_shas(gh.paginate(f"/issues/{num}/comments"))
+
+
+          def release_issue(
+              gh: Client,
+              num: int,
+              shas: set[str],
+              tag: str,
+              fixed: str,
+              released: str,
+              server: str,
+          ) -> None:
+              """Swap issue ``num`` from ``fixed`` to ``released``, decided on ``shas``.
+
+              A fixed-mode run can post a new marker while the compares run or while the
+              labels are written (#559). The markers are re-read before the label writes
+              (changed: skip) and after them (changed: roll back and delete the release
+              note), so an issue with a newer, unreleased fix always ends labelled
+              ``fixed``. The note is posted before the swap, and a re-run reuses an
+              existing note for the tag: a run that stops part-way leaves ``fixed``, so
+              the next run selects the issue again and finishes it.
+              """
+              note = "::notice title=release-tracking::"
+              comments = gh.paginate(f"/issues/{num}/comments")
+              if marker_shas(comments) != shas:
+                  print(f"{note}#{num}: fix markers changed during the check; skipping.")
+                  return
+              url = f"{server}/{gh.repo}/releases/tag/{urllib.parse.quote(tag, safe='')}"
+              body = RELEASED_COMMENT.format(tag=tag, url=url)
+              posted = next((c for c in comments if c.get("body") == body), None)
+              if posted is None:
+                  posted = gh.request("POST", f"/issues/{num}/comments", {"body": body})
+              gh.request("POST", f"/issues/{num}/labels", {"labels": [released]})
+              remove_label(gh, num, fixed)
+              if issue_markers(gh, num) != shas:
+                  gh.request("POST", f"/issues/{num}/labels", {"labels": [fixed]})
+                  remove_label(gh, num, released)
+                  gh.request("DELETE", f"/issues/comments/{posted['id']}")
+                  print(f"{note}#{num}: a new fix landed while relabelling; rolled back.")
+                  return
+              print(f"#{num}: released in {tag}.")
+
+
+          def sweep_cutoff(days: str, now: datetime) -> str:
+              """ISO-8601 UTC instant ``days`` whole days before ``now``."""
+              count = int(days)
+              if count < 1:
+                  raise ValueError(f"sweep window must be at least 1 day, got {days!r}")
+              return (now - timedelta(days=count)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+          def merged_since(gh: Client, branch: str, cutoff: str) -> list[dict[str, Any]]:
+              """Pull requests merged into ``branch`` at or after ``cutoff``.
+
+              Pages through closed PRs, most recently updated first, and stops after the
+              first page reaching past the cutoff: a PR is never updated before it merged.
+              """
+              base = urllib.parse.quote(branch, safe="")
+              path = f"/pulls?state=closed&base={base}&sort=updated&direction=desc&per_page=100"
+              found: list[dict[str, Any]] = []
+              page = 1
+              while True:
+                  batch = gh.request("GET", f"{path}&page={page}")
+                  found += [p for p in batch if (p.get("merged_at") or "") >= cutoff]
+                  if len(batch) < 100 or (batch[-1].get("updated_at") or "") < cutoff:
+                      return found
+                  page += 1
+
+
+          def latest_release(gh: Client) -> str:
+              """Tag of the latest (non-draft, non-prerelease) release, or ``""``."""
+              try:
+                  return gh.request("GET", "/releases/latest")["tag_name"]
+              except urllib.error.HTTPError as err:
+                  _ignore(err, 404)  # no release yet
+                  return ""
+
+
+          def run_sweep(
+              gh: Client, cutoff: str, branch: str, fixed: str, released: str, server: str
+          ) -> int:
+              """Fixed mode for every PR merged into ``branch`` since ``cutoff`` (#560).
+
+              Catches up merges a push-triggered caller missed: a commit-to-PR lookup
+              that was still empty, or a merge made with GITHUB_TOKEN, which starts no
+              push workflow. Already tracked issues are left alone by track_issue.
+              A caught-up merge can already be in a release tracked before the sweep saw
+              it, so released mode then runs against the latest release; it also retries
+              any swap a released-mode run left unfinished.
+              """
+              prs = sorted(merged_since(gh, branch, cutoff), key=lambda p: p["merged_at"])
+              print(f"Sweeping {len(prs)} PR(s) merged into {branch} since {cutoff}.")
+              for pr in prs:
+                  # The list endpoint carries merged_at but no `merged` flag.
+                  run_fixed(gh, {"pull_request": {**pr, "merged": True}}, branch, fixed, released)
+              tag = latest_release(gh)
+              if not tag:
+                  print("No release yet; nothing to reconcile.")
+                  return 0
+              print(f"Reconciling {fixed} issues against the latest release, {tag}.")
+              return run_released(gh, tag, fixed, released, server)
 
 
           def load_event(gh: Client, pr_number: str, event_path: str) -> dict[str, Any]:
@@ -323,13 +482,17 @@ jobs:
               fixed = os.environ.get("FIXED_LABEL") or "fixed-in-development"
               released = os.environ.get("RELEASED_LABEL") or "released"
               tag = os.environ.get("RELEASE_TAG") or ""
+              server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
               if tag:
-                  server = os.environ.get("GITHUB_SERVER_URL") or "https://github.com"
                   return run_released(gh, tag, fixed, released, server)
+              branch = os.environ.get("DEVELOPMENT_BRANCH") or "development"
+              sweep_days = os.environ.get("SWEEP_DAYS") or ""
+              if sweep_days:
+                  cutoff = sweep_cutoff(sweep_days, datetime.now(UTC))
+                  return run_sweep(gh, cutoff, branch, fixed, released, server)
               event = load_event(
                   gh, os.environ.get("PR_NUMBER") or "", os.environ.get("GITHUB_EVENT_PATH") or ""
               )
-              branch = os.environ.get("DEVELOPMENT_BRANCH") or "development"
               return run_fixed(gh, event, branch, fixed, released)
 
 

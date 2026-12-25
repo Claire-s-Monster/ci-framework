@@ -177,6 +177,77 @@ def test_callers_read_only_declared_action_outputs(path):
     assert read <= set(_action()["outputs"]), read - set(_action()["outputs"])
 
 
+@pytest.mark.parametrize("path", CALLERS, ids=lambda p: p.name)
+def test_audit_jobs_set_a_job_level_timeout(path):
+    """Composite steps cannot carry timeout-minutes, so the job must (#567)."""
+    job = _load(path)["jobs"]["python-dep-audit"]
+    assert job.get("timeout-minutes") == 30
+
+
+# actions/runner action_yaml.json: the only keys a composite step accepts.
+_RUN_STEP_KEYS = {
+    "name",
+    "id",
+    "if",
+    "run",
+    "env",
+    "continue-on-error",
+    "working-directory",
+    "shell",
+}
+_USES_STEP_KEYS = {"name", "id", "if", "uses", "continue-on-error", "with", "env"}
+
+
+def _composite_action_files() -> list[Path]:
+    found: list[Path] = []
+    for root in (REPO_ROOT / "actions", REPO_ROOT / ".github" / "actions"):
+        for pattern in ("action.yml", "action.yaml"):
+            found.extend(root.rglob(pattern))
+    return sorted(found)
+
+
+def _step_key_violations(steps: list[dict]) -> list[str]:
+    bad: list[str] = []
+    for index, step in enumerate(steps):
+        allowed = _USES_STEP_KEYS if "uses" in step else _RUN_STEP_KEYS
+        bad.extend(f"step {index}: {key}" for key in step if key not in allowed)
+    return bad
+
+
+def _composite_violations(path: Path) -> list[str]:
+    runs = _load(path).get("runs") or {}
+    if runs.get("using") != "composite":
+        return []
+    return _step_key_violations(runs["steps"])
+
+
+def test_step_key_check_flags_timeout_minutes():
+    """Self-test: the guard below must fail on an unsupported step key."""
+    assert _step_key_violations([{"run": "x", "shell": "bash"}]) == []
+    assert _step_key_violations([{"uses": "a/b@c", "with": {}}]) == []
+    assert _step_key_violations([{"run": "x", "timeout-minutes": 5}]) == [
+        "step 0: timeout-minutes"
+    ]
+    assert _step_key_violations([{"uses": "a/b@c", "shell": "bash"}]) == [
+        "step 0: shell"
+    ]
+
+
+def test_composite_action_steps_use_only_supported_keys():
+    files = _composite_action_files()
+    assert files, "no action.yml found under actions/ or .github/actions/"
+    composites = [
+        p for p in files if _load(p).get("runs", {}).get("using") == "composite"
+    ]
+    assert composites, "no composite action found - this guard would be vacuous"
+    problems = {
+        str(p.relative_to(REPO_ROOT)): v
+        for p in composites
+        if (v := _composite_violations(p))
+    }
+    assert problems == {}
+
+
 def test_no_workflow_uses_the_action_before_a_release_contains_it():
     """Phase 1: a pinned `uses:` would dangle until a tag contains the action.
 

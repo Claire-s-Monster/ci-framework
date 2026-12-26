@@ -69,6 +69,14 @@ def _compile_method(script: str, name: str) -> Callable[..., Any]:
     return namespace[name]
 
 
+def _scanner(script: str, reports: Path) -> SimpleNamespace:
+    """Scanner stand-in whose `_remove_stale_unified_sarif` is the real method."""
+    scanner = SimpleNamespace(reports_dir=reports)
+    helper = _compile_method(script, "_remove_stale_unified_sarif")
+    scanner._remove_stale_unified_sarif = lambda: helper(scanner)
+    return scanner
+
+
 def _subprocess_commands(func: ast.FunctionDef) -> list[list[Any]]:
     """Constant command lists that `func` really passes to `subprocess.run`.
 
@@ -564,7 +572,7 @@ class TestSecurityIntegration:
                     }
                 )
             )
-        scanner = SimpleNamespace(reports_dir=reports)
+        scanner = _scanner(security_scan_script, reports)
 
         unified_path = method(scanner)
 
@@ -586,8 +594,85 @@ class TestSecurityIntegration:
     ):
         """No tool SARIF means no unified file (never a fake 'no findings' report)"""
         method = _compile_method(security_scan_script, "generate_unified_sarif")
-        assert method(SimpleNamespace(reports_dir=tmp_path)) == ""
+        assert method(_scanner(security_scan_script, tmp_path)) == ""
         assert not (tmp_path / "security-unified.sarif").exists()
+
+    def test_security_sarif_stale_unified_removed_when_no_tool_emits_sarif(
+        self, security_scan_script, tmp_path
+    ):
+        """A stale unified file must not survive a run that produced no SARIF (#592)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        stale = tmp_path / "security-unified.sarif"
+        stale.write_text('{"runs": [{"stale": true}]}')
+        assert method(_scanner(security_scan_script, tmp_path)) == ""
+        assert not stale.exists()
+
+    def test_security_sarif_stale_unified_regenerated_not_deleted(
+        self, security_scan_script, tmp_path
+    ):
+        """With real tool SARIF the unified file is rewritten, never deleted (#592)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        stale = tmp_path / "security-unified.sarif"
+        stale.write_text('{"runs": [{"stale": true}]}')
+        (tmp_path / "bandit.sarif").write_text(
+            json.dumps({"version": "2.1.0", "runs": [{"fresh": True}]})
+        )
+        result = method(_scanner(security_scan_script, tmp_path))
+        assert result == str(stale)
+        assert json.loads(stale.read_text())["runs"] == [{"fresh": True}]
+
+    def test_security_sarif_stale_unified_removed_when_upload_disabled(
+        self, security_scan_script, tmp_path
+    ):
+        """The helper deletes a stale file, tolerates absence, and the disabled
+        SARIF_UPLOAD branch of run_all_scans calls it (pinned via AST)"""
+        helper = _compile_method(security_scan_script, "_remove_stale_unified_sarif")
+        scanner = _scanner(security_scan_script, tmp_path)
+        stale = tmp_path / "security-unified.sarif"
+        stale.write_text("{}")
+        helper(scanner)
+        assert not stale.exists()
+        helper(scanner)  # missing file is not an error
+
+        run_all = _find_function(ast.parse(security_scan_script), "run_all_scans")
+        gates = [
+            n
+            for n in ast.walk(run_all)
+            if isinstance(n, ast.If) and "SARIF_UPLOAD" in ast.unparse(n.test)
+        ]
+        assert len(gates) == 1
+        assert any(
+            isinstance(c, ast.Call)
+            and ast.unparse(c.func) == "self._remove_stale_unified_sarif"
+            for stmt in gates[0].orelse
+            for c in ast.walk(stmt)
+        )
+
+    def test_security_sarif_stale_cleanup_tolerates_directory_collision(
+        self, security_scan_script, tmp_path
+    ):
+        """A directory named like the unified file must not abort cleanup (#592)"""
+        helper = _compile_method(security_scan_script, "_remove_stale_unified_sarif")
+        collision = tmp_path / "security-unified.sarif"
+        collision.mkdir()
+        helper(_scanner(security_scan_script, tmp_path))
+        assert collision.is_dir()
+
+    def test_security_sarif_stale_removed_in_setup_before_scan(
+        self, security_scan_action
+    ):
+        """Setup removes a leftover unified file right after mkdir, before any
+        step that can fail, so the always() artifact upload cannot ship it (#592)"""
+        scripts = [
+            s["run"]
+            for s in security_scan_action["runs"]["steps"]
+            if 'mkdir -p "$REPORTS_DIR"' in s.get("run", "")
+        ]
+        assert len(scripts) == 1
+        script = scripts[0]
+        mkdir_at = script.index('mkdir -p "$REPORTS_DIR"')
+        rm_at = script.index('rm -f "$REPORTS_DIR/security-unified.sarif"')
+        assert mkdir_at < rm_at < script.index("pixi install")
 
     def test_security_sarif_is_uploaded_by_action(self, security_scan_action):
         """The action exposes the SARIF path and uploads exactly that file"""

@@ -11,6 +11,7 @@ import ast
 import itertools
 import json
 import os
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -31,6 +32,112 @@ SECURITY_SCAN_ACTION = REPO_ROOT / "actions" / "security-scan" / "action.yml"
 SECURITY_SCAN_STEP = "Execute Security Scans"
 CLEANUP_STEP = "Clear stale SARIF reports"
 _HEREDOC_OPEN = "python3 << 'EOF'"
+_IF_TOKEN = re.compile(
+    r"\s*(?:(?P<op>&&|\|\||==|!=|\(|\))|(?P<fn>always\(\))"
+    r"|'(?P<lit>[^']*)'|(?P<path>[A-Za-z_][\w-]*(?:\.[\w-]+)+))"
+)
+
+
+def _tokenize_if(expr: str) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while expr[pos:].strip():
+        m = _IF_TOKEN.match(expr, pos)
+        if m is None:
+            raise ValueError(f"unrecognised term at {expr[pos:]!r} in {expr!r}")
+        kind = m.lastgroup or ""
+        tokens.append((kind, m.group(kind)))
+        pos = m.end()
+    return tokens
+
+
+def _if_paths(expr: str) -> dict[str, set[str]]:
+    """Context paths in ``expr`` mapped to the literals they are compared with."""
+    toks = _tokenize_if(expr)
+    paths: dict[str, set[str]] = {}
+    for kind, text in toks:
+        if kind == "path":
+            paths.setdefault(text, set())
+    for i, (kind, text) in enumerate(toks):
+        if (
+            kind == "lit"
+            and i >= 2
+            and toks[i - 1][0] == "op"
+            and toks[i - 2][0] == "path"
+        ):
+            paths[toks[i - 2][1]].add(text)
+    return paths
+
+
+def _eval_if(expr: str, always: bool, values: dict[str, str]) -> bool:
+    """Evaluate the &&, ||, ==, !=, (), 'literal' subset used by step ``if:``.
+
+    Anything outside that subset raises ValueError, so a step condition this
+    evaluator cannot model fails the test instead of passing it.
+    """
+    toks = _tokenize_if(expr)
+    idx = 0
+
+    def peek() -> tuple[str, str]:
+        return toks[idx] if idx < len(toks) else ("end", "")
+
+    def take() -> tuple[str, str]:
+        nonlocal idx
+        tok = peek()
+        idx += 1
+        return tok
+
+    def parse_or() -> bool:
+        result = parse_and()
+        while peek() == ("op", "||"):
+            take()
+            result = parse_and() or result
+        return result
+
+    def parse_and() -> bool:
+        result = parse_primary()
+        while peek() == ("op", "&&"):
+            take()
+            result = parse_primary() and result
+        return result
+
+    def parse_primary() -> bool:
+        kind, text = take()
+        if (kind, text) == ("op", "("):
+            result = parse_or()
+            if take() != ("op", ")"):
+                raise ValueError(f"missing ')' in {expr!r}")
+            return result
+        if kind == "fn":
+            return always
+        if kind == "path":
+            op = take()
+            lit = take()
+            if op[0] != "op" or op[1] not in ("==", "!=") or lit[0] != "lit":
+                raise ValueError(f"unsupported comparison on {text!r} in {expr!r}")
+            return (values[text] == lit[1]) == (op[1] == "==")
+        raise ValueError(f"unexpected {text!r} in {expr!r}")
+
+    result = parse_or()
+    if idx != len(toks):
+        raise ValueError(f"trailing tokens in {expr!r}")
+    return result
+
+
+def _if_can_run_without(expr: str, gate_path: str) -> bool:
+    """True if some context makes ``expr`` true while ``gate_path != 'true'``."""
+    paths = _if_paths(expr)
+    assert gate_path in paths, f"{gate_path} is not referenced by {expr!r}"
+    domains = {p: sorted(lits | {"true", "", "<other>"}) for p, lits in paths.items()}
+    names = sorted(domains)
+    for combo in itertools.product(*(domains[n] for n in names)):
+        values = dict(zip(names, combo, strict=True))
+        if values[gate_path] == "true":
+            continue
+        for always in (True, False):
+            if _eval_if(expr, always, values):
+                return True
+    return False
 
 
 @pytest.fixture(scope="module")
@@ -940,7 +1047,10 @@ class TestSecurityIntegration:
         step's reports_dir_ok output (parsed from the YAML)"""
         steps = security_scan_action["runs"]["steps"]
         cleanup_id = steps[0]["id"]
-        gate = f"steps.{cleanup_id}.outputs.reports_dir_ok == 'true'"
+        gates = [
+            f"steps.{cleanup_id}.outputs.reports_dir_ok",
+            "steps.verify-reports-dir.outputs.reports_safe",
+        ]
         gated = {
             "Upload Security Reports",
             "Upload SARIF Results to GitHub Security",
@@ -949,11 +1059,181 @@ class TestSecurityIntegration:
         found = set()
         for step in steps:
             if step.get("name") in gated:
-                conds = [c.strip() for c in step["if"].split("&&")]
-                assert "always()" in conds, step["name"]
-                assert gate in conds, step["name"]
+                # Whole expression, so an '||' branch cannot skip a gate.
+                for gate in gates:
+                    assert not _if_can_run_without(step["if"], gate), (
+                        step["name"],
+                        gate,
+                    )
                 found.add(step["name"])
         assert found == gated
+
+    def test_if_evaluator_catches_or_bypass_and_unknown_terms(self):
+        gate = "steps.a.outputs.ok"
+        safe = "always() && steps.a.outputs.ok == 'true' && (x.y == 'q' || x.y == '')"
+        assert not _if_can_run_without(safe, gate)
+        bypass = "always() && steps.a.outputs.ok == 'true' || x.y == 'q'"
+        assert _if_can_run_without(bypass, gate)
+        negated = "always() && steps.a.outputs.ok != 'false'"
+        assert _if_can_run_without(negated, gate)
+        for bad in ("always() && !steps.a.outputs.ok", "contains(x.y, 'q')"):
+            with pytest.raises(ValueError):
+                _if_can_run_without(bad, gate)
+
+    def test_upload_steps_gated_on_verify_step_that_precedes_them(
+        self, security_scan_action
+    ):
+        steps = security_scan_action["runs"]["steps"]
+        names = [s.get("name") for s in steps]
+        verify = next(s for s in steps if s.get("id") == "verify-reports-dir")
+        assert verify["if"] == (
+            "always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true'"
+        )
+        for name in (
+            "Upload Security Reports",
+            "Upload SARIF Results to GitHub Security",
+            "Upload SBOM Artifact",
+        ):
+            assert names.index(verify["name"]) < names.index(name), name
+
+    @pytest.mark.parametrize(
+        "reports_dir",
+        [" a", "a ", "a*", "a?", "~/x", "a[b]", "a{b}", "a b", "a:b", "a\tb"],
+    )
+    def test_security_sarif_cleanup_step_rejects_non_allowlisted_chars(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, reports_dir)
+        assert result.returncode != 0
+        assert "outside [A-Za-z0-9._/-]" in result.stdout
+        assert list(tmp_path.iterdir()) == []
+        assert result.github_output == ""
+
+    def test_security_sarif_cleanup_step_empty_input_uses_default(
+        self, security_scan_action, tmp_path
+    ):
+        """Composite inputs are always exported, so '' means the default dir"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, "")
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "security-reports").is_dir()
+
+    @pytest.mark.parametrize(
+        "reports_dir", ["security-reports", "out/security_reports.v2"]
+    )
+    def test_security_sarif_cleanup_step_accepts_allowlisted_values(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, reports_dir)
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / reports_dir).is_dir()
+        assert result.github_output == "reports_dir_ok=true\n"
+
+    @staticmethod
+    def _run_verify(
+        action: dict[str, Any], cwd: Path, reports_dir: str, sbom_file: str = ""
+    ) -> subprocess.CompletedProcess[str]:
+        step = next(
+            s for s in action["runs"]["steps"] if s.get("id") == "verify-reports-dir"
+        )
+        with tempfile.TemporaryDirectory() as out_dir:
+            out_file = Path(out_dir) / "github_output"
+            env = {
+                "PATH": os.environ["PATH"],
+                "REPORTS_DIR": reports_dir,
+                "SBOM_FILE": sbom_file,
+                "GITHUB_OUTPUT": str(out_file),
+            }
+            result = subprocess.run(  # noqa: S603 - repo-owned script under test
+                [
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-e",
+                    "-o",
+                    "pipefail",
+                    "-c",
+                    step["run"],
+                ],  # noqa: S607
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            result.github_output = (  # type: ignore[attr-defined]
+                out_file.read_text() if out_file.exists() else ""
+            )
+        return result
+
+    def test_verify_step_passes_for_regular_files(self, security_scan_action, tmp_path):
+        reports = tmp_path / "out" / "reports"
+        (reports / "sub").mkdir(parents=True)
+        (reports / "bandit.sarif").write_text("x")
+        (reports / "sub" / "sbom.syft.json").write_text("x")
+        result = self._run_verify(
+            security_scan_action,
+            tmp_path,
+            "out/reports",
+            "out/reports/sub/sbom.syft.json",
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.github_output == "reports_safe=true\n"
+
+    @pytest.mark.parametrize("link_kind", ["file", "dir", "dangling"])
+    def test_verify_step_fails_on_symlink_in_reports_dir(
+        self, security_scan_action, tmp_path, link_kind
+    ):
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        (reports / "ok.json").write_text("x")
+        secret = tmp_path / "secret"
+        secret.write_text("runner file")
+        target = {"file": secret, "dir": tmp_path, "dangling": tmp_path / "nope"}
+        (reports / "evil").symlink_to(target[link_kind])
+        result = self._run_verify(security_scan_action, tmp_path, "reports")
+        assert result.returncode != 0
+        assert "::error::Unsafe entry in reports dir" in result.stdout
+        assert "evil" in result.stdout
+        assert result.github_output == ""
+
+    def test_verify_step_fails_on_symlink_to_nested_dir_entry(
+        self, security_scan_action, tmp_path
+    ):
+        nested = tmp_path / "reports" / "a" / "b"
+        nested.mkdir(parents=True)
+        (nested / "link").symlink_to(tmp_path / "reports")
+        result = self._run_verify(security_scan_action, tmp_path, "reports")
+        assert result.returncode != 0
+        assert result.github_output == ""
+
+    @pytest.mark.parametrize(
+        "sbom_file", ["elsewhere/sbom.json", "reports/../elsewhere/sbom.json"]
+    )
+    def test_verify_step_rejects_sbom_outside_reports_dir(
+        self, security_scan_action, tmp_path, sbom_file
+    ):
+        (tmp_path / "reports").mkdir()
+        (tmp_path / "elsewhere").mkdir()
+        (tmp_path / "elsewhere" / "sbom.json").write_text("x")
+        result = self._run_verify(security_scan_action, tmp_path, "reports", sbom_file)
+        assert result.returncode != 0
+        assert "::error::Unsafe sbom-file" in result.stdout
+        assert result.github_output == ""
+
+    def test_verify_step_hostile_file_name_cannot_forge_commands(
+        self, security_scan_action, tmp_path
+    ):
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        (reports / "x\n::error::forged").symlink_to(tmp_path)
+        result = self._run_verify(security_scan_action, tmp_path, "reports")
+        assert result.returncode != 0
+        assert not any(
+            ln.startswith("::error::forged") for ln in result.stdout.splitlines()
+        )
 
     @classmethod
     def _run_cleanup(cls, run: str, cwd: Path, reports_dir: str) -> None:

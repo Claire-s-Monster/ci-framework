@@ -171,21 +171,15 @@ runs:
         REPORTS_DIR="${REPORTS_DIR:-security-reports}"
 
         # This step runs before Validate Inputs, so it vets the path itself:
-        # nothing may be created or deleted outside the workspace.
+        # nothing may be created or deleted outside the workspace. The
+        # allowlist also keeps the value inert for the uploaders, which trim
+        # whitespace, read the path as a glob and expand a leading '~'.
+        if [[ ! "$REPORTS_DIR" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+          echo "::error::Invalid REPORTS_DIR: contains characters outside [A-Za-z0-9._/-]"
+          exit 1
+        fi
         if [[ "$REPORTS_DIR" == -* ]]; then
           echo "::error::Invalid REPORTS_DIR: must not start with '-'"
-          exit 1
-        fi
-        if [[ "$REPORTS_DIR" == *$'\n'* || "$REPORTS_DIR" == *$'\r'* ]]; then
-          echo "::error::Invalid REPORTS_DIR: must not contain a newline or carriage return"
-          exit 1
-        fi
-        if [[ "$REPORTS_DIR" == *\\* ]]; then
-          echo "::error::Invalid REPORTS_DIR: must not contain a backslash"
-          exit 1
-        fi
-        if [[ "$REPORTS_DIR" =~ ^[A-Za-z]: ]]; then
-          echo "::error::Invalid REPORTS_DIR: must not start with a drive prefix"
           exit 1
         fi
         if [[ "$REPORTS_DIR" == /* ]]; then
@@ -306,7 +300,7 @@ runs:
         # A leading '-' in a path would be option injection into the scanners.
         # A newline or CR would let a path forge extra GITHUB_OUTPUT records
         # (the reports path is written to the step outputs).
-        for pair in PROJECT_DIR REPORTS_DIR CONFIG_FILE; do
+        for pair in PROJECT_DIR CONFIG_FILE; do
           if [[ "${!pair}" == -* ]]; then
             echo "::error::Invalid ${pair}: must not start with '-'"
             exit 1
@@ -317,13 +311,15 @@ runs:
           fi
         done
         # The reports path is created, cleaned and uploaded relative to the
-        # workspace, so it must stay inside it.
-        if [[ "$REPORTS_DIR" == *\\* ]]; then
-          echo "::error::Invalid REPORTS_DIR: must not contain a backslash"
+        # workspace, so it must stay inside it. One allowlist covers CR/LF,
+        # whitespace, glob characters, '~', backslash and ':' (the uploaders
+        # trim and glob their path input).
+        if [[ ! "$REPORTS_DIR" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+          echo "::error::Invalid REPORTS_DIR: contains characters outside [A-Za-z0-9._/-]"
           exit 1
         fi
-        if [[ "$REPORTS_DIR" =~ ^[A-Za-z]: ]]; then
-          echo "::error::Invalid REPORTS_DIR: must not start with a drive prefix"
+        if [[ "$REPORTS_DIR" == -* ]]; then
+          echo "::error::Invalid REPORTS_DIR: must not start with '-'"
           exit 1
         fi
         if [[ "$REPORTS_DIR" == /* ]]; then
@@ -1226,9 +1222,53 @@ runs:
                 sys.exit(0)
         EOF
 
+    # The artifact uploaders follow symlinks, so a symlink committed under the
+    # reports dir would archive its target (a runner file). Refuse any entry
+    # that is not a regular file or directory before anything is uploaded.
+    - name: Verify reports directory contains no symlinks
+      id: verify-reports-dir
+      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true'
+      shell: bash
+      env:
+        REPORTS_DIR: ${{ inputs.reports-dir }}
+        SBOM_FILE: ${{ steps.security-scan.outputs.sbom-file }}
+      run: |
+        REPORTS_DIR="${REPORTS_DIR:-security-reports}"
+
+        # %q keeps a hostile file name from forging workflow commands.
+        unsafe="$(find -P -- "./$REPORTS_DIR" ! -type f ! -type d -exec printf '%q\n' {} +)"
+        if [[ -n "$unsafe" ]]; then
+          while IFS= read -r entry; do
+            echo "::error::Unsafe entry in reports dir (symlink or special file): $entry"
+          done <<< "$unsafe"
+          exit 1
+        fi
+
+        # The SBOM is uploaded by path: it must sit inside the reports dir and
+        # be a regular file, not a symlink.
+        if [[ -n "$SBOM_FILE" ]]; then
+          sbom_rel="${SBOM_FILE#./}"
+          case "/$sbom_rel/" in
+            */../*)
+              echo "::error::Unsafe sbom-file: must not contain '..' components"
+              exit 1
+              ;;
+          esac
+          if [[ "$sbom_rel" != "${REPORTS_DIR#./}/"* ]]; then
+            echo "::error::Unsafe sbom-file: not inside the reports dir"
+            exit 1
+          fi
+          if [[ -L "$sbom_rel" || ( -e "$sbom_rel" && ! -f "$sbom_rel" ) ]]; then
+            echo "::error::Unsafe sbom-file: not a regular file"
+            exit 1
+          fi
+        fi
+
+        echo "reports_safe=true" >> "$GITHUB_OUTPUT"
+
     - name: Upload Security Reports
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
-      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true'
+      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true' && steps.verify-reports-dir.outputs.reports_safe == 'true'
       with:
         name: security-reports-${{ inputs.security-level }}
         path: ${{ inputs.reports-dir || 'security-reports' }}
@@ -1236,7 +1276,7 @@ runs:
 
     - name: Upload SARIF Results to GitHub Security
       uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
-      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true' && (inputs.sarif-upload == 'true' || inputs.sarif-upload == '') && steps.security-scan.outputs.sarif-file != ''
+      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true' && steps.verify-reports-dir.outputs.reports_safe == 'true' && (inputs.sarif-upload == 'true' || inputs.sarif-upload == '') && steps.security-scan.outputs.sarif-file != ''
       with:
         sarif_file: ${{ steps.security-scan.outputs.sarif-file }}
         category: security-scan-${{ inputs.security-level }}
@@ -1244,7 +1284,7 @@ runs:
 
     - name: Upload SBOM Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
-      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true' && inputs.sbom-generation == 'true' && steps.security-scan.outputs.sbom-file != ''
+      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true' && steps.verify-reports-dir.outputs.reports_safe == 'true' && inputs.sbom-generation == 'true' && steps.security-scan.outputs.sbom-file != ''
       with:
         name: sbom-${{ inputs.security-level }}
         path: ${{ steps.security-scan.outputs.sbom-file }}

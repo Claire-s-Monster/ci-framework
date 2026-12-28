@@ -286,6 +286,25 @@ def test_validation_accepts_defaults(action):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(
+    "reports_dir", ["security-reports", "out/security_reports.v2", "security-medium"]
+)
+def test_validation_accepts_allowlisted_reports_dir(action, reports_dir):
+    result = run_validation(action, REPORTS_DIR=reports_dir)
+    assert result.returncode == 0, result.stderr
+
+
+def test_validation_empty_reports_dir_uses_default(action):
+    result = run_validation(action, REPORTS_DIR="")
+    assert result.returncode == 0, result.stderr
+
+
+def test_validation_reports_dir_allowlist_message_is_specific(action):
+    result = run_validation(action, REPORTS_DIR="a b")
+    assert result.returncode != 0
+    assert "outside [A-Za-z0-9._/-]" in result.stdout
+
+
 def test_validation_accepts_normal_paths(action):
     result = run_validation(
         action,
@@ -331,6 +350,15 @@ def test_validation_rejects_payload_without_running_it(action, tmp_path):
         {"REPORTS_DIR": "C:reports"},
         {"REPORTS_DIR": "c:/reports"},
         {"REPORTS_DIR": "C:\\reports"},
+        {"REPORTS_DIR": " a"},
+        {"REPORTS_DIR": "a "},
+        {"REPORTS_DIR": " ../x"},
+        {"REPORTS_DIR": "a*"},
+        {"REPORTS_DIR": "a?"},
+        {"REPORTS_DIR": "~/x"},
+        {"REPORTS_DIR": "a[b]"},
+        {"REPORTS_DIR": "a{b}"},
+        {"REPORTS_DIR": "a:b"},
         {"PROJECT_DIR": "a\nb"},
         {"CONFIG_FILE": "a\nb"},
         {"CONFIG_FILE": "-c"},

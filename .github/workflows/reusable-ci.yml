@@ -549,7 +549,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: "Setup PIXI Environment"
-        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+        uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: ${{ inputs.pixi-version }}
           cache: false
@@ -1102,7 +1102,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       # cython-lint comes from the pixi environment (conda-forge), not pip (#386).
       - name: "Setup PIXI Environment"
-        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+        uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: ${{ inputs.pixi-version }}
           cache: false
@@ -1192,7 +1192,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: "Setup PIXI Environment"
-        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+        uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: ${{ inputs.pixi-version }}
           cache: false
@@ -1985,7 +1985,7 @@ jobs:
       # actions/setup-python removed here: `pixi run` uses the environment's
       # own interpreter, so the runner-installed one was never used (#251).
       - name: "Setup PIXI Environment"
-        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+        uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: ${{ inputs.pixi-version }}
           cache: false
@@ -2111,7 +2111,7 @@ jobs:
       # actions/setup-python removed here: `pixi run` uses the environment's
       # own interpreter, so the runner-installed one was never used (#251).
       - name: "Setup PIXI Environment"
-        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+        uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: ${{ inputs.pixi-version }}
           cache: false
@@ -2209,7 +2209,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: "Setup PIXI Environment"
-        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+        uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: ${{ inputs.pixi-version }}
           cache: false
@@ -2252,7 +2252,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - name: "Setup PIXI Environment"
-        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e  # v0.11.3
+        uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa  # v0.11.4
         with:
           pixi-version: ${{ inputs.pixi-version }}
           cache: false

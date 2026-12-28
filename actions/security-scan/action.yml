@@ -163,6 +163,7 @@ runs:
     # later step fails or is cancelled (#592, #594). Removes only regular files
     # and symlinks at fixed names, never directories.
     - name: Clear stale SARIF reports
+      id: clear-stale-sarif
       shell: bash
       env:
         REPORTS_DIR: ${{ inputs.reports-dir }}
@@ -177,6 +178,14 @@ runs:
         fi
         if [[ "$REPORTS_DIR" == *$'\n'* || "$REPORTS_DIR" == *$'\r'* ]]; then
           echo "::error::Invalid REPORTS_DIR: must not contain a newline or carriage return"
+          exit 1
+        fi
+        if [[ "$REPORTS_DIR" == *\\* ]]; then
+          echo "::error::Invalid REPORTS_DIR: must not contain a backslash"
+          exit 1
+        fi
+        if [[ "$REPORTS_DIR" =~ ^[A-Za-z]: ]]; then
+          echo "::error::Invalid REPORTS_DIR: must not start with a drive prefix"
           exit 1
         fi
         if [[ "$REPORTS_DIR" == /* ]]; then
@@ -206,9 +215,9 @@ runs:
 
         mkdir -p -- "$REPORTS_DIR"
         workspace_real="$(pwd -P)"
-        reports_real="$(cd -- "$REPORTS_DIR" && pwd -P)"
+        reports_real="$(CDPATH='' cd -P -- "./$REPORTS_DIR" && pwd -P)"
         case "$reports_real/" in
-          "$workspace_real"/*) ;;
+          "${workspace_real%/}/"*) ;;
           *)
             echo "::error::Invalid REPORTS_DIR: resolves outside the workspace"
             exit 1
@@ -220,6 +229,9 @@ runs:
             rm -f -- "$REPORTS_DIR/$stale_sarif"
           fi
         done
+
+        # Steps that read reports-dir under always() are gated on this output.
+        echo "reports_dir_ok=true" >> "$GITHUB_OUTPUT"
 
     # Runs right after the cleanup so an invalid input fails fast, before any
     # setup or tool installation, and before any value reaches an option or output.
@@ -306,6 +318,14 @@ runs:
         done
         # The reports path is created, cleaned and uploaded relative to the
         # workspace, so it must stay inside it.
+        if [[ "$REPORTS_DIR" == *\\* ]]; then
+          echo "::error::Invalid REPORTS_DIR: must not contain a backslash"
+          exit 1
+        fi
+        if [[ "$REPORTS_DIR" =~ ^[A-Za-z]: ]]; then
+          echo "::error::Invalid REPORTS_DIR: must not start with a drive prefix"
+          exit 1
+        fi
         if [[ "$REPORTS_DIR" == /* ]]; then
           echo "::error::Invalid REPORTS_DIR: must be a relative path"
           exit 1
@@ -1208,7 +1228,7 @@ runs:
 
     - name: Upload Security Reports
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
-      if: always()
+      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true'
       with:
         name: security-reports-${{ inputs.security-level }}
         path: ${{ inputs.reports-dir || 'security-reports' }}
@@ -1216,7 +1236,7 @@ runs:
 
     - name: Upload SARIF Results to GitHub Security
       uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
-      if: always() && (inputs.sarif-upload == 'true' || inputs.sarif-upload == '') && steps.security-scan.outputs.sarif-file != ''
+      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true' && (inputs.sarif-upload == 'true' || inputs.sarif-upload == '') && steps.security-scan.outputs.sarif-file != ''
       with:
         sarif_file: ${{ steps.security-scan.outputs.sarif-file }}
         category: security-scan-${{ inputs.security-level }}
@@ -1224,7 +1244,7 @@ runs:
 
     - name: Upload SBOM Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
-      if: always() && inputs.sbom-generation == 'true' && steps.security-scan.outputs.sbom-file != ''
+      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true' && inputs.sbom-generation == 'true' && steps.security-scan.outputs.sbom-file != ''
       with:
         name: sbom-${{ inputs.security-level }}
         path: ${{ steps.security-scan.outputs.sbom-file }}

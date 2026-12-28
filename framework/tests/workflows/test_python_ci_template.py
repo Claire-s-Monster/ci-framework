@@ -12,6 +12,7 @@ import itertools
 import json
 import os
 import subprocess
+import tempfile
 import textwrap
 from collections.abc import Callable
 from pathlib import Path
@@ -865,15 +866,94 @@ class TestSecurityIntegration:
     def _run_cleanup_raw(
         run: str, cwd: Path, reports_dir: str
     ) -> subprocess.CompletedProcess[str]:
-        env = {"PATH": os.environ["PATH"], "REPORTS_DIR": reports_dir}
-        return subprocess.run(  # noqa: S603 - repo-owned script under test
-            ["bash", "-c", run],  # noqa: S607
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as out_dir:
+            out_file = Path(out_dir) / "github_output"
+            env = {
+                "PATH": os.environ["PATH"],
+                "REPORTS_DIR": reports_dir,
+                "GITHUB_OUTPUT": str(out_file),
+            }
+            # The flags GitHub passes to a composite `shell: bash` step.
+            result = subprocess.run(  # noqa: S603 - repo-owned script under test
+                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", run],  # noqa: S607
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            result.github_output = (  # type: ignore[attr-defined]
+                out_file.read_text() if out_file.exists() else ""
+            )
+        return result
+
+    @pytest.mark.parametrize(
+        "reports_dir", ["out\nsuccess=true", "out\rsuccess=true", "a\nb/c"]
+    )
+    def test_security_sarif_cleanup_step_rejects_cr_lf_before_mkdir(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        """CR/LF is refused before any directory is created"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, reports_dir)
+        assert result.returncode != 0
+        assert "::error::" in result.stdout
+        assert list(tmp_path.iterdir()) == []
+        assert result.github_output == ""
+
+    @pytest.mark.parametrize(
+        "reports_dir",
+        ["a\\b", "..\\outside", "C:reports", "C:/reports", "c:\\reports", "z:"],
+    )
+    def test_security_sarif_cleanup_step_rejects_backslash_and_drive_prefix(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        """Backslashes and Windows drive prefixes are refused before mkdir"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, reports_dir)
+        assert result.returncode != 0
+        assert "::error::" in result.stdout
+        assert list(tmp_path.iterdir()) == []
+        assert result.github_output == ""
+
+    def test_security_sarif_cleanup_step_emits_ok_output_only_on_success(
+        self, security_scan_action, tmp_path
+    ):
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, "fresh")
+        assert result.returncode == 0, result.stderr
+        assert result.github_output == "reports_dir_ok=true\n"
+
+    def test_security_sarif_cleanup_step_ignores_cdpath(
+        self, security_scan_action, tmp_path
+    ):
+        """CDPATH must not redirect the containment check"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        (tmp_path / "decoy" / "fresh").mkdir(parents=True)
+        run = f"export CDPATH={tmp_path / 'decoy'}\n{run}"
+        result = self._run_cleanup_raw(run, tmp_path, "fresh")
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "fresh").is_dir()
+
+    def test_security_always_steps_gated_on_reports_dir_ok(self, security_scan_action):
+        """Every always() step that reads reports-dir is gated on the cleanup
+        step's reports_dir_ok output (parsed from the YAML)"""
+        steps = security_scan_action["runs"]["steps"]
+        cleanup_id = steps[0]["id"]
+        gate = f"steps.{cleanup_id}.outputs.reports_dir_ok == 'true'"
+        gated = {
+            "Upload Security Reports",
+            "Upload SARIF Results to GitHub Security",
+            "Upload SBOM Artifact",
+        }
+        found = set()
+        for step in steps:
+            if step.get("name") in gated:
+                conds = [c.strip() for c in step["if"].split("&&")]
+                assert "always()" in conds, step["name"]
+                assert gate in conds, step["name"]
+                found.add(step["name"])
+        assert found == gated
 
     @classmethod
     def _run_cleanup(cls, run: str, cwd: Path, reports_dir: str) -> None:

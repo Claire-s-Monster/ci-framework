@@ -320,6 +320,10 @@ def test_validation_rejects_payload_without_running_it(action, tmp_path):
     [
         {"PROJECT_DIR": "--help"},
         {"REPORTS_DIR": "-x"},
+        {"REPORTS_DIR": "/abs/reports"},
+        {"REPORTS_DIR": "../reports"},
+        {"REPORTS_DIR": "a/../b"},
+        {"REPORTS_DIR": "a/.."},
         {"REPORTS_DIR": "out\nsuccess=true"},
         {"REPORTS_DIR": "out\rsuccess=true"},
         {"PROJECT_DIR": "a\nb"},

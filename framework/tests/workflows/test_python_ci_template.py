@@ -752,7 +752,8 @@ class TestSecurityIntegration:
         run = first["run"]
         for name in ("security-unified.sarif", *_owned_sarif(security_scan_script)):
             assert name in run
-        assert 'mkdir -p "$REPORTS_DIR"' in run
+        assert 'mkdir -p -- "$REPORTS_DIR"' in run
+        assert 'rm -f -- "$REPORTS_DIR/$stale_sarif"' in run
         assert '-f "$REPORTS_DIR/$stale_sarif"' in run
         assert '-L "$REPORTS_DIR/$stale_sarif"' in run
         assert first["env"] == {"REPORTS_DIR": "${{ inputs.reports-dir }}"}
@@ -777,7 +778,7 @@ class TestSecurityIntegration:
         reports = tmp_path / "security-reports"
         if reports_arg == "given":
             reports = tmp_path / "custom" / "reports"
-            env_value = str(reports)
+            env_value = "custom/reports"
         else:
             env_value = ""  # unset input: the script falls back to security-reports
         reports.mkdir(parents=True)
@@ -803,19 +804,69 @@ class TestSecurityIntegration:
         is left untouched and does not fail the step"""
         run = security_scan_action["runs"]["steps"][0]["run"]
         fresh = tmp_path / "fresh"
-        self._run_cleanup(run, tmp_path, str(fresh))
+        self._run_cleanup(run, tmp_path, "fresh")
         assert fresh.is_dir()
 
         collision = fresh / "trivy.sarif"
         collision.mkdir()
         (collision / "inner.txt").write_text("keep")
-        self._run_cleanup(run, tmp_path, str(fresh))
+        self._run_cleanup(run, tmp_path, "fresh")
         assert (collision / "inner.txt").read_text() == "keep"
 
+    def test_security_sarif_cleanup_step_nested_path_clears_owned_files(
+        self, security_scan_action, tmp_path
+    ):
+        """A valid nested relative path still clears the owned SARIF files"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        reports = tmp_path / "out" / "security-reports"
+        reports.mkdir(parents=True)
+        for name in ("bandit", "semgrep", "trivy", "security-unified"):
+            (reports / f"{name}.sarif").write_text("stale")
+        self._run_cleanup(run, tmp_path, "out/security-reports")
+        assert sorted(p.name for p in reports.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "reports_dir",
+        ["../outside", "{outside}", "-rf", "a/../b", "link", "link/sub"],
+    )
+    def test_security_sarif_cleanup_step_rejects_unsafe_reports_dir(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        """Traversal, absolute, option-like and symlinked paths fail the step and
+        leave SARIF outside the workspace untouched"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        cwd = tmp_path / "work"
+        cwd.mkdir()
+        outside = tmp_path / "outside"
+        (outside / "sub").mkdir(parents=True)
+        for planted in (outside / "bandit.sarif", outside / "sub" / "bandit.sarif"):
+            planted.write_text("outside")
+        (cwd / "link").symlink_to(outside, target_is_directory=True)
+
+        result = self._run_cleanup_raw(
+            run, cwd, reports_dir.replace("{outside}", str(outside))
+        )
+
+        assert result.returncode != 0
+        assert "::error::" in result.stdout
+        assert (outside / "bandit.sarif").read_text() == "outside"
+        assert (outside / "sub" / "bandit.sarif").read_text() == "outside"
+        assert not (cwd / "-rf").exists()
+        assert not (cwd / "a").exists()
+
+    def test_security_sarif_cleanup_step_uses_option_terminators(
+        self, security_scan_action
+    ):
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        assert "mkdir -p --" in run
+        assert "rm -f --" in run
+
     @staticmethod
-    def _run_cleanup(run: str, cwd: Path, reports_dir: str) -> None:
+    def _run_cleanup_raw(
+        run: str, cwd: Path, reports_dir: str
+    ) -> subprocess.CompletedProcess[str]:
         env = {"PATH": os.environ["PATH"], "REPORTS_DIR": reports_dir}
-        result = subprocess.run(  # noqa: S603 - repo-owned script under test
+        return subprocess.run(  # noqa: S603 - repo-owned script under test
             ["bash", "-c", run],  # noqa: S607
             cwd=cwd,
             env=env,
@@ -823,6 +874,10 @@ class TestSecurityIntegration:
             text=True,
             check=False,
         )
+
+    @classmethod
+    def _run_cleanup(cls, run: str, cwd: Path, reports_dir: str) -> None:
+        result = cls._run_cleanup_raw(run, cwd, reports_dir)
         assert result.returncode == 0, result.stderr
 
     def test_security_sarif_stale_per_tool_not_merged(

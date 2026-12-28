@@ -168,10 +168,56 @@ runs:
         REPORTS_DIR: ${{ inputs.reports-dir }}
       run: |
         REPORTS_DIR="${REPORTS_DIR:-security-reports}"
-        mkdir -p "$REPORTS_DIR"
+
+        # This step runs before Validate Inputs, so it vets the path itself:
+        # nothing may be created or deleted outside the workspace.
+        if [[ "$REPORTS_DIR" == -* ]]; then
+          echo "::error::Invalid REPORTS_DIR: must not start with '-'"
+          exit 1
+        fi
+        if [[ "$REPORTS_DIR" == *$'\n'* || "$REPORTS_DIR" == *$'\r'* ]]; then
+          echo "::error::Invalid REPORTS_DIR: must not contain a newline or carriage return"
+          exit 1
+        fi
+        if [[ "$REPORTS_DIR" == /* ]]; then
+          echo "::error::Invalid REPORTS_DIR: must be a relative path"
+          exit 1
+        fi
+        case "/$REPORTS_DIR/" in
+          */../*)
+            echo "::error::Invalid REPORTS_DIR: must not contain '..' components"
+            exit 1
+            ;;
+        esac
+
+        # No existing component of the path may be a symlink.
+        IFS=/ read -r -a reports_parts <<< "$REPORTS_DIR"
+        walked=""
+        for part in "${reports_parts[@]}"; do
+          if [[ -z "$part" || "$part" == "." ]]; then
+            continue
+          fi
+          walked="${walked:+$walked/}$part"
+          if [[ -L "$walked" ]]; then
+            echo "::error::Invalid REPORTS_DIR: '$walked' is a symlink"
+            exit 1
+          fi
+        done
+
+        mkdir -p -- "$REPORTS_DIR"
+        workspace_real="$(pwd -P)"
+        reports_real="$(cd -- "$REPORTS_DIR" && pwd -P)"
+        case "$reports_real/" in
+          "$workspace_real"/*) ;;
+          *)
+            echo "::error::Invalid REPORTS_DIR: resolves outside the workspace"
+            exit 1
+            ;;
+        esac
+
         for stale_sarif in security-unified.sarif bandit.sarif semgrep.sarif trivy.sarif; do
           if [[ -f "$REPORTS_DIR/$stale_sarif" || -L "$REPORTS_DIR/$stale_sarif" ]]; then
-            rm -f "$REPORTS_DIR/$stale_sarif"
+            rm -f -- "$REPORTS_DIR/$stale_sarif"
           fi
         done
 
@@ -258,6 +304,18 @@ runs:
             exit 1
           fi
         done
+        # The reports path is created, cleaned and uploaded relative to the
+        # workspace, so it must stay inside it.
+        if [[ "$REPORTS_DIR" == /* ]]; then
+          echo "::error::Invalid REPORTS_DIR: must be a relative path"
+          exit 1
+        fi
+        case "/$REPORTS_DIR/" in
+          */../*)
+            echo "::error::Invalid REPORTS_DIR: must not contain '..' components"
+            exit 1
+            ;;
+        esac
         # END input validation
 
     - name: Setup Python

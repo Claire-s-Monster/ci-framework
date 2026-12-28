@@ -11,6 +11,7 @@ import ast
 import itertools
 import json
 import os
+import subprocess
 import textwrap
 from collections.abc import Callable
 from pathlib import Path
@@ -27,6 +28,7 @@ pytest_plugins = ["pytest_workflow"]
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SECURITY_SCAN_ACTION = REPO_ROOT / "actions" / "security-scan" / "action.yml"
 SECURITY_SCAN_STEP = "Execute Security Scans"
+CLEANUP_STEP = "Clear stale SARIF reports"
 _HEREDOC_OPEN = "python3 << 'EOF'"
 
 
@@ -72,12 +74,43 @@ def _compile_method(
     return namespace[name]
 
 
+def _sarif_json(name: str, rule_id: str) -> str:
+    """A minimal one-run SARIF document."""
+    run = {"tool": {"driver": {"name": name}}, "results": [{"ruleId": rule_id}]}
+    return json.dumps({"version": "2.1.0", "runs": [run]})
+
+
 def _write_sarif(reports: Path, name: str, rule_id: str) -> None:
     """Write a minimal one-run SARIF file `<name>.sarif`."""
-    run = {"tool": {"driver": {"name": name}}, "results": [{"ruleId": rule_id}]}
-    (reports / f"{name}.sarif").write_text(
-        json.dumps({"version": "2.1.0", "runs": [run]})
+    (reports / f"{name}.sarif").write_text(_sarif_json(name, rule_id))
+
+
+def _real_scanner(script: str, reports: Path, fake_subprocess: Any = None) -> Any:
+    """Instance of the embedded SecurityScanner class, built by its own __init__.
+
+    Only `subprocess` is replaced; `from __future__ import annotations` keeps the
+    class's type hints from needing the rest of the module's imports.
+    """
+    cls = _class_node(ast.parse(script), "SecurityScanner")
+    source = textwrap.dedent(
+        "\n".join(script.splitlines()[cls.lineno - 1 : cls.end_lineno])
     )
+    namespace: dict[str, Any] = {
+        "json": json,
+        "Path": Path,
+        "subprocess": fake_subprocess,
+        "CONFIG_FILE": "",
+        "SECURITY_CONFIGS": {
+            "medium": {"bandit_severity": "low", "timeout_per_tool": 5}
+        },
+        "_flag": lambda name, default="false": name != "SBOM_GENERATION",
+        "_escape_annotation": lambda s: s,
+    }
+    exec(  # noqa: S102 - repo-owned source
+        compile("from __future__ import annotations\n" + source, "<scanner>", "exec"),
+        namespace,
+    )
+    return namespace["SecurityScanner"]("medium", reports, reports)
 
 
 def _owned_sarif(script: str) -> tuple[str, ...]:
@@ -93,24 +126,21 @@ def _owned_sarif(script: str) -> tuple[str, ...]:
 def _scanner(
     script: str, reports: Path, sarif_written: set[str] | None = None
 ) -> SimpleNamespace:
-    """Scanner stand-in whose `_remove_stale_unified_sarif` is the real method."""
-    scanner = SimpleNamespace(
-        reports_dir=reports,
-        sarif_written=set(sarif_written or ()),
-        OWNED_SARIF=_owned_sarif(script),
-    )
-    helper = _compile_method(script, "_remove_stale_unified_sarif")
-    scanner._remove_stale_unified_sarif = lambda: helper(scanner)
+    """The real SecurityScanner (its __init__ supplies `sarif_written`), with the
+    given file names then recorded as written this run."""
+    scanner = _real_scanner(script, reports)
+    scanner.sarif_written.update(sarif_written or ())
     return scanner
 
 
 def _run_tool(
     script: str, reports: Path, method: str, write: bool, sarif_rc: int = 0
-) -> SimpleNamespace:
-    """Run a real run_<tool> method with subprocess mocked.
+) -> Any:
+    """Run a real run_<tool> method on the real class with subprocess mocked.
 
     JSON/SBOM commands write a minimal JSON file; SARIF commands write a SARIF
-    file named after the tool only when `write`, and return `sarif_rc`.
+    file, to the path parsed from the command's own output option, only when
+    `write`, and return `sarif_rc`.
     """
     tool = method.removeprefix("run_")
 
@@ -120,34 +150,14 @@ def _run_tool(
         )
         if any(a in ("sarif", "--sarif") for a in cmd):
             if write:
-                _write_sarif(reports, tool, f"{tool}-rule")
+                out.write_text(_sarif_json(tool, f"{tool}-rule"))
             return SimpleNamespace(returncode=sarif_rc, stdout="", stderr="")
         out.write_text('{"results": []}')
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     fake_subprocess = SimpleNamespace(run=fake_run, TimeoutExpired=TimeoutError)
-    func = _compile_method(
-        script,
-        method,
-        {
-            "subprocess": fake_subprocess,
-            "CONFIG_FILE": "",
-            "_flag": lambda name, default="false": name != "SBOM_GENERATION",
-            "_escape_annotation": lambda s: s,
-        },
-    )
-    scanner = SimpleNamespace(
-        reports_dir=reports,
-        project_dir=reports,
-        sarif_written=set(),
-        OWNED_SARIF=_owned_sarif(script),
-        config={"bandit_severity": "low", "timeout_per_tool": 5},
-        results={},
-        vulnerabilities={"critical": 0, "high": 0, "medium": 0, "low": 0},
-        tools_executed=[],
-        failed_tools=[],
-    )
-    func(scanner)
+    scanner = _real_scanner(script, reports, fake_subprocess)
+    getattr(scanner, method)()
     return scanner
 
 
@@ -732,45 +742,88 @@ class TestSecurityIntegration:
         helper(_scanner(security_scan_script, tmp_path))
         assert collision.is_dir()
 
-    def test_security_sarif_stale_removed_in_setup_before_scan(
-        self, security_scan_action
+    def test_security_sarif_stale_removed_in_first_step(
+        self, security_scan_action, security_scan_script
     ):
-        """Setup removes a leftover unified file right after mkdir, before any
-        step that can fail, so the always() artifact upload cannot ship it (#592)"""
-        scripts = [
-            s["run"]
-            for s in security_scan_action["runs"]["steps"]
-            if 'mkdir -p "$REPORTS_DIR"' in s.get("run", "")
-        ]
-        assert len(scripts) == 1
-        script = scripts[0]
-        mkdir_at = script.index('mkdir -p "$REPORTS_DIR"')
-        rm_at = script.index('rm -f "$REPORTS_DIR/security-unified.sarif"')
-        assert mkdir_at < rm_at < script.index("pixi install")
-        # Also before the config-file check, which can exit early (#594).
-        assert rm_at < script.index("config-file not found")
+        """The first step of the action clears the unified file and the three
+        action-owned per-tool files, before any step that can fail (#592, #594)"""
+        first = security_scan_action["runs"]["steps"][0]
+        assert first["name"] == CLEANUP_STEP
+        run = first["run"]
+        for name in ("security-unified.sarif", *_owned_sarif(security_scan_script)):
+            assert name in run
+        assert 'mkdir -p "$REPORTS_DIR"' in run
+        assert '-f "$REPORTS_DIR/$stale_sarif"' in run
+        assert '-L "$REPORTS_DIR/$stale_sarif"' in run
+        assert first["env"] == {"REPORTS_DIR": "${{ inputs.reports-dir }}"}
+        assert "${{" not in run
 
-    def test_security_sarif_per_tool_removed_in_setup_before_scan(
-        self, security_scan_action
-    ):
-        """Setup also removes leftover per-tool SARIF after mkdir, before pixi
-        install, naming exactly the three action-owned files (#594)"""
-        scripts = [
-            s["run"]
+        # The scan step no longer carries its own copy of the clear.
+        scan = next(
+            s
             for s in security_scan_action["runs"]["steps"]
-            if 'mkdir -p "$REPORTS_DIR"' in s.get("run", "")
-        ]
-        assert len(scripts) == 1
-        script = scripts[0]
-        loop_at = script.index(
-            "for stale_sarif in bandit.sarif semgrep.sarif trivy.sarif"
+            if s.get("name") == SECURITY_SCAN_STEP
         )
-        rm_at = script.index('rm -f "$REPORTS_DIR/$stale_sarif"', loop_at)
-        assert script.index('mkdir -p "$REPORTS_DIR"') < loop_at < rm_at
-        assert rm_at < script.index("pixi install")
-        guard = script[loop_at:rm_at]
-        assert '-f "$REPORTS_DIR/$stale_sarif"' in guard
-        assert '-L "$REPORTS_DIR/$stale_sarif"' in guard
+        assert "stale_sarif" not in scan["run"]
+        assert "rm -f" not in scan["run"].split(_HEREDOC_OPEN)[0]
+
+    @pytest.mark.parametrize("reports_arg", ["given", "default"])
+    def test_security_sarif_cleanup_step_behaviour(
+        self, security_scan_action, tmp_path, reports_arg
+    ):
+        """Run the real cleanup script with bash: stale owned and unified files
+        (regular or symlink) go, other tools' SARIF and directories stay"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        reports = tmp_path / "security-reports"
+        if reports_arg == "given":
+            reports = tmp_path / "custom" / "reports"
+            env_value = str(reports)
+        else:
+            env_value = ""  # unset input: the script falls back to security-reports
+        reports.mkdir(parents=True)
+        for name in ("bandit", "semgrep", "security-unified"):
+            (reports / f"{name}.sarif").write_text("stale")
+        keep = tmp_path / "keep.sarif"
+        keep.write_text("target")
+        (reports / "trivy.sarif").symlink_to(keep)
+        (reports / "grype.sarif").write_text("other tool")
+
+        self._run_cleanup(run, tmp_path, env_value)
+
+        for name in ("bandit", "semgrep", "trivy", "security-unified"):
+            assert not (reports / f"{name}.sarif").is_symlink()
+            assert not (reports / f"{name}.sarif").exists()
+        assert keep.read_text() == "target", "a symlink is removed, never followed"
+        assert (reports / "grype.sarif").read_text() == "other tool"
+
+    def test_security_sarif_cleanup_step_creates_dir_and_spares_directories(
+        self, security_scan_action, tmp_path
+    ):
+        """A missing reports dir is created; a directory named like an owned file
+        is left untouched and does not fail the step"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        fresh = tmp_path / "fresh"
+        self._run_cleanup(run, tmp_path, str(fresh))
+        assert fresh.is_dir()
+
+        collision = fresh / "trivy.sarif"
+        collision.mkdir()
+        (collision / "inner.txt").write_text("keep")
+        self._run_cleanup(run, tmp_path, str(fresh))
+        assert (collision / "inner.txt").read_text() == "keep"
+
+    @staticmethod
+    def _run_cleanup(run: str, cwd: Path, reports_dir: str) -> None:
+        env = {"PATH": os.environ["PATH"], "REPORTS_DIR": reports_dir}
+        result = subprocess.run(  # noqa: S603 - repo-owned script under test
+            ["bash", "-c", run],  # noqa: S607
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
 
     def test_security_sarif_stale_per_tool_not_merged(
         self, security_scan_script, tmp_path
@@ -846,6 +899,38 @@ class TestSecurityIntegration:
         scanner = _run_tool(security_scan_script, tmp_path, method, write=False)
         assert scanner.sarif_written == set()
         assert not (tmp_path / sarif_name).exists()
+
+    @pytest.mark.parametrize("write", [False, True])
+    @pytest.mark.parametrize(
+        ("method", "sarif_name"),
+        [
+            ("run_bandit", "bandit.sarif"),
+            ("run_semgrep", "semgrep.sarif"),
+            ("run_trivy", "trivy.sarif"),
+        ],
+    )
+    def test_security_tool_unremovable_stale_sarif_not_recorded_or_merged(
+        self, security_scan_script, tmp_path, capsys, method, sarif_name, write
+    ):
+        """If the stale file cannot be unlinked it is not treated as fresh, even
+        when the tool then rewrites it: not recorded, warned about, not merged (#594)"""
+        stale = tmp_path / sarif_name
+        stale.write_text(_sarif_json("stale", "stale-rule"))
+
+        with patch.object(Path, "unlink", side_effect=OSError("read-only")):
+            scanner = _run_tool(security_scan_script, tmp_path, method, write=write)
+
+        assert scanner.sarif_written == set()
+        assert f"stale {sarif_name} could not be removed" in capsys.readouterr().out
+        assert scanner.generate_unified_sarif() == ""
+        assert not (tmp_path / "security-unified.sarif").exists()
+
+    def test_security_scanner_init_provides_sarif_written(self, security_scan_script):
+        """The scanner under test is the real class: its own __init__ creates the
+        empty `sarif_written` set that the tool methods rely on"""
+        scanner = _real_scanner(security_scan_script, Path("."))
+        assert scanner.sarif_written == set()
+        assert scanner.OWNED_SARIF == _owned_sarif(security_scan_script)
 
     def test_security_sarif_is_uploaded_by_action(self, security_scan_action):
         """The action exposes the SARIF path and uploads exactly that file"""

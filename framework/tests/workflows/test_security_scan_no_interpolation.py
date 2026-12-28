@@ -221,7 +221,8 @@ def test_validate_step_env_wired(action):
 
 def test_validation_precedes_all_setup_and_install_steps(action):
     names = [s.get("name") for s in action["runs"]["steps"]]
-    assert names[0] == "Validate Inputs"
+    # The SARIF cleanup (#592, #594) deliberately runs even before validation.
+    assert names[:2] == ["Clear stale SARIF reports", "Validate Inputs"]
     for later in ("Setup Python", "Install pixi", "Install Security Tools"):
         assert names.index("Validate Inputs") < names.index(later), later
 

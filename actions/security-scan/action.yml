@@ -158,8 +158,25 @@ outputs:
 runs:
   using: 'composite'
   steps:
-    # Runs first so an invalid input fails fast, before any setup or tool
-    # installation, and before any value reaches a path, option or output.
+    # Runs before everything else, so SARIF left by an earlier run can never be
+    # uploaded as current results by the always() artifact steps, even if a
+    # later step fails or is cancelled (#592, #594). Removes only regular files
+    # and symlinks at fixed names, never directories.
+    - name: Clear stale SARIF reports
+      shell: bash
+      env:
+        REPORTS_DIR: ${{ inputs.reports-dir }}
+      run: |
+        REPORTS_DIR="${REPORTS_DIR:-security-reports}"
+        mkdir -p "$REPORTS_DIR"
+        for stale_sarif in security-unified.sarif bandit.sarif semgrep.sarif trivy.sarif; do
+          if [[ -f "$REPORTS_DIR/$stale_sarif" || -L "$REPORTS_DIR/$stale_sarif" ]]; then
+            rm -f "$REPORTS_DIR/$stale_sarif"
+          fi
+        done
+
+    # Runs right after the cleanup so an invalid input fails fast, before any
+    # setup or tool installation, and before any value reaches an option or output.
     - name: Validate Inputs
       shell: bash
       env:
@@ -389,21 +406,8 @@ runs:
         echo "🔄 Parallel: $PARALLEL"
         echo "📁 Project: $PROJECT_DIR"
 
-        # Create reports directory
+        # Create reports directory (stale SARIF is cleared by the first step)
         mkdir -p "$REPORTS_DIR"
-
-        # Drop a unified SARIF left by an earlier run before anything can fail
-        # or be cancelled (including the config-file check below), so the
-        # always() artifact upload never ships it as current results (#592).
-        if [[ -f "$REPORTS_DIR/security-unified.sarif" || -L "$REPORTS_DIR/security-unified.sarif" ]]; then
-          rm -f "$REPORTS_DIR/security-unified.sarif"
-        fi
-        # Same for per-tool SARIF left by an earlier run (#594).
-        for stale_sarif in bandit.sarif semgrep.sarif trivy.sarif; do
-          if [[ -f "$REPORTS_DIR/$stale_sarif" || -L "$REPORTS_DIR/$stale_sarif" ]]; then
-            rm -f "$REPORTS_DIR/$stale_sarif"
-          fi
-        done
 
         # config-file must point at a real file when given - silently
         # ignoring a typo'd path is the exact defect being fixed here (#273).
@@ -576,6 +580,8 @@ runs:
                             sarif_file.unlink()
                     except OSError:
                         pass
+                    # A file that survives the unlink is stale, not fresh (#594).
+                    existed_before = sarif_file.exists() or sarif_file.is_symlink()
                     sarif_result = subprocess.run(
                         sarif_cmd, timeout=60, capture_output=True, text=True
                     )
@@ -592,6 +598,11 @@ runs:
                             "bandit-sarif-formatter to include bandit findings in "
                             "code scanning. Details: "
                             f"{_escape_annotation(sarif_result.stderr.strip())}"
+                        )
+                    elif existed_before:
+                        print(
+                            f"::warning::stale {sarif_file.name} could not be "
+                            "removed and will not be merged"
                         )
                     else:
                         self.sarif_written.add(sarif_file.name)
@@ -805,8 +816,14 @@ runs:
                             sarif_file.unlink()
                     except OSError:
                         pass
+                    existed_before = sarif_file.exists() or sarif_file.is_symlink()
                     subprocess.run(sarif_cmd, timeout=60, capture_output=True)
-                    if sarif_file.exists():
+                    if existed_before:
+                        print(
+                            f"::warning::stale {sarif_file.name} could not be "
+                            "removed and will not be merged"
+                        )
+                    elif sarif_file.exists():
                         self.sarif_written.add(sarif_file.name)
 
                     # Parse results
@@ -870,8 +887,14 @@ runs:
                             sarif_file.unlink()
                     except OSError:
                         pass
+                    existed_before = sarif_file.exists() or sarif_file.is_symlink()
                     subprocess.run(sarif_cmd, timeout=60, capture_output=True)
-                    if sarif_file.exists():
+                    if existed_before:
+                        print(
+                            f"::warning::stale {sarif_file.name} could not be "
+                            "removed and will not be merged"
+                        )
+                    elif sarif_file.exists():
                         self.sarif_written.add(sarif_file.name)
 
                     # Generate SBOM if requested

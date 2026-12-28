@@ -579,7 +579,7 @@ class TestSecurityScanConfigFile:
         """
         source = SECURITY_SCAN_YML.read_text()
         snippet = _extract(
-            source, 'if [[ -n "$CONFIG_FILE"', "# Create reports directory"
+            source, 'if [[ -n "$CONFIG_FILE"', "# Install security environment"
         )
 
         result = subprocess.run(
@@ -596,7 +596,7 @@ class TestSecurityScanConfigFile:
         """The same bash guard must be a no-op once the file actually exists."""
         source = SECURITY_SCAN_YML.read_text()
         snippet = _extract(
-            source, 'if [[ -n "$CONFIG_FILE"', "# Create reports directory"
+            source, 'if [[ -n "$CONFIG_FILE"', "# Install security environment"
         )
         config_path = tmp_path / "bandit.yaml"
         config_path.write_text("")

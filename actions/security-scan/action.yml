@@ -389,19 +389,12 @@ runs:
         echo "🔄 Parallel: $PARALLEL"
         echo "📁 Project: $PROJECT_DIR"
 
-        # config-file must point at a real file when given - silently
-        # ignoring a typo'd path is the exact defect being fixed here (#273).
-        if [[ -n "$CONFIG_FILE" && ! -f "$CONFIG_FILE" ]]; then
-          echo "❌ config-file not found: $CONFIG_FILE" >&2
-          exit 1
-        fi
-
         # Create reports directory
         mkdir -p "$REPORTS_DIR"
 
         # Drop a unified SARIF left by an earlier run before anything can fail
-        # or be cancelled, so the always() artifact upload never ships it as
-        # current results (#592).
+        # or be cancelled (including the config-file check below), so the
+        # always() artifact upload never ships it as current results (#592).
         if [[ -f "$REPORTS_DIR/security-unified.sarif" || -L "$REPORTS_DIR/security-unified.sarif" ]]; then
           rm -f "$REPORTS_DIR/security-unified.sarif"
         fi
@@ -411,6 +404,13 @@ runs:
             rm -f "$REPORTS_DIR/$stale_sarif"
           fi
         done
+
+        # config-file must point at a real file when given - silently
+        # ignoring a typo'd path is the exact defect being fixed here (#273).
+        if [[ -n "$CONFIG_FILE" && ! -f "$CONFIG_FILE" ]]; then
+          echo "❌ config-file not found: $CONFIG_FILE" >&2
+          exit 1
+        fi
 
         # Install security environment using PIXI. The manifest comes from
         # project-dir so a nested project installs its own environment (#558);
@@ -571,10 +571,18 @@ runs:
                     if CONFIG_FILE:
                         sarif_cmd += ["-c", CONFIG_FILE]
 
+                    try:
+                        if sarif_file.is_file() or sarif_file.is_symlink():
+                            sarif_file.unlink()
+                    except OSError:
+                        pass
                     sarif_result = subprocess.run(
                         sarif_cmd, timeout=60, capture_output=True, text=True
                     )
-                    if sarif_result.returncode != 0 or not sarif_file.exists():
+                    # bandit exits 1 whenever it finds issues, so recording
+                    # depends on this run having written the file, not on the
+                    # return code (#594).
+                    if not sarif_file.exists():
                         # bandit only emits SARIF when bandit-sarif-formatter is
                         # installed; without it this exits 2 and writes nothing.
                         # Report it rather than leaving an empty gap in the
@@ -792,6 +800,11 @@ runs:
                         "--sarif", "--output", str(sarif_file),
                         str(self.project_dir)
                     ]
+                    try:
+                        if sarif_file.is_file() or sarif_file.is_symlink():
+                            sarif_file.unlink()
+                    except OSError:
+                        pass
                     subprocess.run(sarif_cmd, timeout=60, capture_output=True)
                     if sarif_file.exists():
                         self.sarif_written.add(sarif_file.name)
@@ -852,6 +865,11 @@ runs:
                         "--output", str(sarif_file),
                         str(self.project_dir)
                     ]
+                    try:
+                        if sarif_file.is_file() or sarif_file.is_symlink():
+                            sarif_file.unlink()
+                    except OSError:
+                        pass
                     subprocess.run(sarif_cmd, timeout=60, capture_output=True)
                     if sarif_file.exists():
                         self.sarif_written.add(sarif_file.name)

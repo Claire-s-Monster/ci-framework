@@ -69,9 +69,33 @@ def _compile_method(script: str, name: str) -> Callable[..., Any]:
     return namespace[name]
 
 
-def _scanner(script: str, reports: Path) -> SimpleNamespace:
+def _write_sarif(reports: Path, name: str, rule_id: str) -> None:
+    """Write a minimal one-run SARIF file `<name>.sarif`."""
+    run = {"tool": {"driver": {"name": name}}, "results": [{"ruleId": rule_id}]}
+    (reports / f"{name}.sarif").write_text(
+        json.dumps({"version": "2.1.0", "runs": [run]})
+    )
+
+
+def _owned_sarif(script: str) -> tuple[str, ...]:
+    """The scanner's real OWNED_SARIF class constant."""
+    for node in ast.walk(ast.parse(script)):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "OWNED_SARIF" for t in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    raise LookupError("OWNED_SARIF not found in scanner script")
+
+
+def _scanner(
+    script: str, reports: Path, sarif_written: set[str] | None = None
+) -> SimpleNamespace:
     """Scanner stand-in whose `_remove_stale_unified_sarif` is the real method."""
-    scanner = SimpleNamespace(reports_dir=reports)
+    scanner = SimpleNamespace(
+        reports_dir=reports,
+        sarif_written=set(sarif_written or ()),
+        OWNED_SARIF=_owned_sarif(script),
+    )
     helper = _compile_method(script, "_remove_stale_unified_sarif")
     scanner._remove_stale_unified_sarif = lambda: helper(scanner)
     return scanner
@@ -572,7 +596,7 @@ class TestSecurityIntegration:
                     }
                 )
             )
-        scanner = _scanner(security_scan_script, reports)
+        scanner = _scanner(security_scan_script, reports, {"bandit.sarif"})
 
         unified_path = method(scanner)
 
@@ -617,7 +641,7 @@ class TestSecurityIntegration:
         (tmp_path / "bandit.sarif").write_text(
             json.dumps({"version": "2.1.0", "runs": [{"fresh": True}]})
         )
-        result = method(_scanner(security_scan_script, tmp_path))
+        result = method(_scanner(security_scan_script, tmp_path, {"bandit.sarif"}))
         assert result == str(stale)
         assert json.loads(stale.read_text())["runs"] == [{"fresh": True}]
 
@@ -673,6 +697,74 @@ class TestSecurityIntegration:
         mkdir_at = script.index('mkdir -p "$REPORTS_DIR"')
         rm_at = script.index('rm -f "$REPORTS_DIR/security-unified.sarif"')
         assert mkdir_at < rm_at < script.index("pixi install")
+
+    def test_security_sarif_per_tool_removed_in_setup_before_scan(
+        self, security_scan_action
+    ):
+        """Setup also removes leftover per-tool SARIF after mkdir, before pixi
+        install, naming exactly the three action-owned files (#594)"""
+        scripts = [
+            s["run"]
+            for s in security_scan_action["runs"]["steps"]
+            if 'mkdir -p "$REPORTS_DIR"' in s.get("run", "")
+        ]
+        assert len(scripts) == 1
+        script = scripts[0]
+        loop_at = script.index(
+            "for stale_sarif in bandit.sarif semgrep.sarif trivy.sarif"
+        )
+        rm_at = script.index('rm -f "$REPORTS_DIR/$stale_sarif"', loop_at)
+        assert script.index('mkdir -p "$REPORTS_DIR"') < loop_at < rm_at
+        assert rm_at < script.index("pixi install")
+        guard = script[loop_at:rm_at]
+        assert '-f "$REPORTS_DIR/$stale_sarif"' in guard
+        assert '-L "$REPORTS_DIR/$stale_sarif"' in guard
+
+    def test_security_sarif_stale_per_tool_not_merged(
+        self, security_scan_script, tmp_path
+    ):
+        """A leftover semgrep.sarif from a tool that did not run is ignored while
+        the current-run bandit.sarif is merged (#594)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        _write_sarif(tmp_path, "semgrep", "semgrep-stale-rule")
+        _write_sarif(tmp_path, "bandit", "bandit-rule")
+        scanner = _scanner(security_scan_script, tmp_path, {"bandit.sarif"})
+
+        unified = json.loads(Path(method(scanner)).read_text())
+
+        assert [r["tool"]["driver"]["name"] for r in unified["runs"]] == ["bandit"]
+        rule_ids = [res["ruleId"] for run in unified["runs"] for res in run["results"]]
+        assert rule_ids == ["bandit-rule"]
+
+    def test_security_sarif_only_stale_per_tool_yields_no_unified(
+        self, security_scan_script, tmp_path
+    ):
+        """Leftover owned SARIF with nothing written this run produces no unified
+        file, matching the no-runs path (#594)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        for name in ("bandit", "semgrep", "trivy"):
+            _write_sarif(tmp_path, name, f"{name}-stale")
+        assert method(_scanner(security_scan_script, tmp_path)) == ""
+        assert not (tmp_path / "security-unified.sarif").exists()
+
+    @pytest.mark.parametrize(
+        ("method", "sarif_name"),
+        [
+            ("run_bandit", "bandit.sarif"),
+            ("run_semgrep", "semgrep.sarif"),
+            ("run_trivy", "trivy.sarif"),
+        ],
+    )
+    def test_security_tool_records_sarif_written(
+        self, security_scan_script, method, sarif_name
+    ):
+        """Each SARIF-writing tool adds its file to self.sarif_written (#594)"""
+        func = _find_function(ast.parse(security_scan_script), method)
+        assert f'"{sarif_name}"' in ast.unparse(func).replace("'", '"')
+        assert any(
+            isinstance(c, ast.Call) and ast.unparse(c.func) == "self.sarif_written.add"
+            for c in ast.walk(func)
+        )
 
     def test_security_sarif_is_uploaded_by_action(self, security_scan_action):
         """The action exposes the SARIF path and uploads exactly that file"""

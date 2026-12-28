@@ -405,6 +405,12 @@ runs:
         if [[ -f "$REPORTS_DIR/security-unified.sarif" || -L "$REPORTS_DIR/security-unified.sarif" ]]; then
           rm -f "$REPORTS_DIR/security-unified.sarif"
         fi
+        # Same for per-tool SARIF left by an earlier run (#594).
+        for stale_sarif in bandit.sarif semgrep.sarif trivy.sarif; do
+          if [[ -f "$REPORTS_DIR/$stale_sarif" || -L "$REPORTS_DIR/$stale_sarif" ]]; then
+            rm -f "$REPORTS_DIR/$stale_sarif"
+          fi
+        done
 
         # Install security environment using PIXI. The manifest comes from
         # project-dir so a nested project installs its own environment (#558);
@@ -514,7 +520,11 @@ runs:
             )
 
         class SecurityScanner:
+            # Per-tool SARIF this action writes; merged only if written this run (#594).
+            OWNED_SARIF = ("bandit.sarif", "semgrep.sarif", "trivy.sarif")
+
             def __init__(self, security_level: str, project_dir: Path, reports_dir: Path):
+                self.sarif_written = set()
                 self.security_level = security_level
                 self.project_dir = project_dir
                 self.reports_dir = reports_dir
@@ -575,6 +585,8 @@ runs:
                             "code scanning. Details: "
                             f"{_escape_annotation(sarif_result.stderr.strip())}"
                         )
+                    else:
+                        self.sarif_written.add(sarif_file.name)
 
                     # Parse results
                     if output_file.exists():
@@ -781,6 +793,8 @@ runs:
                         str(self.project_dir)
                     ]
                     subprocess.run(sarif_cmd, timeout=60, capture_output=True)
+                    if sarif_file.exists():
+                        self.sarif_written.add(sarif_file.name)
 
                     # Parse results
                     if output_file.exists():
@@ -839,6 +853,8 @@ runs:
                         str(self.project_dir)
                     ]
                     subprocess.run(sarif_cmd, timeout=60, capture_output=True)
+                    if sarif_file.exists():
+                        self.sarif_written.add(sarif_file.name)
 
                     # Generate SBOM if requested
                     if _flag("SBOM_GENERATION", "false"):
@@ -897,10 +913,14 @@ runs:
                 }
 
                 # Collect all SARIF files (excluding any prior unified output)
-                sarif_files = [
-                    f for f in self.reports_dir.glob("*.sarif")
-                    if f.name != "security-unified.sarif"
-                ]
+                sarif_files = []
+                for f in self.reports_dir.glob("*.sarif"):
+                    if f.name == "security-unified.sarif":
+                        continue
+                    if f.name in self.OWNED_SARIF and f.name not in self.sarif_written:
+                        print(f"ignoring stale {f.name} from an earlier run (#594)")
+                        continue
+                    sarif_files.append(f)
 
                 for sarif_file in sarif_files:
                     try:

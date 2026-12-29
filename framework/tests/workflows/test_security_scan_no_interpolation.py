@@ -216,12 +216,14 @@ def test_comment_step_env_wired(action):
 
 def test_validate_step_env_wired(action):
     step = step_named(action, "Validate Inputs")
-    assert step["env"] == SCAN_ENV_EXPECTED
+    # LC_ALL is a literal, not an input: it pins the ASCII allowlist ranges.
+    assert step["env"] == {**SCAN_ENV_EXPECTED, "LC_ALL": "C"}
 
 
 def test_validation_precedes_all_setup_and_install_steps(action):
     names = [s.get("name") for s in action["runs"]["steps"]]
-    assert names[0] == "Validate Inputs"
+    # The SARIF cleanup (#592, #594) deliberately runs even before validation.
+    assert names[:2] == ["Clear stale SARIF reports", "Validate Inputs"]
     for later in ("Setup Python", "Install pixi", "Install Security Tools"):
         assert names.index("Validate Inputs") < names.index(later), later
 
@@ -285,6 +287,25 @@ def test_validation_accepts_defaults(action):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(
+    "reports_dir", ["security-reports", "out/security_reports.v2", "security-medium"]
+)
+def test_validation_accepts_allowlisted_reports_dir(action, reports_dir):
+    result = run_validation(action, REPORTS_DIR=reports_dir)
+    assert result.returncode == 0, result.stderr
+
+
+def test_validation_empty_reports_dir_uses_default(action):
+    result = run_validation(action, REPORTS_DIR="")
+    assert result.returncode == 0, result.stderr
+
+
+def test_validation_reports_dir_allowlist_message_is_specific(action):
+    result = run_validation(action, REPORTS_DIR="a b")
+    assert result.returncode != 0
+    assert "outside [A-Za-z0-9._/-]" in result.stdout
+
+
 def test_validation_accepts_normal_paths(action):
     result = run_validation(
         action,
@@ -319,8 +340,26 @@ def test_validation_rejects_payload_without_running_it(action, tmp_path):
     [
         {"PROJECT_DIR": "--help"},
         {"REPORTS_DIR": "-x"},
+        {"REPORTS_DIR": "/abs/reports"},
+        {"REPORTS_DIR": "../reports"},
+        {"REPORTS_DIR": "a/../b"},
+        {"REPORTS_DIR": "a/.."},
         {"REPORTS_DIR": "out\nsuccess=true"},
         {"REPORTS_DIR": "out\rsuccess=true"},
+        {"REPORTS_DIR": "a\\b"},
+        {"REPORTS_DIR": "..\\outside"},
+        {"REPORTS_DIR": "C:reports"},
+        {"REPORTS_DIR": "c:/reports"},
+        {"REPORTS_DIR": "C:\\reports"},
+        {"REPORTS_DIR": " a"},
+        {"REPORTS_DIR": "a "},
+        {"REPORTS_DIR": " ../x"},
+        {"REPORTS_DIR": "a*"},
+        {"REPORTS_DIR": "a?"},
+        {"REPORTS_DIR": "~/x"},
+        {"REPORTS_DIR": "a[b]"},
+        {"REPORTS_DIR": "a{b}"},
+        {"REPORTS_DIR": "a:b"},
         {"PROJECT_DIR": "a\nb"},
         {"CONFIG_FILE": "a\nb"},
         {"CONFIG_FILE": "-c"},

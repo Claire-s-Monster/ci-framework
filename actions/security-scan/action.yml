@@ -158,8 +158,90 @@ outputs:
 runs:
   using: 'composite'
   steps:
-    # Runs first so an invalid input fails fast, before any setup or tool
-    # installation, and before any value reaches a path, option or output.
+    # Runs before everything else, so SARIF left by an earlier run can never be
+    # uploaded as current results by the always() artifact steps, even if a
+    # later step fails or is cancelled (#592, #594). Removes only regular files
+    # and symlinks at fixed names, never directories.
+    - name: Clear stale SARIF reports
+      id: clear-stale-sarif
+      shell: bash
+      env:
+        REPORTS_DIR: ${{ inputs.reports-dir }}
+        # Bracket ranges in the allowlist must mean ASCII, whatever the runner locale.
+        LC_ALL: C
+      run: |
+        REPORTS_DIR="${REPORTS_DIR:-security-reports}"
+
+        # This step runs before Validate Inputs, so it vets the path itself:
+        # nothing may be created or deleted outside the workspace. The
+        # allowlist also keeps the value inert for the uploaders, which trim
+        # whitespace, read the path as a glob and expand a leading '~'.
+        if [[ ! "$REPORTS_DIR" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+          echo "::error::Invalid REPORTS_DIR: contains characters outside [A-Za-z0-9._/-]"
+          exit 1
+        fi
+        if [[ "$REPORTS_DIR" == -* ]]; then
+          echo "::error::Invalid REPORTS_DIR: must not start with '-'"
+          exit 1
+        fi
+        if [[ "$REPORTS_DIR" == /* ]]; then
+          echo "::error::Invalid REPORTS_DIR: must be a relative path"
+          exit 1
+        fi
+        case "/$REPORTS_DIR/" in
+          */../*)
+            echo "::error::Invalid REPORTS_DIR: must not contain '..' components"
+            exit 1
+            ;;
+        esac
+
+        # No existing component of the path may be a symlink.
+        IFS=/ read -r -a reports_parts <<< "$REPORTS_DIR"
+        walked=""
+        has_name=false
+        for part in "${reports_parts[@]}"; do
+          if [[ -z "$part" || "$part" == "." ]]; then
+            continue
+          fi
+          has_name=true
+          walked="${walked:+$walked/}$part"
+          if [[ -L "$walked" ]]; then
+            echo "::error::Invalid REPORTS_DIR: '$walked' is a symlink"
+            exit 1
+          fi
+        done
+        # '.', './' and './.' name the workspace root, which must never be uploaded.
+        if [[ "$has_name" != "true" ]]; then
+          echo "::error::Invalid REPORTS_DIR: must name a directory below the workspace root"
+          exit 1
+        fi
+
+        mkdir -p -- "$REPORTS_DIR"
+        workspace_real="$(pwd -P)"
+        reports_real="$(CDPATH='' cd -P -- "./$REPORTS_DIR" && pwd -P)"
+        if [[ "${reports_real%/}" == "${workspace_real%/}" ]]; then
+          echo "::error::Invalid REPORTS_DIR: resolves to the workspace root"
+          exit 1
+        fi
+        case "$reports_real/" in
+          "${workspace_real%/}/"*) ;;
+          *)
+            echo "::error::Invalid REPORTS_DIR: resolves outside the workspace"
+            exit 1
+            ;;
+        esac
+
+        for stale_sarif in security-unified.sarif bandit.sarif semgrep.sarif trivy.sarif; do
+          if [[ -f "$REPORTS_DIR/$stale_sarif" || -L "$REPORTS_DIR/$stale_sarif" ]]; then
+            rm -f -- "$REPORTS_DIR/$stale_sarif"
+          fi
+        done
+
+        # Steps that read reports-dir under always() are gated on this output.
+        echo "reports_dir_ok=true" >> "$GITHUB_OUTPUT"
+
+    # Runs right after the cleanup so an invalid input fails fast, before any
+    # setup or tool installation, and before any value reaches an option or output.
     - name: Validate Inputs
       shell: bash
       env:
@@ -179,6 +261,8 @@ runs:
         ENABLE_TRIVY: ${{ inputs.enable-trivy }}
         SARIF_UPLOAD: ${{ inputs.sarif-upload }}
         SBOM_GENERATION: ${{ inputs.sbom-generation }}
+        # Bracket ranges in the allowlists must mean ASCII, whatever the runner locale.
+        LC_ALL: C
       run: |
         set -e
 
@@ -231,7 +315,7 @@ runs:
         # A leading '-' in a path would be option injection into the scanners.
         # A newline or CR would let a path forge extra GITHUB_OUTPUT records
         # (the reports path is written to the step outputs).
-        for pair in PROJECT_DIR REPORTS_DIR CONFIG_FILE; do
+        for pair in PROJECT_DIR CONFIG_FILE; do
           if [[ "${!pair}" == -* ]]; then
             echo "::error::Invalid ${pair}: must not start with '-'"
             exit 1
@@ -241,6 +325,40 @@ runs:
             exit 1
           fi
         done
+        # The reports path is created, cleaned and uploaded relative to the
+        # workspace, so it must stay inside it. One allowlist covers CR/LF,
+        # whitespace, glob characters, '~', backslash and ':' (the uploaders
+        # trim and glob their path input).
+        if [[ ! "$REPORTS_DIR" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+          echo "::error::Invalid REPORTS_DIR: contains characters outside [A-Za-z0-9._/-]"
+          exit 1
+        fi
+        if [[ "$REPORTS_DIR" == -* ]]; then
+          echo "::error::Invalid REPORTS_DIR: must not start with '-'"
+          exit 1
+        fi
+        if [[ "$REPORTS_DIR" == /* ]]; then
+          echo "::error::Invalid REPORTS_DIR: must be a relative path"
+          exit 1
+        fi
+        case "/$REPORTS_DIR/" in
+          */../*)
+            echo "::error::Invalid REPORTS_DIR: must not contain '..' components"
+            exit 1
+            ;;
+        esac
+        # '.', './' and './.' name the workspace root, which must never be uploaded.
+        has_name=false
+        IFS=/ read -r -a reports_parts <<< "$REPORTS_DIR"
+        for part in "${reports_parts[@]}"; do
+          if [[ -n "$part" && "$part" != "." ]]; then
+            has_name=true
+          fi
+        done
+        if [[ "$has_name" != "true" ]]; then
+          echo "::error::Invalid REPORTS_DIR: must name a directory below the workspace root"
+          exit 1
+        fi
         # END input validation
 
     - name: Setup Python
@@ -389,21 +507,14 @@ runs:
         echo "🔄 Parallel: $PARALLEL"
         echo "📁 Project: $PROJECT_DIR"
 
+        # Create reports directory (stale SARIF is cleared by the first step)
+        mkdir -p "$REPORTS_DIR"
+
         # config-file must point at a real file when given - silently
         # ignoring a typo'd path is the exact defect being fixed here (#273).
         if [[ -n "$CONFIG_FILE" && ! -f "$CONFIG_FILE" ]]; then
           echo "❌ config-file not found: $CONFIG_FILE" >&2
           exit 1
-        fi
-
-        # Create reports directory
-        mkdir -p "$REPORTS_DIR"
-
-        # Drop a unified SARIF left by an earlier run before anything can fail
-        # or be cancelled, so the always() artifact upload never ships it as
-        # current results (#592).
-        if [[ -f "$REPORTS_DIR/security-unified.sarif" || -L "$REPORTS_DIR/security-unified.sarif" ]]; then
-          rm -f "$REPORTS_DIR/security-unified.sarif"
         fi
 
         # Install security environment using PIXI. The manifest comes from
@@ -514,7 +625,11 @@ runs:
             )
 
         class SecurityScanner:
+            # Per-tool SARIF this action writes; merged only if written this run (#594).
+            OWNED_SARIF = ("bandit.sarif", "semgrep.sarif", "trivy.sarif")
+
             def __init__(self, security_level: str, project_dir: Path, reports_dir: Path):
+                self.sarif_written = set()
                 self.security_level = security_level
                 self.project_dir = project_dir
                 self.reports_dir = reports_dir
@@ -561,10 +676,20 @@ runs:
                     if CONFIG_FILE:
                         sarif_cmd += ["-c", CONFIG_FILE]
 
+                    try:
+                        if sarif_file.is_file() or sarif_file.is_symlink():
+                            sarif_file.unlink()
+                    except OSError:
+                        pass
+                    # A file that survives the unlink is stale, not fresh (#594).
+                    existed_before = sarif_file.exists() or sarif_file.is_symlink()
                     sarif_result = subprocess.run(
                         sarif_cmd, timeout=60, capture_output=True, text=True
                     )
-                    if sarif_result.returncode != 0 or not sarif_file.exists():
+                    # bandit exits 1 whenever it finds issues, so recording
+                    # depends on this run having written the file, not on the
+                    # return code (#594).
+                    if not sarif_file.exists():
                         # bandit only emits SARIF when bandit-sarif-formatter is
                         # installed; without it this exits 2 and writes nothing.
                         # Report it rather than leaving an empty gap in the
@@ -575,6 +700,13 @@ runs:
                             "code scanning. Details: "
                             f"{_escape_annotation(sarif_result.stderr.strip())}"
                         )
+                    elif existed_before:
+                        print(
+                            f"::warning::stale {sarif_file.name} could not be "
+                            "removed and will not be merged"
+                        )
+                    else:
+                        self.sarif_written.add(sarif_file.name)
 
                     # Parse results
                     if output_file.exists():
@@ -780,7 +912,20 @@ runs:
                         "--sarif", "--output", str(sarif_file),
                         str(self.project_dir)
                     ]
+                    try:
+                        if sarif_file.is_file() or sarif_file.is_symlink():
+                            sarif_file.unlink()
+                    except OSError:
+                        pass
+                    existed_before = sarif_file.exists() or sarif_file.is_symlink()
                     subprocess.run(sarif_cmd, timeout=60, capture_output=True)
+                    if existed_before:
+                        print(
+                            f"::warning::stale {sarif_file.name} could not be "
+                            "removed and will not be merged"
+                        )
+                    elif sarif_file.exists():
+                        self.sarif_written.add(sarif_file.name)
 
                     # Parse results
                     if output_file.exists():
@@ -838,7 +983,20 @@ runs:
                         "--output", str(sarif_file),
                         str(self.project_dir)
                     ]
+                    try:
+                        if sarif_file.is_file() or sarif_file.is_symlink():
+                            sarif_file.unlink()
+                    except OSError:
+                        pass
+                    existed_before = sarif_file.exists() or sarif_file.is_symlink()
                     subprocess.run(sarif_cmd, timeout=60, capture_output=True)
+                    if existed_before:
+                        print(
+                            f"::warning::stale {sarif_file.name} could not be "
+                            "removed and will not be merged"
+                        )
+                    elif sarif_file.exists():
+                        self.sarif_written.add(sarif_file.name)
 
                     # Generate SBOM if requested
                     if _flag("SBOM_GENERATION", "false"):
@@ -897,10 +1055,14 @@ runs:
                 }
 
                 # Collect all SARIF files (excluding any prior unified output)
-                sarif_files = [
-                    f for f in self.reports_dir.glob("*.sarif")
-                    if f.name != "security-unified.sarif"
-                ]
+                sarif_files = []
+                for f in self.reports_dir.glob("*.sarif"):
+                    if f.name == "security-unified.sarif":
+                        continue
+                    if f.name in self.OWNED_SARIF and f.name not in self.sarif_written:
+                        print(f"ignoring stale {f.name} from an earlier run (#594)")
+                        continue
+                    sarif_files.append(f)
 
                 for sarif_file in sarif_files:
                     try:
@@ -1087,9 +1249,67 @@ runs:
                 sys.exit(0)
         EOF
 
+    # The artifact uploaders follow symlinks, so a symlink committed under the
+    # reports dir would archive its target (a runner file). Refuse any entry
+    # that is not a regular file or directory before anything is uploaded.
+    - name: Verify reports directory contains no symlinks
+      id: verify-reports-dir
+      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true'
+      shell: bash
+      env:
+        REPORTS_DIR: ${{ inputs.reports-dir }}
+        SBOM_FILE: ${{ steps.security-scan.outputs.sbom-file }}
+      run: |
+        REPORTS_DIR="${REPORTS_DIR:-security-reports}"
+
+        # %q keeps a hostile file name from forging workflow commands.
+        # A hard link would archive another file's content under a safe name.
+        unsafe="$(find -P -- "./$REPORTS_DIR" \( ! -type f ! -type d -o -type f -links +1 \) -exec printf '%q\n' {} +)"
+        if [[ -n "$unsafe" ]]; then
+          while IFS= read -r entry; do
+            echo "::error::Unsafe entry in reports dir (symlink, special file or hard link): $entry"
+          done <<< "$unsafe"
+          exit 1
+        fi
+
+        # The SBOM is uploaded by path: it must sit inside the reports dir and
+        # be a regular file, not a symlink. Compare resolved directories, not
+        # strings: the scanner normalises the path ('reports/' -> 'reports').
+        if [[ -n "$SBOM_FILE" ]]; then
+          sbom_rel="${SBOM_FILE#./}"
+          case "/$sbom_rel/" in
+            */../*)
+              echo "::error::Unsafe sbom-file: must not contain '..' components"
+              exit 1
+              ;;
+          esac
+          if [[ "$sbom_rel" == /* ]]; then
+            echo "::error::Unsafe sbom-file: must be a relative path"
+            exit 1
+          fi
+          reports_real="$(CDPATH='' cd -P -- "./$REPORTS_DIR" && pwd -P)"
+          if ! sbom_dir_real="$(CDPATH='' cd -P -- "./$(dirname -- "$sbom_rel")" 2>/dev/null && pwd -P)"; then
+            echo "::error::Unsafe sbom-file: directory does not exist"
+            exit 1
+          fi
+          case "$sbom_dir_real/" in
+            "${reports_real%/}/"*) ;;
+            *)
+              echo "::error::Unsafe sbom-file: not inside the reports dir"
+              exit 1
+              ;;
+          esac
+          if [[ -L "$sbom_rel" || ( -e "$sbom_rel" && ! -f "$sbom_rel" ) ]]; then
+            echo "::error::Unsafe sbom-file: not a regular file"
+            exit 1
+          fi
+        fi
+
+        echo "reports_safe=true" >> "$GITHUB_OUTPUT"
+
     - name: Upload Security Reports
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
-      if: always()
+      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true' && steps.verify-reports-dir.outputs.reports_safe == 'true'
       with:
         name: security-reports-${{ inputs.security-level }}
         path: ${{ inputs.reports-dir || 'security-reports' }}
@@ -1097,7 +1317,7 @@ runs:
 
     - name: Upload SARIF Results to GitHub Security
       uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
-      if: always() && (inputs.sarif-upload == 'true' || inputs.sarif-upload == '') && steps.security-scan.outputs.sarif-file != ''
+      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true' && steps.verify-reports-dir.outputs.reports_safe == 'true' && (inputs.sarif-upload == 'true' || inputs.sarif-upload == '') && steps.security-scan.outputs.sarif-file != ''
       with:
         sarif_file: ${{ steps.security-scan.outputs.sarif-file }}
         category: security-scan-${{ inputs.security-level }}
@@ -1105,7 +1325,7 @@ runs:
 
     - name: Upload SBOM Artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
-      if: always() && inputs.sbom-generation == 'true' && steps.security-scan.outputs.sbom-file != ''
+      if: always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true' && steps.verify-reports-dir.outputs.reports_safe == 'true' && inputs.sbom-generation == 'true' && steps.security-scan.outputs.sbom-file != ''
       with:
         name: sbom-${{ inputs.security-level }}
         path: ${{ steps.security-scan.outputs.sbom-file }}

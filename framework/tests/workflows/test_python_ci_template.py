@@ -11,6 +11,9 @@ import ast
 import itertools
 import json
 import os
+import re
+import subprocess
+import tempfile
 import textwrap
 from collections.abc import Callable
 from pathlib import Path
@@ -27,7 +30,145 @@ pytest_plugins = ["pytest_workflow"]
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SECURITY_SCAN_ACTION = REPO_ROOT / "actions" / "security-scan" / "action.yml"
 SECURITY_SCAN_STEP = "Execute Security Scans"
+CLEANUP_STEP = "Clear stale SARIF reports"
 _HEREDOC_OPEN = "python3 << 'EOF'"
+_IF_TOKEN = re.compile(
+    r"\s*(?:(?P<op>&&|\|\||==|!=|\(|\))|(?P<fn>always\(\))"
+    r"|'(?P<lit>[^']*)'|(?P<path>[A-Za-z_][\w-]*(?:\.[\w-]+)+))"
+)
+
+
+def _tokenize_if(expr: str) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while expr[pos:].strip():
+        m = _IF_TOKEN.match(expr, pos)
+        if m is None:
+            raise ValueError(f"unrecognised term at {expr[pos:]!r} in {expr!r}")
+        kind = m.lastgroup or ""
+        tokens.append((kind, m.group(kind)))
+        pos = m.end()
+    return tokens
+
+
+def _if_paths(expr: str) -> dict[str, set[str]]:
+    """Context paths in ``expr`` mapped to the literals they are compared with."""
+    toks = _tokenize_if(expr)
+    paths: dict[str, set[str]] = {}
+    for kind, text in toks:
+        if kind == "path":
+            paths.setdefault(text, set())
+    for i, (kind, text) in enumerate(toks):
+        if (
+            kind == "lit"
+            and i >= 2
+            and toks[i - 1][0] == "op"
+            and toks[i - 2][0] == "path"
+        ):
+            paths[toks[i - 2][1]].add(text)
+    return paths
+
+
+def _eval_if(expr: str, always: bool, values: dict[str, str]) -> bool:
+    """Evaluate the &&, ||, ==, !=, (), 'literal' subset used by step ``if:``.
+
+    Anything outside that subset raises ValueError, so a step condition this
+    evaluator cannot model fails the test instead of passing it.
+    """
+    toks = _tokenize_if(expr)
+    idx = 0
+
+    def peek() -> tuple[str, str]:
+        return toks[idx] if idx < len(toks) else ("end", "")
+
+    def take() -> tuple[str, str]:
+        nonlocal idx
+        tok = peek()
+        idx += 1
+        return tok
+
+    def parse_or() -> bool:
+        result = parse_and()
+        while peek() == ("op", "||"):
+            take()
+            result = parse_and() or result
+        return result
+
+    def parse_and() -> bool:
+        result = parse_primary()
+        while peek() == ("op", "&&"):
+            take()
+            result = parse_primary() and result
+        return result
+
+    def parse_primary() -> bool:
+        kind, text = take()
+        if (kind, text) == ("op", "("):
+            result = parse_or()
+            if take() != ("op", ")"):
+                raise ValueError(f"missing ')' in {expr!r}")
+            return result
+        if kind == "fn":
+            return always
+        if kind == "path":
+            op = take()
+            lit = take()
+            if op[0] != "op" or op[1] not in ("==", "!=") or lit[0] != "lit":
+                raise ValueError(f"unsupported comparison on {text!r} in {expr!r}")
+            # GitHub compares strings case-insensitively.
+            same = values[text].lower() == lit[1].lower()
+            return same == (op[1] == "==")
+        raise ValueError(f"unexpected {text!r} in {expr!r}")
+
+    result = parse_or()
+    if idx != len(toks):
+        raise ValueError(f"trailing tokens in {expr!r}")
+    return result
+
+
+def _other_value(lits: set[str]) -> str:
+    """A sample value equal (ignoring case) to none of ``lits``."""
+    taken = {lit.lower() for lit in lits}
+    other = "other"
+    while other in taken:
+        other += "_"
+    return other
+
+
+def _if_contexts(expr: str) -> list[dict[str, str]]:
+    """Every combination of sample values for the context paths in ``expr``."""
+    paths = _if_paths(expr)
+    domains = {
+        p: sorted(lits | {"true", "", _other_value(lits)}) for p, lits in paths.items()
+    }
+    names = sorted(domains)
+    return [
+        dict(zip(names, combo, strict=True))
+        for combo in itertools.product(*(domains[n] for n in names))
+    ]
+
+
+def _if_can_run_without(expr: str, gate_path: str) -> bool:
+    """True if some context makes ``expr`` true while ``gate_path != 'true'``."""
+    assert gate_path in _if_paths(expr), f"{gate_path} is not referenced by {expr!r}"
+    return any(
+        _eval_if(expr, always, values)
+        for values in _if_contexts(expr)
+        if values[gate_path] != "true"
+        for always in (True, False)
+    )
+
+
+def _if_can_run_with(expr: str, gate_paths: list[str]) -> bool:
+    """True if some context makes ``expr`` true while every gate is 'true'."""
+    for gate in gate_paths:
+        assert gate in _if_paths(expr), f"{gate} is not referenced by {expr!r}"
+    return any(
+        _eval_if(expr, always, values)
+        for values in _if_contexts(expr)
+        if all(values[g] == "true" for g in gate_paths)
+        for always in (True, False)
+    )
 
 
 @pytest.fixture(scope="module")
@@ -60,20 +201,102 @@ def _find_function(tree: ast.AST, name: str) -> ast.FunctionDef:
     raise LookupError(f"function {name!r} not found in scanner script")
 
 
-def _compile_method(script: str, name: str) -> Callable[..., Any]:
+def _compile_method(
+    script: str, name: str, extra: dict[str, Any] | None = None
+) -> Callable[..., Any]:
     """Compile one scanner method into a plain callable taking `self` first."""
     func = _find_function(ast.parse(script), name)
     lines = script.splitlines()[func.lineno - 1 : func.end_lineno]
     namespace: dict[str, Any] = {"json": json, "Path": Path, "Any": Any, "Dict": dict}
+    namespace.update(extra or {})
     exec(textwrap.dedent("\n".join(lines)), namespace)  # noqa: S102 - repo-owned source
     return namespace[name]
 
 
-def _scanner(script: str, reports: Path) -> SimpleNamespace:
-    """Scanner stand-in whose `_remove_stale_unified_sarif` is the real method."""
-    scanner = SimpleNamespace(reports_dir=reports)
-    helper = _compile_method(script, "_remove_stale_unified_sarif")
-    scanner._remove_stale_unified_sarif = lambda: helper(scanner)
+def _sarif_json(name: str, rule_id: str) -> str:
+    """A minimal one-run SARIF document."""
+    run = {"tool": {"driver": {"name": name}}, "results": [{"ruleId": rule_id}]}
+    return json.dumps({"version": "2.1.0", "runs": [run]})
+
+
+def _write_sarif(reports: Path, name: str, rule_id: str) -> None:
+    """Write a minimal one-run SARIF file `<name>.sarif`."""
+    (reports / f"{name}.sarif").write_text(_sarif_json(name, rule_id))
+
+
+def _real_scanner(script: str, reports: Path, fake_subprocess: Any = None) -> Any:
+    """Instance of the embedded SecurityScanner class, built by its own __init__.
+
+    Only `subprocess` is replaced; `from __future__ import annotations` keeps the
+    class's type hints from needing the rest of the module's imports.
+    """
+    cls = _class_node(ast.parse(script), "SecurityScanner")
+    source = textwrap.dedent(
+        "\n".join(script.splitlines()[cls.lineno - 1 : cls.end_lineno])
+    )
+    namespace: dict[str, Any] = {
+        "json": json,
+        "Path": Path,
+        "subprocess": fake_subprocess,
+        "CONFIG_FILE": "",
+        "SECURITY_CONFIGS": {
+            "medium": {"bandit_severity": "low", "timeout_per_tool": 5}
+        },
+        "_flag": lambda name, default="false": name != "SBOM_GENERATION",
+        "_escape_annotation": lambda s: s,
+    }
+    exec(  # noqa: S102 - repo-owned source
+        compile("from __future__ import annotations\n" + source, "<scanner>", "exec"),
+        namespace,
+    )
+    return namespace["SecurityScanner"]("medium", reports, reports)
+
+
+def _owned_sarif(script: str) -> tuple[str, ...]:
+    """The scanner's real OWNED_SARIF class constant."""
+    for node in ast.walk(ast.parse(script)):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "OWNED_SARIF" for t in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    raise LookupError("OWNED_SARIF not found in scanner script")
+
+
+def _scanner(
+    script: str, reports: Path, sarif_written: set[str] | None = None
+) -> SimpleNamespace:
+    """The real SecurityScanner (its __init__ supplies `sarif_written`), with the
+    given file names then recorded as written this run."""
+    scanner = _real_scanner(script, reports)
+    scanner.sarif_written.update(sarif_written or ())
+    return scanner
+
+
+def _run_tool(
+    script: str, reports: Path, method: str, write: bool, sarif_rc: int = 0
+) -> Any:
+    """Run a real run_<tool> method on the real class with subprocess mocked.
+
+    JSON/SBOM commands write a minimal JSON file; SARIF commands write a SARIF
+    file, to the path parsed from the command's own output option, only when
+    `write`, and return `sarif_rc`.
+    """
+    tool = method.removeprefix("run_")
+
+    def fake_run(cmd: list[str], **_kw: Any) -> SimpleNamespace:
+        out = Path(
+            cmd[max(i for i, a in enumerate(cmd) if a in ("-o", "--output")) + 1]
+        )
+        if any(a in ("sarif", "--sarif") for a in cmd):
+            if write:
+                out.write_text(_sarif_json(tool, f"{tool}-rule"))
+            return SimpleNamespace(returncode=sarif_rc, stdout="", stderr="")
+        out.write_text('{"results": []}')
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    fake_subprocess = SimpleNamespace(run=fake_run, TimeoutExpired=TimeoutError)
+    scanner = _real_scanner(script, reports, fake_subprocess)
+    getattr(scanner, method)()
     return scanner
 
 
@@ -572,7 +795,7 @@ class TestSecurityIntegration:
                     }
                 )
             )
-        scanner = _scanner(security_scan_script, reports)
+        scanner = _scanner(security_scan_script, reports, {"bandit.sarif"})
 
         unified_path = method(scanner)
 
@@ -617,7 +840,7 @@ class TestSecurityIntegration:
         (tmp_path / "bandit.sarif").write_text(
             json.dumps({"version": "2.1.0", "runs": [{"fresh": True}]})
         )
-        result = method(_scanner(security_scan_script, tmp_path))
+        result = method(_scanner(security_scan_script, tmp_path, {"bandit.sarif"}))
         assert result == str(stale)
         assert json.loads(stale.read_text())["runs"] == [{"fresh": True}]
 
@@ -658,21 +881,669 @@ class TestSecurityIntegration:
         helper(_scanner(security_scan_script, tmp_path))
         assert collision.is_dir()
 
-    def test_security_sarif_stale_removed_in_setup_before_scan(
+    def test_security_sarif_stale_removed_in_first_step(
+        self, security_scan_action, security_scan_script
+    ):
+        """The first step of the action clears the unified file and the three
+        action-owned per-tool files, before any step that can fail (#592, #594)"""
+        first = security_scan_action["runs"]["steps"][0]
+        assert first["name"] == CLEANUP_STEP
+        run = first["run"]
+        for name in ("security-unified.sarif", *_owned_sarif(security_scan_script)):
+            assert name in run
+        assert 'mkdir -p -- "$REPORTS_DIR"' in run
+        assert 'rm -f -- "$REPORTS_DIR/$stale_sarif"' in run
+        assert '-f "$REPORTS_DIR/$stale_sarif"' in run
+        assert '-L "$REPORTS_DIR/$stale_sarif"' in run
+        assert first["env"] == {
+            "REPORTS_DIR": "${{ inputs.reports-dir }}",
+            "LC_ALL": "C",
+        }
+        assert "${{" not in run
+
+        # The scan step no longer carries its own copy of the clear.
+        scan = next(
+            s
+            for s in security_scan_action["runs"]["steps"]
+            if s.get("name") == SECURITY_SCAN_STEP
+        )
+        assert "stale_sarif" not in scan["run"]
+        assert "rm -f" not in scan["run"].split(_HEREDOC_OPEN)[0]
+
+    @pytest.mark.parametrize("reports_arg", ["given", "default"])
+    def test_security_sarif_cleanup_step_behaviour(
+        self, security_scan_action, tmp_path, reports_arg
+    ):
+        """Run the real cleanup script with bash: stale owned and unified files
+        (regular or symlink) go, other tools' SARIF and directories stay"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        reports = tmp_path / "security-reports"
+        if reports_arg == "given":
+            reports = tmp_path / "custom" / "reports"
+            env_value = "custom/reports"
+        else:
+            env_value = ""  # unset input: the script falls back to security-reports
+        reports.mkdir(parents=True)
+        for name in ("bandit", "semgrep", "security-unified"):
+            (reports / f"{name}.sarif").write_text("stale")
+        keep = tmp_path / "keep.sarif"
+        keep.write_text("target")
+        (reports / "trivy.sarif").symlink_to(keep)
+        (reports / "grype.sarif").write_text("other tool")
+
+        self._run_cleanup(run, tmp_path, env_value)
+
+        for name in ("bandit", "semgrep", "trivy", "security-unified"):
+            assert not (reports / f"{name}.sarif").is_symlink()
+            assert not (reports / f"{name}.sarif").exists()
+        assert keep.read_text() == "target", "a symlink is removed, never followed"
+        assert (reports / "grype.sarif").read_text() == "other tool"
+
+    def test_security_sarif_cleanup_step_creates_dir_and_spares_directories(
+        self, security_scan_action, tmp_path
+    ):
+        """A missing reports dir is created; a directory named like an owned file
+        is left untouched and does not fail the step"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        fresh = tmp_path / "fresh"
+        self._run_cleanup(run, tmp_path, "fresh")
+        assert fresh.is_dir()
+
+        collision = fresh / "trivy.sarif"
+        collision.mkdir()
+        (collision / "inner.txt").write_text("keep")
+        self._run_cleanup(run, tmp_path, "fresh")
+        assert (collision / "inner.txt").read_text() == "keep"
+
+    def test_security_sarif_cleanup_step_nested_path_clears_owned_files(
+        self, security_scan_action, tmp_path
+    ):
+        """A valid nested relative path still clears the owned SARIF files"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        reports = tmp_path / "out" / "security-reports"
+        reports.mkdir(parents=True)
+        for name in ("bandit", "semgrep", "trivy", "security-unified"):
+            (reports / f"{name}.sarif").write_text("stale")
+        self._run_cleanup(run, tmp_path, "out/security-reports")
+        assert sorted(p.name for p in reports.iterdir()) == []
+
+    @pytest.mark.parametrize(
+        "reports_dir",
+        ["../outside", "{outside}", "-rf", "a/../b", "link", "link/sub"],
+    )
+    def test_security_sarif_cleanup_step_rejects_unsafe_reports_dir(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        """Traversal, absolute, option-like and symlinked paths fail the step and
+        leave SARIF outside the workspace untouched"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        cwd = tmp_path / "work"
+        cwd.mkdir()
+        outside = tmp_path / "outside"
+        (outside / "sub").mkdir(parents=True)
+        for planted in (outside / "bandit.sarif", outside / "sub" / "bandit.sarif"):
+            planted.write_text("outside")
+        (cwd / "link").symlink_to(outside, target_is_directory=True)
+
+        result = self._run_cleanup_raw(
+            run, cwd, reports_dir.replace("{outside}", str(outside))
+        )
+
+        assert result.returncode != 0
+        assert "::error::" in result.stdout
+        assert (outside / "bandit.sarif").read_text() == "outside"
+        assert (outside / "sub" / "bandit.sarif").read_text() == "outside"
+        assert not (cwd / "-rf").exists()
+        assert not (cwd / "a").exists()
+
+    def test_security_sarif_cleanup_step_uses_option_terminators(
         self, security_scan_action
     ):
-        """Setup removes a leftover unified file right after mkdir, before any
-        step that can fail, so the always() artifact upload cannot ship it (#592)"""
-        scripts = [
-            s["run"]
-            for s in security_scan_action["runs"]["steps"]
-            if 'mkdir -p "$REPORTS_DIR"' in s.get("run", "")
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        assert "mkdir -p --" in run
+        assert "rm -f --" in run
+
+    @staticmethod
+    def _run_cleanup_raw(
+        run: str,
+        cwd: Path,
+        reports_dir: str,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as out_dir:
+            out_file = Path(out_dir) / "github_output"
+            env = {
+                "PATH": os.environ["PATH"],
+                "REPORTS_DIR": reports_dir,
+                "GITHUB_OUTPUT": str(out_file),
+                **(extra_env or {}),
+            }
+            # The flags GitHub passes to a composite `shell: bash` step.
+            result = subprocess.run(  # noqa: S603 - repo-owned script under test
+                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", run],  # noqa: S607
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            result.github_output = (  # type: ignore[attr-defined]
+                out_file.read_text() if out_file.exists() else ""
+            )
+        return result
+
+    @pytest.mark.parametrize(
+        "reports_dir", ["out\nsuccess=true", "out\rsuccess=true", "a\nb/c"]
+    )
+    def test_security_sarif_cleanup_step_rejects_cr_lf_before_mkdir(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        """CR/LF is refused before any directory is created"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, reports_dir)
+        assert result.returncode != 0
+        assert "::error::" in result.stdout
+        assert list(tmp_path.iterdir()) == []
+        assert result.github_output == ""
+
+    @pytest.mark.parametrize(
+        "reports_dir",
+        ["a\\b", "..\\outside", "C:reports", "C:/reports", "c:\\reports", "z:"],
+    )
+    def test_security_sarif_cleanup_step_rejects_backslash_and_drive_prefix(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        """Backslashes and Windows drive prefixes are refused before mkdir"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, reports_dir)
+        assert result.returncode != 0
+        assert "::error::" in result.stdout
+        assert list(tmp_path.iterdir()) == []
+        assert result.github_output == ""
+
+    def test_security_sarif_cleanup_step_emits_ok_output_only_on_success(
+        self, security_scan_action, tmp_path
+    ):
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, "fresh")
+        assert result.returncode == 0, result.stderr
+        assert result.github_output == "reports_dir_ok=true\n"
+
+    def test_security_sarif_cleanup_step_ignores_cdpath(
+        self, security_scan_action, tmp_path
+    ):
+        """CDPATH must not redirect the containment check"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        (tmp_path / "decoy" / "fresh").mkdir(parents=True)
+        run = f"export CDPATH={tmp_path / 'decoy'}\n{run}"
+        result = self._run_cleanup_raw(run, tmp_path, "fresh")
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "fresh").is_dir()
+
+    def test_security_always_steps_gated_on_reports_dir_ok(self, security_scan_action):
+        """Every always() step that reads reports-dir is gated on the cleanup
+        step's reports_dir_ok output (parsed from the YAML)"""
+        steps = security_scan_action["runs"]["steps"]
+        cleanup_id = steps[0]["id"]
+        gates = [
+            f"steps.{cleanup_id}.outputs.reports_dir_ok",
+            "steps.verify-reports-dir.outputs.reports_safe",
         ]
-        assert len(scripts) == 1
-        script = scripts[0]
-        mkdir_at = script.index('mkdir -p "$REPORTS_DIR"')
-        rm_at = script.index('rm -f "$REPORTS_DIR/security-unified.sarif"')
-        assert mkdir_at < rm_at < script.index("pixi install")
+        gated = {
+            "Upload Security Reports",
+            "Upload SARIF Results to GitHub Security",
+            "Upload SBOM Artifact",
+        }
+        found = set()
+        for step in steps:
+            if step.get("name") in gated:
+                # Whole expression, so an '||' branch cannot skip a gate.
+                for gate in gates:
+                    assert not _if_can_run_without(step["if"], gate), (
+                        step["name"],
+                        gate,
+                    )
+                # ...and the step must still be able to run when both gates pass.
+                assert _if_can_run_with(step["if"], gates), step["name"]
+                found.add(step["name"])
+        assert found == gated
+
+    def test_if_evaluator_is_case_insensitive_and_other_never_collides(self):
+        gate = "steps.a.outputs.ok"
+        # GitHub compares strings case-insensitively: 'TRUE' satisfies == 'true'.
+        assert _eval_if("x.y == 'True'", True, {"x.y": "tRUE"})
+        assert not _eval_if("x.y != 'True'", True, {"x.y": "tRUE"})
+        # The other-value sample is never one of the expression's literals.
+        assert _other_value({"other", "OTHER_", "q"}) not in {"other", "other_", "q"}
+        # A gate compared with a literal spelled 'other' still has a distinct sample.
+        assert not _if_can_run_without(
+            "steps.a.outputs.ok == 'true' && x.y != 'other'", gate
+        )
+        # Satisfiability: contradictory conditions are caught, live ones pass.
+        assert _if_can_run_with("always() && steps.a.outputs.ok == 'true'", [gate])
+        assert not _if_can_run_with(
+            "steps.a.outputs.ok == 'true' && steps.a.outputs.ok != 'TRUE'", [gate]
+        )
+        assert not _if_can_run_with(
+            "steps.a.outputs.ok == 'true' && x.y == 'a' && x.y == 'b'", [gate]
+        )
+
+    def test_if_evaluator_catches_or_bypass_and_unknown_terms(self):
+        gate = "steps.a.outputs.ok"
+        safe = "always() && steps.a.outputs.ok == 'true' && (x.y == 'q' || x.y == '')"
+        assert not _if_can_run_without(safe, gate)
+        bypass = "always() && steps.a.outputs.ok == 'true' || x.y == 'q'"
+        assert _if_can_run_without(bypass, gate)
+        negated = "always() && steps.a.outputs.ok != 'false'"
+        assert _if_can_run_without(negated, gate)
+        for bad in ("always() && !steps.a.outputs.ok", "contains(x.y, 'q')"):
+            with pytest.raises(ValueError):
+                _if_can_run_without(bad, gate)
+
+    def test_upload_steps_gated_on_verify_step_that_precedes_them(
+        self, security_scan_action
+    ):
+        steps = security_scan_action["runs"]["steps"]
+        names = [s.get("name") for s in steps]
+        verify = next(s for s in steps if s.get("id") == "verify-reports-dir")
+        assert verify["if"] == (
+            "always() && steps.clear-stale-sarif.outputs.reports_dir_ok == 'true'"
+        )
+        for name in (
+            "Upload Security Reports",
+            "Upload SARIF Results to GitHub Security",
+            "Upload SBOM Artifact",
+        ):
+            assert names.index(verify["name"]) < names.index(name), name
+
+    @pytest.mark.parametrize(
+        "reports_dir",
+        [" a", "a ", "a*", "a?", "~/x", "a[b]", "a{b}", "a b", "a:b", "a\tb"],
+    )
+    def test_security_sarif_cleanup_step_rejects_non_allowlisted_chars(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, reports_dir)
+        assert result.returncode != 0
+        assert "outside [A-Za-z0-9._/-]" in result.stdout
+        assert list(tmp_path.iterdir()) == []
+        assert result.github_output == ""
+
+    @pytest.mark.parametrize("reports_dir", [".", "./", "./.", ".//", "././"])
+    def test_security_sarif_cleanup_step_rejects_workspace_root(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        """A value naming the workspace root would upload the whole checkout"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        (tmp_path / "bandit.sarif").write_text("keep")
+        result = self._run_cleanup_raw(run, tmp_path, reports_dir)
+        assert result.returncode != 0
+        assert "::error::" in result.stdout
+        assert "workspace root" in result.stdout
+        assert result.github_output == ""
+        assert (tmp_path / "bandit.sarif").read_text() == "keep"
+
+    def test_security_sarif_cleanup_step_rejects_root_after_resolution(
+        self, security_scan_action, tmp_path
+    ):
+        """Even a value that passes the text checks must not resolve to the root"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        # Skip the text-level guard so only the resolved-path comparison is tested.
+        text_guard = """if [[ "$has_name" != "true" ]]; then"""
+        assert text_guard in run
+        run = run.replace(text_guard, "if false; then")
+        result = self._run_cleanup_raw(run, tmp_path, ".")
+        assert result.returncode != 0
+        assert "resolves to the workspace root" in result.stdout
+        assert result.github_output == ""
+
+    @pytest.mark.parametrize("reports_dir", [".", "./", "./.", ".//", "././"])
+    def test_validate_inputs_rejects_workspace_root(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        step = next(
+            s
+            for s in security_scan_action["runs"]["steps"]
+            if s.get("name") == "Validate Inputs"
+        )
+        result = self._run_cleanup_raw(step["run"], tmp_path, reports_dir)
+        assert result.returncode != 0
+        assert "workspace root" in result.stdout
+
+    def test_validate_inputs_accepts_ordinary_reports_dir(
+        self, security_scan_action, tmp_path
+    ):
+        step = next(
+            s
+            for s in security_scan_action["runs"]["steps"]
+            if s.get("name") == "Validate Inputs"
+        )
+        for reports_dir in ("reports/", "a//b", "a/./b", "..."):
+            result = self._run_cleanup_raw(step["run"], tmp_path, reports_dir)
+            assert result.returncode == 0, (reports_dir, result.stdout)
+
+    @staticmethod
+    def _utf8_locale() -> str | None:
+        try:
+            listed = subprocess.run(  # noqa: S603 - fixed argv, no user input
+                ["locale", "-a"],  # noqa: S607
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.split()
+        except OSError:
+            return None
+        for name in listed:
+            if re.search(r"utf-?8$", name, re.IGNORECASE):
+                return name
+        return None
+
+    @pytest.mark.parametrize("reports_dir", ["\u00e9", "caf\u00e9/out", "\uff41"])
+    @pytest.mark.parametrize(
+        "step_name", ["Clear stale SARIF reports", "Validate Inputs"]
+    )
+    def test_reports_dir_allowlist_is_ascii_under_utf8_locale(
+        self, security_scan_action, tmp_path, step_name, reports_dir
+    ):
+        """The allowlist ranges must not follow the runner's locale: each step
+        pins LC_ALL=C, applied here the way GitHub applies a step's env"""
+        step = next(
+            s
+            for s in security_scan_action["runs"]["steps"]
+            if s.get("name") == step_name
+        )
+        assert step["env"]["LC_ALL"] == "C"
+        locale_name = self._utf8_locale()
+        if locale_name is None:
+            pytest.skip("no UTF-8 locale installed")
+        extra = {"LC_ALL": locale_name, "LANG": locale_name}
+        extra.update({k: v for k, v in step["env"].items() if k == "LC_ALL"})
+        result = self._run_cleanup_raw(step["run"], tmp_path, reports_dir, extra)
+        assert result.returncode != 0
+        assert "outside [A-Za-z0-9._/-]" in result.stdout
+        assert list(tmp_path.iterdir()) == []
+
+    def test_security_sarif_cleanup_step_empty_input_uses_default(
+        self, security_scan_action, tmp_path
+    ):
+        """Composite inputs are always exported, so '' means the default dir"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, "")
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "security-reports").is_dir()
+
+    @pytest.mark.parametrize(
+        "reports_dir", ["security-reports", "out/security_reports.v2"]
+    )
+    def test_security_sarif_cleanup_step_accepts_allowlisted_values(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, reports_dir)
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / reports_dir).is_dir()
+        assert result.github_output == "reports_dir_ok=true\n"
+
+    @staticmethod
+    def _run_verify(
+        action: dict[str, Any], cwd: Path, reports_dir: str, sbom_file: str = ""
+    ) -> subprocess.CompletedProcess[str]:
+        step = next(
+            s for s in action["runs"]["steps"] if s.get("id") == "verify-reports-dir"
+        )
+        with tempfile.TemporaryDirectory() as out_dir:
+            out_file = Path(out_dir) / "github_output"
+            env = {
+                "PATH": os.environ["PATH"],
+                "REPORTS_DIR": reports_dir,
+                "SBOM_FILE": sbom_file,
+                "GITHUB_OUTPUT": str(out_file),
+            }
+            result = subprocess.run(  # noqa: S603 - repo-owned script under test
+                [
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-e",
+                    "-o",
+                    "pipefail",
+                    "-c",
+                    step["run"],
+                ],  # noqa: S607
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            result.github_output = (  # type: ignore[attr-defined]
+                out_file.read_text() if out_file.exists() else ""
+            )
+        return result
+
+    def test_verify_step_passes_for_regular_files(self, security_scan_action, tmp_path):
+        reports = tmp_path / "out" / "reports"
+        (reports / "sub").mkdir(parents=True)
+        (reports / "bandit.sarif").write_text("x")
+        (reports / "sub" / "sbom.syft.json").write_text("x")
+        result = self._run_verify(
+            security_scan_action,
+            tmp_path,
+            "out/reports",
+            "out/reports/sub/sbom.syft.json",
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.github_output == "reports_safe=true\n"
+
+    @pytest.mark.parametrize(
+        "reports_dir", ["reports/", "a//b", "a/./b", "./reports", "reports//"]
+    )
+    def test_verify_step_accepts_unnormalised_reports_dir_with_sbom(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        """The scanner normalises the SBOM path; the reports dir may not be"""
+        normalised = Path(reports_dir)
+        (tmp_path / normalised).mkdir(parents=True)
+        sbom = normalised / "sbom.syft.json"
+        (tmp_path / sbom).write_text("x")
+        result = self._run_verify(
+            security_scan_action, tmp_path, reports_dir, str(sbom)
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.github_output == "reports_safe=true\n"
+
+    def test_verify_step_rejects_sbom_in_sibling_with_shared_prefix(
+        self, security_scan_action, tmp_path
+    ):
+        (tmp_path / "reports").mkdir()
+        (tmp_path / "reports-evil").mkdir()
+        (tmp_path / "reports-evil" / "sbom.json").write_text("x")
+        result = self._run_verify(
+            security_scan_action, tmp_path, "reports", "reports-evil/sbom.json"
+        )
+        assert result.returncode != 0
+        assert "::error::Unsafe sbom-file" in result.stdout
+        assert result.github_output == ""
+
+    def test_verify_step_fails_on_hard_linked_file(
+        self, security_scan_action, tmp_path
+    ):
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        secret = tmp_path / "secret"
+        secret.write_text("runner file")
+        os.link(secret, reports / "linked.json")
+        result = self._run_verify(security_scan_action, tmp_path, "reports")
+        assert result.returncode != 0
+        assert "::error::Unsafe entry in reports dir" in result.stdout
+        assert "linked.json" in result.stdout
+        assert result.github_output == ""
+
+    @pytest.mark.parametrize("link_kind", ["file", "dir", "dangling"])
+    def test_verify_step_fails_on_symlink_in_reports_dir(
+        self, security_scan_action, tmp_path, link_kind
+    ):
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        (reports / "ok.json").write_text("x")
+        secret = tmp_path / "secret"
+        secret.write_text("runner file")
+        target = {"file": secret, "dir": tmp_path, "dangling": tmp_path / "nope"}
+        (reports / "evil").symlink_to(target[link_kind])
+        result = self._run_verify(security_scan_action, tmp_path, "reports")
+        assert result.returncode != 0
+        assert "::error::Unsafe entry in reports dir" in result.stdout
+        assert "evil" in result.stdout
+        assert result.github_output == ""
+
+    def test_verify_step_fails_on_symlink_to_nested_dir_entry(
+        self, security_scan_action, tmp_path
+    ):
+        nested = tmp_path / "reports" / "a" / "b"
+        nested.mkdir(parents=True)
+        (nested / "link").symlink_to(tmp_path / "reports")
+        result = self._run_verify(security_scan_action, tmp_path, "reports")
+        assert result.returncode != 0
+        assert result.github_output == ""
+
+    @pytest.mark.parametrize(
+        "sbom_file", ["elsewhere/sbom.json", "reports/../elsewhere/sbom.json"]
+    )
+    def test_verify_step_rejects_sbom_outside_reports_dir(
+        self, security_scan_action, tmp_path, sbom_file
+    ):
+        (tmp_path / "reports").mkdir()
+        (tmp_path / "elsewhere").mkdir()
+        (tmp_path / "elsewhere" / "sbom.json").write_text("x")
+        result = self._run_verify(security_scan_action, tmp_path, "reports", sbom_file)
+        assert result.returncode != 0
+        assert "::error::Unsafe sbom-file" in result.stdout
+        assert result.github_output == ""
+
+    def test_verify_step_hostile_file_name_cannot_forge_commands(
+        self, security_scan_action, tmp_path
+    ):
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        (reports / "x\n::error::forged").symlink_to(tmp_path)
+        result = self._run_verify(security_scan_action, tmp_path, "reports")
+        assert result.returncode != 0
+        assert not any(
+            ln.startswith("::error::forged") for ln in result.stdout.splitlines()
+        )
+
+    @classmethod
+    def _run_cleanup(cls, run: str, cwd: Path, reports_dir: str) -> None:
+        result = cls._run_cleanup_raw(run, cwd, reports_dir)
+        assert result.returncode == 0, result.stderr
+
+    def test_security_sarif_stale_per_tool_not_merged(
+        self, security_scan_script, tmp_path
+    ):
+        """A leftover semgrep.sarif from a tool that did not run is ignored while
+        the current-run bandit.sarif is merged (#594)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        _write_sarif(tmp_path, "semgrep", "semgrep-stale-rule")
+        _write_sarif(tmp_path, "bandit", "bandit-rule")
+        scanner = _scanner(security_scan_script, tmp_path, {"bandit.sarif"})
+
+        unified = json.loads(Path(method(scanner)).read_text())
+
+        assert [r["tool"]["driver"]["name"] for r in unified["runs"]] == ["bandit"]
+        rule_ids = [res["ruleId"] for run in unified["runs"] for res in run["results"]]
+        assert rule_ids == ["bandit-rule"]
+
+    def test_security_sarif_only_stale_per_tool_yields_no_unified(
+        self, security_scan_script, tmp_path
+    ):
+        """Leftover owned SARIF with nothing written this run produces no unified
+        file, matching the no-runs path (#594)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        for name in ("bandit", "semgrep", "trivy"):
+            _write_sarif(tmp_path, name, f"{name}-stale")
+        assert method(_scanner(security_scan_script, tmp_path)) == ""
+        assert not (tmp_path / "security-unified.sarif").exists()
+
+    @pytest.mark.parametrize(
+        ("method", "sarif_name"),
+        [
+            ("run_bandit", "bandit.sarif"),
+            ("run_semgrep", "semgrep.sarif"),
+            ("run_trivy", "trivy.sarif"),
+        ],
+    )
+    def test_security_tool_records_sarif_written(
+        self, security_scan_script, tmp_path, method, sarif_name
+    ):
+        """Each tool, run with subprocess mocked to write its SARIF, records
+        exactly its own file name and no other (#594)"""
+        scanner = _run_tool(security_scan_script, tmp_path, method, write=True)
+        assert scanner.sarif_written == {sarif_name}
+
+    def test_security_bandit_nonzero_exit_with_sarif_is_recorded_and_merged(
+        self, security_scan_script, tmp_path
+    ):
+        """bandit exits 1 when it finds issues; a SARIF it wrote is still
+        recorded and merged into the unified report (#594)"""
+        scanner = _run_tool(
+            security_scan_script, tmp_path, "run_bandit", write=True, sarif_rc=1
+        )
+        assert scanner.sarif_written == {"bandit.sarif"}
+        unified = _compile_method(security_scan_script, "generate_unified_sarif")
+        merge_scanner = _scanner(security_scan_script, tmp_path, scanner.sarif_written)
+        merged = json.loads(Path(unified(merge_scanner)).read_text())
+        assert [r["tool"]["driver"]["name"] for r in merged["runs"]] == ["bandit"]
+
+    @pytest.mark.parametrize(
+        ("method", "sarif_name"),
+        [
+            ("run_bandit", "bandit.sarif"),
+            ("run_semgrep", "semgrep.sarif"),
+            ("run_trivy", "trivy.sarif"),
+        ],
+    )
+    def test_security_tool_preexisting_sarif_not_recorded_when_not_rewritten(
+        self, security_scan_script, tmp_path, method, sarif_name
+    ):
+        """A leftover owned file is not recorded when the SARIF call writes
+        nothing, even without the setup clear (#594)"""
+        (tmp_path / sarif_name).write_text("{}")
+        scanner = _run_tool(security_scan_script, tmp_path, method, write=False)
+        assert scanner.sarif_written == set()
+        assert not (tmp_path / sarif_name).exists()
+
+    @pytest.mark.parametrize("write", [False, True])
+    @pytest.mark.parametrize(
+        ("method", "sarif_name"),
+        [
+            ("run_bandit", "bandit.sarif"),
+            ("run_semgrep", "semgrep.sarif"),
+            ("run_trivy", "trivy.sarif"),
+        ],
+    )
+    def test_security_tool_unremovable_stale_sarif_not_recorded_or_merged(
+        self, security_scan_script, tmp_path, capsys, method, sarif_name, write
+    ):
+        """If the stale file cannot be unlinked it is not treated as fresh, even
+        when the tool then rewrites it: not recorded, warned about, not merged (#594)"""
+        stale = tmp_path / sarif_name
+        stale.write_text(_sarif_json("stale", "stale-rule"))
+
+        with patch.object(Path, "unlink", side_effect=OSError("read-only")):
+            scanner = _run_tool(security_scan_script, tmp_path, method, write=write)
+
+        assert scanner.sarif_written == set()
+        assert f"stale {sarif_name} could not be removed" in capsys.readouterr().out
+        assert scanner.generate_unified_sarif() == ""
+        assert not (tmp_path / "security-unified.sarif").exists()
+
+    def test_security_scanner_init_provides_sarif_written(self, security_scan_script):
+        """The scanner under test is the real class: its own __init__ creates the
+        empty `sarif_written` set that the tool methods rely on"""
+        scanner = _real_scanner(security_scan_script, Path("."))
+        assert scanner.sarif_written == set()
+        assert scanner.OWNED_SARIF == _owned_sarif(security_scan_script)
 
     def test_security_sarif_is_uploaded_by_action(self, security_scan_action):
         """The action exposes the SARIF path and uploads exactly that file"""

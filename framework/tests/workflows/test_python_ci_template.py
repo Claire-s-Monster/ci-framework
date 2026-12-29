@@ -115,7 +115,9 @@ def _eval_if(expr: str, always: bool, values: dict[str, str]) -> bool:
             lit = take()
             if op[0] != "op" or op[1] not in ("==", "!=") or lit[0] != "lit":
                 raise ValueError(f"unsupported comparison on {text!r} in {expr!r}")
-            return (values[text] == lit[1]) == (op[1] == "==")
+            # GitHub compares strings case-insensitively.
+            same = values[text].lower() == lit[1].lower()
+            return same == (op[1] == "==")
         raise ValueError(f"unexpected {text!r} in {expr!r}")
 
     result = parse_or()
@@ -124,20 +126,49 @@ def _eval_if(expr: str, always: bool, values: dict[str, str]) -> bool:
     return result
 
 
+def _other_value(lits: set[str]) -> str:
+    """A sample value equal (ignoring case) to none of ``lits``."""
+    taken = {lit.lower() for lit in lits}
+    other = "other"
+    while other in taken:
+        other += "_"
+    return other
+
+
+def _if_contexts(expr: str) -> list[dict[str, str]]:
+    """Every combination of sample values for the context paths in ``expr``."""
+    paths = _if_paths(expr)
+    domains = {
+        p: sorted(lits | {"true", "", _other_value(lits)}) for p, lits in paths.items()
+    }
+    names = sorted(domains)
+    return [
+        dict(zip(names, combo, strict=True))
+        for combo in itertools.product(*(domains[n] for n in names))
+    ]
+
+
 def _if_can_run_without(expr: str, gate_path: str) -> bool:
     """True if some context makes ``expr`` true while ``gate_path != 'true'``."""
-    paths = _if_paths(expr)
-    assert gate_path in paths, f"{gate_path} is not referenced by {expr!r}"
-    domains = {p: sorted(lits | {"true", "", "<other>"}) for p, lits in paths.items()}
-    names = sorted(domains)
-    for combo in itertools.product(*(domains[n] for n in names)):
-        values = dict(zip(names, combo, strict=True))
-        if values[gate_path] == "true":
-            continue
-        for always in (True, False):
-            if _eval_if(expr, always, values):
-                return True
-    return False
+    assert gate_path in _if_paths(expr), f"{gate_path} is not referenced by {expr!r}"
+    return any(
+        _eval_if(expr, always, values)
+        for values in _if_contexts(expr)
+        if values[gate_path] != "true"
+        for always in (True, False)
+    )
+
+
+def _if_can_run_with(expr: str, gate_paths: list[str]) -> bool:
+    """True if some context makes ``expr`` true while every gate is 'true'."""
+    for gate in gate_paths:
+        assert gate in _if_paths(expr), f"{gate} is not referenced by {expr!r}"
+    return any(
+        _eval_if(expr, always, values)
+        for values in _if_contexts(expr)
+        if all(values[g] == "true" for g in gate_paths)
+        for always in (True, False)
+    )
 
 
 @pytest.fixture(scope="module")
@@ -864,7 +895,10 @@ class TestSecurityIntegration:
         assert 'rm -f -- "$REPORTS_DIR/$stale_sarif"' in run
         assert '-f "$REPORTS_DIR/$stale_sarif"' in run
         assert '-L "$REPORTS_DIR/$stale_sarif"' in run
-        assert first["env"] == {"REPORTS_DIR": "${{ inputs.reports-dir }}"}
+        assert first["env"] == {
+            "REPORTS_DIR": "${{ inputs.reports-dir }}",
+            "LC_ALL": "C",
+        }
         assert "${{" not in run
 
         # The scan step no longer carries its own copy of the clear.
@@ -971,7 +1005,10 @@ class TestSecurityIntegration:
 
     @staticmethod
     def _run_cleanup_raw(
-        run: str, cwd: Path, reports_dir: str
+        run: str,
+        cwd: Path,
+        reports_dir: str,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as out_dir:
             out_file = Path(out_dir) / "github_output"
@@ -979,6 +1016,7 @@ class TestSecurityIntegration:
                 "PATH": os.environ["PATH"],
                 "REPORTS_DIR": reports_dir,
                 "GITHUB_OUTPUT": str(out_file),
+                **(extra_env or {}),
             }
             # The flags GitHub passes to a composite `shell: bash` step.
             result = subprocess.run(  # noqa: S603 - repo-owned script under test
@@ -1065,8 +1103,30 @@ class TestSecurityIntegration:
                         step["name"],
                         gate,
                     )
+                # ...and the step must still be able to run when both gates pass.
+                assert _if_can_run_with(step["if"], gates), step["name"]
                 found.add(step["name"])
         assert found == gated
+
+    def test_if_evaluator_is_case_insensitive_and_other_never_collides(self):
+        gate = "steps.a.outputs.ok"
+        # GitHub compares strings case-insensitively: 'TRUE' satisfies == 'true'.
+        assert _eval_if("x.y == 'True'", True, {"x.y": "tRUE"})
+        assert not _eval_if("x.y != 'True'", True, {"x.y": "tRUE"})
+        # The other-value sample is never one of the expression's literals.
+        assert _other_value({"other", "OTHER_", "q"}) not in {"other", "other_", "q"}
+        # A gate compared with a literal spelled 'other' still has a distinct sample.
+        assert not _if_can_run_without(
+            "steps.a.outputs.ok == 'true' && x.y != 'other'", gate
+        )
+        # Satisfiability: contradictory conditions are caught, live ones pass.
+        assert _if_can_run_with("always() && steps.a.outputs.ok == 'true'", [gate])
+        assert not _if_can_run_with(
+            "steps.a.outputs.ok == 'true' && steps.a.outputs.ok != 'TRUE'", [gate]
+        )
+        assert not _if_can_run_with(
+            "steps.a.outputs.ok == 'true' && x.y == 'a' && x.y == 'b'", [gate]
+        )
 
     def test_if_evaluator_catches_or_bypass_and_unknown_terms(self):
         gate = "steps.a.outputs.ok"
@@ -1109,6 +1169,100 @@ class TestSecurityIntegration:
         assert "outside [A-Za-z0-9._/-]" in result.stdout
         assert list(tmp_path.iterdir()) == []
         assert result.github_output == ""
+
+    @pytest.mark.parametrize("reports_dir", [".", "./", "./.", ".//", "././"])
+    def test_security_sarif_cleanup_step_rejects_workspace_root(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        """A value naming the workspace root would upload the whole checkout"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        (tmp_path / "bandit.sarif").write_text("keep")
+        result = self._run_cleanup_raw(run, tmp_path, reports_dir)
+        assert result.returncode != 0
+        assert "::error::" in result.stdout
+        assert "workspace root" in result.stdout
+        assert result.github_output == ""
+        assert (tmp_path / "bandit.sarif").read_text() == "keep"
+
+    def test_security_sarif_cleanup_step_rejects_root_after_resolution(
+        self, security_scan_action, tmp_path
+    ):
+        """Even a value that passes the text checks must not resolve to the root"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        # Skip the text-level guard so only the resolved-path comparison is tested.
+        text_guard = """if [[ "$has_name" != "true" ]]; then"""
+        assert text_guard in run
+        run = run.replace(text_guard, "if false; then")
+        result = self._run_cleanup_raw(run, tmp_path, ".")
+        assert result.returncode != 0
+        assert "resolves to the workspace root" in result.stdout
+        assert result.github_output == ""
+
+    @pytest.mark.parametrize("reports_dir", [".", "./", "./.", ".//", "././"])
+    def test_validate_inputs_rejects_workspace_root(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        step = next(
+            s
+            for s in security_scan_action["runs"]["steps"]
+            if s.get("name") == "Validate Inputs"
+        )
+        result = self._run_cleanup_raw(step["run"], tmp_path, reports_dir)
+        assert result.returncode != 0
+        assert "workspace root" in result.stdout
+
+    def test_validate_inputs_accepts_ordinary_reports_dir(
+        self, security_scan_action, tmp_path
+    ):
+        step = next(
+            s
+            for s in security_scan_action["runs"]["steps"]
+            if s.get("name") == "Validate Inputs"
+        )
+        for reports_dir in ("reports/", "a//b", "a/./b", "..."):
+            result = self._run_cleanup_raw(step["run"], tmp_path, reports_dir)
+            assert result.returncode == 0, (reports_dir, result.stdout)
+
+    @staticmethod
+    def _utf8_locale() -> str | None:
+        try:
+            listed = subprocess.run(  # noqa: S603 - fixed argv, no user input
+                ["locale", "-a"],  # noqa: S607
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.split()
+        except OSError:
+            return None
+        for name in listed:
+            if re.search(r"utf-?8$", name, re.IGNORECASE):
+                return name
+        return None
+
+    @pytest.mark.parametrize("reports_dir", ["\u00e9", "caf\u00e9/out", "\uff41"])
+    @pytest.mark.parametrize(
+        "step_name", ["Clear stale SARIF reports", "Validate Inputs"]
+    )
+    def test_reports_dir_allowlist_is_ascii_under_utf8_locale(
+        self, security_scan_action, tmp_path, step_name, reports_dir
+    ):
+        """The allowlist ranges must not follow the runner's locale: each step
+        pins LC_ALL=C, applied here the way GitHub applies a step's env"""
+        step = next(
+            s
+            for s in security_scan_action["runs"]["steps"]
+            if s.get("name") == step_name
+        )
+        assert step["env"]["LC_ALL"] == "C"
+        locale_name = self._utf8_locale()
+        if locale_name is None:
+            pytest.skip("no UTF-8 locale installed")
+        extra = {"LC_ALL": locale_name, "LANG": locale_name}
+        extra.update({k: v for k, v in step["env"].items() if k == "LC_ALL"})
+        result = self._run_cleanup_raw(step["run"], tmp_path, reports_dir, extra)
+        assert result.returncode != 0
+        assert "outside [A-Za-z0-9._/-]" in result.stdout
+        assert list(tmp_path.iterdir()) == []
 
     def test_security_sarif_cleanup_step_empty_input_uses_default(
         self, security_scan_action, tmp_path
@@ -1181,6 +1335,50 @@ class TestSecurityIntegration:
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.github_output == "reports_safe=true\n"
+
+    @pytest.mark.parametrize(
+        "reports_dir", ["reports/", "a//b", "a/./b", "./reports", "reports//"]
+    )
+    def test_verify_step_accepts_unnormalised_reports_dir_with_sbom(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        """The scanner normalises the SBOM path; the reports dir may not be"""
+        normalised = Path(reports_dir)
+        (tmp_path / normalised).mkdir(parents=True)
+        sbom = normalised / "sbom.syft.json"
+        (tmp_path / sbom).write_text("x")
+        result = self._run_verify(
+            security_scan_action, tmp_path, reports_dir, str(sbom)
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.github_output == "reports_safe=true\n"
+
+    def test_verify_step_rejects_sbom_in_sibling_with_shared_prefix(
+        self, security_scan_action, tmp_path
+    ):
+        (tmp_path / "reports").mkdir()
+        (tmp_path / "reports-evil").mkdir()
+        (tmp_path / "reports-evil" / "sbom.json").write_text("x")
+        result = self._run_verify(
+            security_scan_action, tmp_path, "reports", "reports-evil/sbom.json"
+        )
+        assert result.returncode != 0
+        assert "::error::Unsafe sbom-file" in result.stdout
+        assert result.github_output == ""
+
+    def test_verify_step_fails_on_hard_linked_file(
+        self, security_scan_action, tmp_path
+    ):
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        secret = tmp_path / "secret"
+        secret.write_text("runner file")
+        os.link(secret, reports / "linked.json")
+        result = self._run_verify(security_scan_action, tmp_path, "reports")
+        assert result.returncode != 0
+        assert "::error::Unsafe entry in reports dir" in result.stdout
+        assert "linked.json" in result.stdout
+        assert result.github_output == ""
 
     @pytest.mark.parametrize("link_kind", ["file", "dir", "dangling"])
     def test_verify_step_fails_on_symlink_in_reports_dir(

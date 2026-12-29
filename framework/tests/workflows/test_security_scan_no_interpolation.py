@@ -216,7 +216,8 @@ def test_comment_step_env_wired(action):
 
 def test_validate_step_env_wired(action):
     step = step_named(action, "Validate Inputs")
-    assert step["env"] == SCAN_ENV_EXPECTED
+    # LC_ALL is a literal, not an input: it pins the ASCII allowlist ranges.
+    assert step["env"] == {**SCAN_ENV_EXPECTED, "LC_ALL": "C"}
 
 
 def test_validation_precedes_all_setup_and_install_steps(action):

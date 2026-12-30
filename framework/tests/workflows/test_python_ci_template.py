@@ -295,9 +295,7 @@ def _open_scanner(script: str, reports: Path, fake_subprocess: Any = None) -> An
     return scanner
 
 
-def _scanner(
-    script: str, reports: Path, written: dict[str, str] | None = None
-) -> Any:
+def _scanner(script: str, reports: Path, written: dict[str, str] | None = None) -> Any:
     """A real, opened SecurityScanner; each `{tool: rule_id}` in `written` gets a
     SARIF file in the private dir and is recorded as written this run."""
     scanner = _open_scanner(script, reports)
@@ -1657,9 +1655,7 @@ class TestSecurityIntegration:
         assert method(_scanner(security_scan_script, tmp_path)) == ""
         assert not (tmp_path / "security-unified.sarif").exists()
 
-    @pytest.mark.parametrize(
-        "method", ["run_bandit", "run_semgrep", "run_trivy"]
-    )
+    @pytest.mark.parametrize("method", ["run_bandit", "run_semgrep", "run_trivy"])
     def test_security_tool_records_sarif_written(
         self, security_scan_script, tmp_path, method
     ):
@@ -1718,9 +1714,7 @@ class TestSecurityIntegration:
         merged = json.loads(Path(unified(scanner)).read_text())
         assert [r["tool"]["driver"]["name"] for r in merged["runs"]] == ["bandit"]
 
-    @pytest.mark.parametrize(
-        "method", ["run_bandit", "run_semgrep", "run_trivy"]
-    )
+    @pytest.mark.parametrize("method", ["run_bandit", "run_semgrep", "run_trivy"])
     def test_security_tool_writes_only_to_private_dir(
         self, security_scan_script, tmp_path, method
     ):
@@ -1761,9 +1755,7 @@ class TestSecurityIntegration:
         assert "unexpected exit code" not in out
         assert scanner.sarif_written == {}
 
-    @pytest.mark.parametrize(
-        "method", ["run_bandit", "run_semgrep", "run_trivy"]
-    )
+    @pytest.mark.parametrize("method", ["run_bandit", "run_semgrep", "run_trivy"])
     def test_security_tool_no_sarif_file_not_recorded(
         self, security_scan_script, tmp_path, method
     ):

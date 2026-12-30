@@ -1306,7 +1306,10 @@ runs:
           reports_real="${reports_real%$'\n'}"
           # Sentinel idiom: command substitution strips trailing newlines, so
           # append a sentinel and remove it plus the one newline pwd adds.
-          sbom_dirname="$(dirname -- "$sbom_rel"; printf x)"
+          if ! sbom_dirname="$(dirname -- "$sbom_rel" && printf x)"; then
+            echo "::error::Unsafe sbom-file: cannot determine its directory"
+            exit 1
+          fi
           sbom_dirname="${sbom_dirname%x}"
           sbom_dirname="${sbom_dirname%$'\n'}"
           if ! sbom_dir_real="$(CDPATH='' cd -P -- "./$sbom_dirname" 2>/dev/null && pwd -P && printf x)"; then

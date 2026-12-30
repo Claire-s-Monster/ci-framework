@@ -1080,8 +1080,22 @@ runs:
 
                 # Write unified SARIF
                 unified_file = self.reports_dir / "security-unified.sarif"
-                with open(unified_file, 'w') as f:
-                    json.dump(unified_sarif, f, indent=2)
+                # Atomic replace: os.replace swaps the directory entry itself, so
+                # a symlink planted at the final name is never written through.
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=self.reports_dir,
+                    prefix=".security-unified.",
+                    suffix=".tmp",
+                )
+                try:
+                    with os.fdopen(fd, "w") as f:
+                        json.dump(unified_sarif, f, indent=2)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp_name, unified_file)
+                except BaseException:
+                    Path(tmp_name).unlink(missing_ok=True)
+                    raise
 
                 return str(unified_file)
 
@@ -1287,11 +1301,23 @@ runs:
             echo "::error::Unsafe sbom-file: must be a relative path"
             exit 1
           fi
-          reports_real="$(CDPATH='' cd -P -- "./$REPORTS_DIR" && pwd -P)"
-          if ! sbom_dir_real="$(CDPATH='' cd -P -- "./$(dirname -- "$sbom_rel")" 2>/dev/null && pwd -P)"; then
+          reports_real="$(CDPATH='' cd -P -- "./$REPORTS_DIR" && pwd -P && printf x)"
+          reports_real="${reports_real%x}"
+          reports_real="${reports_real%$'\n'}"
+          # Sentinel idiom: command substitution strips trailing newlines, so
+          # append a sentinel and remove it plus the one newline pwd adds.
+          if ! sbom_dirname="$(dirname -- "$sbom_rel" && printf x)"; then
+            echo "::error::Unsafe sbom-file: cannot determine its directory"
+            exit 1
+          fi
+          sbom_dirname="${sbom_dirname%x}"
+          sbom_dirname="${sbom_dirname%$'\n'}"
+          if ! sbom_dir_real="$(CDPATH='' cd -P -- "./$sbom_dirname" 2>/dev/null && pwd -P && printf x)"; then
             echo "::error::Unsafe sbom-file: directory does not exist"
             exit 1
           fi
+          sbom_dir_real="${sbom_dir_real%x}"
+          sbom_dir_real="${sbom_dir_real%$'\n'}"
           case "$sbom_dir_real/" in
             "${reports_real%/}/"*) ;;
             *)

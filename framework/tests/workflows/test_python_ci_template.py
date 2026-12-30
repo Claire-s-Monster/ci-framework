@@ -38,6 +38,11 @@ _IF_TOKEN = re.compile(
 )
 
 
+def _calls_always(expr: str) -> bool:
+    """True when always() appears as a function call, not inside a string literal."""
+    return re.search(r"\balways\(\)", re.sub(r"'[^']*'", "''", expr)) is not None
+
+
 def _tokenize_if(expr: str) -> list[tuple[str, str]]:
     tokens: list[tuple[str, str]] = []
     pos = 0
@@ -154,7 +159,7 @@ def _if_can_run_without(expr: str, gate_path: str) -> bool:
     return any(
         _eval_if(expr, always, values)
         for values in _if_contexts(expr)
-        if values[gate_path] != "true"
+        if values[gate_path].lower() != "true"
         for always in (True, False)
     )
 
@@ -166,7 +171,7 @@ def _if_can_run_with(expr: str, gate_paths: list[str]) -> bool:
     return any(
         _eval_if(expr, always, values)
         for values in _if_contexts(expr)
-        if all(values[g] == "true" for g in gate_paths)
+        if all(values[g].lower() == "true" for g in gate_paths)
         for always in (True, False)
     )
 
@@ -207,7 +212,14 @@ def _compile_method(
     """Compile one scanner method into a plain callable taking `self` first."""
     func = _find_function(ast.parse(script), name)
     lines = script.splitlines()[func.lineno - 1 : func.end_lineno]
-    namespace: dict[str, Any] = {"json": json, "Path": Path, "Any": Any, "Dict": dict}
+    namespace: dict[str, Any] = {
+        "json": json,
+        "Path": Path,
+        "Any": Any,
+        "Dict": dict,
+        "os": os,
+        "tempfile": tempfile,
+    }
     namespace.update(extra or {})
     exec(textwrap.dedent("\n".join(lines)), namespace)  # noqa: S102 - repo-owned source
     return namespace[name]
@@ -844,6 +856,55 @@ class TestSecurityIntegration:
         assert result == str(stale)
         assert json.loads(stale.read_text())["runs"] == [{"fresh": True}]
 
+    def test_security_sarif_unified_write_does_not_follow_planted_symlink(
+        self, security_scan_script, tmp_path
+    ):
+        """A symlink planted at security-unified.sarif is replaced, not written
+        through to its target (B4)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        outside = tmp_path / "outside.txt"
+        outside.write_text("precious")
+        unified = reports / "security-unified.sarif"
+        unified.symlink_to(outside)
+        (reports / "bandit.sarif").write_text(
+            json.dumps({"version": "2.1.0", "runs": [{"fresh": True}]})
+        )
+        result = method(_scanner(security_scan_script, reports, {"bandit.sarif"}))
+        assert result == str(unified)
+        assert outside.read_text() == "precious"
+        assert not unified.is_symlink()
+        assert json.loads(unified.read_text())["runs"] == [{"fresh": True}]
+        assert [p.name for p in reports.iterdir() if p.name.endswith(".tmp")] == []
+
+    def test_security_sarif_dangling_owned_symlink_not_merged(
+        self, security_scan_script, tmp_path, capsys
+    ):
+        """A dangling symlink at an action-owned per-tool path is skipped as
+        stale (never opened) and does not crash the merge (B6)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        (reports / "semgrep.sarif").write_text(
+            json.dumps({"version": "2.1.0", "runs": [{"fresh": True}]})
+        )
+        dangling = [
+            n for n in _owned_sarif(security_scan_script) if n != "semgrep.sarif"
+        ]
+        for name in dangling:
+            (reports / name).symlink_to(tmp_path / "missing-target")
+        result = method(_scanner(security_scan_script, reports, {"semgrep.sarif"}))
+        unified = json.loads(Path(result).read_text())
+        assert unified["runs"] == [{"fresh": True}]
+        out = capsys.readouterr().out
+        # Only the owned-file skip produces this; a swallowed failed open would
+        # print "Failed to parse" instead.
+        assert dangling
+        for name in dangling:
+            assert f"ignoring stale {name}" in out, name
+        assert "Failed to parse" not in out
+
     def test_security_sarif_stale_unified_removed_when_upload_disabled(
         self, security_scan_script, tmp_path
     ):
@@ -1105,6 +1166,8 @@ class TestSecurityIntegration:
                     )
                 # ...and the step must still be able to run when both gates pass.
                 assert _if_can_run_with(step["if"], gates), step["name"]
+                # Liveness: must still run after an earlier step failed.
+                assert _calls_always(step["if"]), step["name"]
                 found.add(step["name"])
         assert found == gated
 
@@ -1121,12 +1184,69 @@ class TestSecurityIntegration:
         )
         # Satisfiability: contradictory conditions are caught, live ones pass.
         assert _if_can_run_with("always() && steps.a.outputs.ok == 'true'", [gate])
+        # always() must be a call, not text inside a quoted literal.
+        assert _calls_always("always() && a.b == 'true'")
+        assert _calls_always("a.b == 'x' && always()")
+        assert not _calls_always("a.b == 'always()'")
+        assert not _calls_always("'always()' == a.b && c.d == 'true'")
+        assert not _calls_always("a.b == 'true'")
         assert not _if_can_run_with(
             "steps.a.outputs.ok == 'true' && steps.a.outputs.ok != 'TRUE'", [gate]
         )
         assert not _if_can_run_with(
             "steps.a.outputs.ok == 'true' && x.y == 'a' && x.y == 'b'", [gate]
         )
+
+    @pytest.mark.parametrize("variant", ["reports", "sbom"])
+    def test_verify_step_runs_with_trailing_newline_dirs(
+        self, security_scan_action, tmp_path, variant
+    ):
+        """Behavioural: containment holds when the reports dir or the SBOM
+        directory name ends in a newline (the sentinel idiom keeps it)"""
+        run = next(
+            s["run"]
+            for s in security_scan_action["runs"]["steps"]
+            if s.get("id") == "verify-reports-dir"
+        )
+        if variant == "reports":
+            reports = "rep\n"
+            sbom_dir = reports
+        else:
+            reports = "reports"
+            sbom_dir = "reports/sub\n"
+        (tmp_path / sbom_dir).mkdir(parents=True)
+        (tmp_path / sbom_dir / "sbom.json").write_text("{}")
+        result = self._run_cleanup_raw(
+            run,
+            tmp_path,
+            reports,
+            {"SBOM_FILE": f"{sbom_dir}/sbom.json"},
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.github_output == "reports_safe=true\n"
+
+    def test_verify_step_resolves_dirs_with_trailing_newline_sentinel(
+        self, security_scan_action
+    ):
+        """Directory resolution in verify-reports-dir keeps trailing newlines
+        (sentinel idiom) instead of relying on bare $(...) (C4a)"""
+        step = next(
+            s
+            for s in security_scan_action["runs"]["steps"]
+            if s.get("id") == "verify-reports-dir"
+        )
+        run = step["run"]
+        assert 'dirname -- "$sbom_rel" && printf x' in run
+        assert "pwd -P && printf x" in run
+        for var in ("sbom_dirname", "sbom_dir_real", "reports_real"):
+            assert f'{var}="${{{var}%x}}"' in run, var
+            assert f"{var}=\"${{{var}%$'\\n'}}\"" in run, var
+
+    def test_if_gate_helpers_are_case_insensitive(self):
+        gate = "steps.a.outputs.ok"
+        # 'TRUE' is the gate being open, so it cannot count as running without it.
+        assert not _if_can_run_without("steps.a.outputs.ok == 'TRUE'", gate)
+        assert _if_can_run_with("steps.a.outputs.ok == 'TRUE'", [gate])
 
     def test_if_evaluator_catches_or_bypass_and_unknown_terms(self):
         gate = "steps.a.outputs.ok"

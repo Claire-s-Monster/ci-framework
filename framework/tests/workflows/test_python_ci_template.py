@@ -9,6 +9,7 @@ Framework: pytest with pytest-workflow for GitHub Actions testing
 
 import ast
 import concurrent.futures
+import contextlib
 import errno
 import itertools
 import json
@@ -47,6 +48,16 @@ _IF_TOKEN = re.compile(
 def _calls_always(expr: str) -> bool:
     """True when always() appears as a function call, not inside a string literal."""
     return re.search(r"\balways\(\)", re.sub(r"'[^']*'", "''", expr)) is not None
+
+
+def _outcome_gates(expr: str) -> list[str]:
+    """Terms in ``expr`` that gate on another step's result (status functions,
+    ``.outcome`` / ``.conclusion`` paths), ignoring string literals."""
+    bare = re.sub(r"'[^']*'", "''", expr)
+    return re.findall(
+        r"\b(?:success|failure|cancelled)\(\)|[\w-]+(?:\.[\w-]+)*\.(?:outcome|conclusion)\b",
+        bare,
+    )
 
 
 def _tokenize_if(expr: str) -> list[tuple[str, str]]:
@@ -979,7 +990,10 @@ class TestSecurityIntegration:
         worker.join(10)
         if worker.is_alive():
             if kind == "fifo":
-                os.close(os.open(planted, os.O_WRONLY | os.O_NONBLOCK))  # unblock
+                # O_RDWR never blocks and never raises ENXIO, whether the worker
+                # has opened the FIFO yet or not; it counts as a writer.
+                with contextlib.suppress(OSError):
+                    os.close(os.open(planted, os.O_RDWR | os.O_NONBLOCK))
                 worker.join(10)
             pytest.fail(f"merge blocked on a {kind} entry")
 
@@ -1048,7 +1062,9 @@ class TestSecurityIntegration:
             {"bandit": "bandit-rule", "semgrep": "semgrep-rule"},
         )
 
-        assert read(scanner, scanner.sarif_written["bandit"]) is None
+        assert (
+            read(scanner, scanner.sarif_written["bandit"]) is scanner._SARIF_UNREADABLE
+        )
         assert "::warning::bandit.sarif skipped, cannot be inspected" in (
             capsys.readouterr().out
         )
@@ -1059,13 +1075,24 @@ class TestSecurityIntegration:
         assert data["runs"][0]["results"][0]["ruleId"] == "semgrep-rule"
 
     @pytest.mark.parametrize(
-        "bad_json", ["5", "[]", '"text"', "null", '{"runs": 5}', '{"runs": {"a": 1}}']
+        ("bad_json", "reason"),
+        [
+            ("5", "top-level value is not an object"),
+            ("[]", "top-level value is not an object"),
+            ('"text"', "top-level value is not an object"),
+            ("null", "top-level value is not an object"),
+            ("{}", "no 'runs' key"),
+            ('{"version": "2.1.0"}', "no 'runs' key"),
+            ('{"runs": 5}', "'runs' is not a list"),
+            ('{"runs": {"a": 1}}', "'runs' is not a list"),
+        ],
     )
     def test_security_sarif_malformed_shape_skips_tool_not_scan(
-        self, security_scan_script, tmp_path, bad_json
+        self, security_scan_script, tmp_path, capsys, bad_json, reason
     ):
-        """Valid JSON of the wrong shape (non-object top level, non-list runs)
-        skips that tool; the other tool still merges (#606)"""
+        """Valid JSON of the wrong shape (non-object or null top level, missing
+        or non-list runs) skips that tool with a warning; the other tool's runs
+        are merged exactly (#606)"""
         method = _compile_method(security_scan_script, "generate_unified_sarif")
         scanner = _scanner(
             security_scan_script,
@@ -1074,10 +1101,31 @@ class TestSecurityIntegration:
         )
         scanner.sarif_written["bandit"].write_text(bad_json)
 
-        merged = Path(method(scanner)).read_text()
+        merged = json.loads(Path(method(scanner)).read_text())
 
-        assert "semgrep-rule" in merged
-        assert "bandit-rule" not in merged
+        assert (
+            merged["runs"] == json.loads(_sarif_json("semgrep", "semgrep-rule"))["runs"]
+        )
+        assert f"::warning::bandit SARIF skipped, {reason}" in capsys.readouterr().out
+
+    def test_security_sarif_unreadable_file_warns_once_and_is_skipped(
+        self, security_scan_script, tmp_path, capsys
+    ):
+        """A read failure is signalled by the distinct sentinel, not None, so a
+        JSON null is not mistaken for it and an unreadable file gets only the
+        reader's own warning (#606)"""
+        read = _compile_method(security_scan_script, "_read_private_sarif")
+        scanner = _scanner(security_scan_script, tmp_path, {"bandit": "bandit-rule"})
+        assert scanner._SARIF_UNREADABLE is not None
+        scanner.sarif_written["bandit"].write_text("null")
+        assert read(scanner, scanner.sarif_written["bandit"]) is None
+        scanner.sarif_written["bandit"].write_text("{not json")
+        capsys.readouterr()
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        assert method(scanner) == ""
+        out = capsys.readouterr().out
+        assert out.count("::warning::bandit.sarif skipped, failed to parse") == 1
+        assert "top-level value" not in out
 
     def test_security_sarif_stale_unified_removed_when_upload_disabled(
         self, security_scan_script, tmp_path
@@ -1471,6 +1519,8 @@ class TestSecurityIntegration:
                 assert _if_can_run_with(step["if"], gates), step["name"]
                 # Liveness: must still run after an earlier step failed.
                 assert _calls_always(step["if"]), step["name"]
+                # ...and no scan outcome/conclusion/status term may gate it.
+                assert not _outcome_gates(step["if"]), step["name"]
                 found.add(step["name"])
         assert found == gated
 
@@ -1493,6 +1543,16 @@ class TestSecurityIntegration:
         assert not _calls_always("a.b == 'always()'")
         assert not _calls_always("'always()' == a.b && c.d == 'true'")
         assert not _calls_always("a.b == 'true'")
+        # Outcome/status gating is detected, but not inside string literals.
+        for gated in (
+            "always() && steps.s.outcome == 'success'",
+            "always() && steps.s.conclusion != 'failure'",
+            "always() && success()",
+            "always() && !failure()",
+            "always() && cancelled()",
+        ):
+            assert _outcome_gates(gated), gated
+        assert not _outcome_gates("always() && a.b == 'outcome' && c.d == 'success()'")
         assert not _if_can_run_with(
             "steps.a.outputs.ok == 'true' && steps.a.outputs.ok != 'TRUE'", [gate]
         )
@@ -2098,6 +2158,41 @@ class TestSecurityIntegration:
         with pytest.raises(OSError, match="too many open files"):
             scanner.run_all_scans()
         assert list(tmp_path.iterdir()) == []
+        assert scanner._sarif_dir is None
+        assert scanner._sarif_fd is None
+
+    def test_security_private_sarif_dir_rmtree_failure_warns(
+        self, security_scan_script, tmp_path, capsys
+    ):
+        """Under real fd exhaustion rmtree fails too: the leftover private dir is
+        reported with a warning, on both the open-failure and the normal cleanup
+        path, and the original error still propagates (#606)"""
+
+        def failing_rmtree(path: Any) -> None:
+            raise OSError(errno.EMFILE, "too many open files")
+
+        fake_shutil = SimpleNamespace(rmtree=failing_rmtree)
+        proxy = _OsProxy(open_error=OSError(errno.EMFILE, "too many open files"))
+        scanner = _real_scanner(
+            security_scan_script,
+            tmp_path,
+            namespace_extra={"os": proxy, "shutil": fake_shutil},
+        )
+        with pytest.raises(OSError, match="too many open files"):
+            scanner._open_sarif_dir()
+        out = capsys.readouterr().out
+        assert "::warning::could not remove private SARIF directory" in out
+        assert scanner._sarif_dir is None
+        assert len(list(tmp_path.iterdir())) == 1  # the dir rmtree failed to remove
+
+        scanner = _real_scanner(
+            security_scan_script, tmp_path, namespace_extra={"shutil": fake_shutil}
+        )
+        scanner._open_sarif_dir()
+        scanner._close_sarif_dir()
+        assert "::warning::could not remove private SARIF directory" in (
+            capsys.readouterr().out
+        )
         assert scanner._sarif_dir is None
         assert scanner._sarif_fd is None
 

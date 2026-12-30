@@ -633,6 +633,10 @@ runs:
             )
 
         class SecurityScanner:
+            # Returned by _read_private_sarif when the file could not be read;
+            # distinct from a file whose JSON is a valid null.
+            _SARIF_UNREADABLE = object()
+
             def __init__(self, security_level: str, project_dir: Path, reports_dir: Path):
                 # Per-tool SARIF is written to a private per-run directory and
                 # merged only if recorded here: tool name -> path (#594, #606).
@@ -1037,9 +1041,19 @@ runs:
                         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                     )
                 except BaseException:
-                    shutil.rmtree(self._sarif_dir, ignore_errors=True)
-                    self._sarif_dir = None
+                    sarif_dir, self._sarif_dir = self._sarif_dir, None
+                    self._remove_sarif_dir(sarif_dir)
                     raise
+
+            def _remove_sarif_dir(self, sarif_dir: Path) -> None:
+                """Delete a private SARIF directory; warn if it is left behind."""
+                try:
+                    shutil.rmtree(sarif_dir)
+                except OSError as e:
+                    print(
+                        "::warning::could not remove private SARIF "
+                        f"directory {sarif_dir}: {e}"
+                    )
 
             def _close_sarif_dir(self) -> None:
                 """Close the directory fd and delete the private directory."""
@@ -1047,8 +1061,8 @@ runs:
                     os.close(self._sarif_fd)
                     self._sarif_fd = None
                 if self._sarif_dir is not None:
-                    shutil.rmtree(self._sarif_dir, ignore_errors=True)
-                    self._sarif_dir = None
+                    sarif_dir, self._sarif_dir = self._sarif_dir, None
+                    self._remove_sarif_dir(sarif_dir)
 
             def _record_sarif(
                 self, tool: str, sarif_file: Path, returncode: int, expected: set
@@ -1075,27 +1089,27 @@ runs:
                     )
                 except OSError as e:
                     print(f"::warning::{name} skipped, cannot be opened safely: {e}")
-                    return None
+                    return self._SARIF_UNREADABLE
                 try:
                     st = os.fstat(fd)
                     safe = stat.S_ISREG(st.st_mode) and st.st_nlink == 1
                 except OSError as e:
                     os.close(fd)
                     print(f"::warning::{name} skipped, cannot be inspected: {e}")
-                    return None
+                    return self._SARIF_UNREADABLE
                 if not safe:
                     os.close(fd)
                     print(
                         f"::warning::{name} skipped, not a regular "
                         "single-link file"
                     )
-                    return None
+                    return self._SARIF_UNREADABLE
                 try:
                     with os.fdopen(fd) as f:
                         return json.load(f)
                 except Exception as e:
-                    print(f"Warning: Failed to parse {name}: {e}")
-                    return None
+                    print(f"::warning::{name} skipped, failed to parse: {e}")
+                    return self._SARIF_UNREADABLE
 
             def generate_unified_sarif(self) -> str:
                 """Generate unified SARIF report from all tools."""
@@ -1111,14 +1125,18 @@ runs:
                 # directory; nothing else in the reports dir is read (#606).
                 for tool in sorted(self.sarif_written):
                     sarif_data = self._read_private_sarif(self.sarif_written[tool])
+                    if sarif_data is self._SARIF_UNREADABLE:
+                        continue
+                    if sarif_data is self._SARIF_UNREADABLE:
+                        continue
                     if not isinstance(sarif_data, dict):
-                        if sarif_data is not None:
-                            print(
-                                f"::warning::{tool} SARIF skipped, top-level "
-                                "value is not an object"
-                            )
+                        print(
+                            f"::warning::{tool} SARIF skipped, top-level "
+                            "value is not an object"
+                        )
                         continue
                     if "runs" not in sarif_data:
+                        print(f"::warning::{tool} SARIF skipped, no 'runs' key")
                         continue
                     runs = sarif_data["runs"]
                     if not isinstance(runs, list):

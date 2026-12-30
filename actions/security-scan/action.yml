@@ -241,7 +241,7 @@ runs:
         done
         # -type d does not match a symlink, and rm -rf never follows one, so a
         # planted link named .sarif-* is left alone and its target is untouched.
-        find "$REPORTS_DIR" -maxdepth 1 -name '.sarif-*' -type d -exec rm -rf -- {} +
+        find "$REPORTS_DIR" -mindepth 1 -maxdepth 1 -name '.sarif-*' -type d -exec rm -rf -- {} +
 
         # Steps that read reports-dir under always() are gated on this output.
         echo "reports_dir_ok=true" >> "$GITHUB_OUTPUT"
@@ -1076,8 +1076,14 @@ runs:
                 except OSError as e:
                     print(f"::warning::{name} skipped, cannot be opened safely: {e}")
                     return None
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                try:
+                    st = os.fstat(fd)
+                    safe = stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                except OSError as e:
+                    os.close(fd)
+                    print(f"::warning::{name} skipped, cannot be inspected: {e}")
+                    return None
+                if not safe:
                     os.close(fd)
                     print(
                         f"::warning::{name} skipped, not a regular "

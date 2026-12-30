@@ -8,6 +8,8 @@ Framework: pytest with pytest-workflow for GitHub Actions testing
 """
 
 import ast
+import concurrent.futures
+import errno
 import itertools
 import json
 import os
@@ -17,6 +19,8 @@ import stat
 import subprocess
 import tempfile
 import textwrap
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -240,11 +244,17 @@ def _write_sarif(reports: Path, name: str, rule_id: str) -> None:
     (reports / f"{name}.sarif").write_text(_sarif_json(name, rule_id))
 
 
-def _real_scanner(script: str, reports: Path, fake_subprocess: Any = None) -> Any:
+def _real_scanner(
+    script: str,
+    reports: Path,
+    fake_subprocess: Any = None,
+    namespace_extra: dict[str, Any] | None = None,
+) -> Any:
     """Instance of the embedded SecurityScanner class, built by its own __init__.
 
-    Only `subprocess` is replaced; `from __future__ import annotations` keeps the
-    class's type hints from needing the rest of the module's imports.
+    Only `subprocess` is replaced (plus anything in `namespace_extra`);
+    `from __future__ import annotations` keeps the class's type hints from
+    needing the rest of the module's imports.
     """
     cls = _class_node(ast.parse(script), "SecurityScanner")
     source = textwrap.dedent(
@@ -266,6 +276,7 @@ def _real_scanner(script: str, reports: Path, fake_subprocess: Any = None) -> An
         "_flag": lambda name, default="false": name != "SBOM_GENERATION",
         "_escape_annotation": lambda s: s,
     }
+    namespace.update(namespace_extra or {})
     exec(  # noqa: S102 - repo-owned source
         compile("from __future__ import annotations\n" + source, "<scanner>", "exec"),
         namespace,
@@ -293,6 +304,46 @@ def _open_scanner(script: str, reports: Path, fake_subprocess: Any = None) -> An
     scanner._open_sarif_dir()
     _OPEN_SCANNERS.append(scanner)
     return scanner
+
+
+class _OsProxy:
+    """The real `os`, except `open` can fail and the first `fstat` can fail; it
+    records every fd it opened and every fd closed through it."""
+
+    def __init__(
+        self, open_error: OSError | None = None, fstat_error: OSError | None = None
+    ) -> None:
+        self.open_error = open_error
+        self.fstat_error = fstat_error
+        self.opened: list[int] = []
+        self.closed: list[int] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(os, name)
+
+    def open(self, *args: Any, **kwargs: Any) -> int:
+        if self.open_error is not None:
+            raise self.open_error
+        fd = os.open(*args, **kwargs)
+        self.opened.append(fd)
+        return fd
+
+    def fstat(self, fd: int) -> os.stat_result:
+        error, self.fstat_error = self.fstat_error, None
+        if error is not None:
+            raise error
+        return os.fstat(fd)
+
+    def close(self, fd: int) -> None:
+        self.closed.append(fd)
+        os.close(fd)
+
+
+def _assert_fd_closed(fd: int | None) -> None:
+    """`fd` was a real descriptor and is no longer open."""
+    assert fd is not None
+    with pytest.raises(OSError, match="Bad file descriptor"):
+        os.fstat(fd)
 
 
 def _scanner(script: str, reports: Path, written: dict[str, str] | None = None) -> Any:
@@ -918,9 +969,21 @@ class TestSecurityIntegration:
             os.mkfifo(planted)
         scanner.sarif_written["bandit"] = planted
 
-        result = method(scanner)
+        # A FIFO makes a blocking open hang forever; run the merge in a thread
+        # so losing O_NONBLOCK fails the test instead of hanging it.
+        box: list[str] = []
+        worker = threading.Thread(
+            target=lambda: box.append(method(scanner)), daemon=True
+        )
+        worker.start()
+        worker.join(10)
+        if worker.is_alive():
+            if kind == "fifo":
+                os.close(os.open(planted, os.O_WRONLY | os.O_NONBLOCK))  # unblock
+                worker.join(10)
+            pytest.fail(f"merge blocked on a {kind} entry")
 
-        merged = Path(result).read_text()
+        merged = Path(box[0]).read_text()
         assert "good-rule" in merged
         assert "outside-rule" not in merged
         out = capsys.readouterr().out
@@ -944,6 +1007,57 @@ class TestSecurityIntegration:
         assert method(scanner) == ""
         assert not (reports / "security-unified.sarif").exists()
 
+    @pytest.mark.parametrize("swap", ["directory", "symlink-to-directory"])
+    def test_security_sarif_read_uses_pinned_dir_fd_not_pathname(
+        self, security_scan_script, tmp_path, swap
+    ):
+        """The private directory is swapped for an attacker directory after its
+        fd was pinned: a pathname read would return the attacker's SARIF, the
+        dir_fd read still returns the genuine one (#606)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        scanner = _scanner(security_scan_script, reports, {"bandit": "real-rule"})
+        private = scanner._sarif_dir
+        attacker = tmp_path / "attacker"
+        attacker.mkdir()
+        (attacker / "bandit.sarif").write_text(_sarif_json("evil", "attacker-rule"))
+        private.rename(tmp_path / "moved-away")
+        if swap == "directory":
+            shutil.copytree(attacker, private)
+        else:
+            private.symlink_to(attacker, target_is_directory=True)
+
+        merged = Path(method(scanner)).read_text()
+
+        assert "real-rule" in merged
+        assert "attacker-rule" not in merged
+
+    def test_security_sarif_fstat_failure_skips_tool_and_closes_fd(
+        self, security_scan_script, tmp_path, capsys
+    ):
+        """An OSError from fstat skips that tool with a warning, closes the fd,
+        and leaves the other tools mergeable (#606)"""
+        proxy = _OsProxy(fstat_error=OSError(errno.EIO, "boom"))
+        read = _compile_method(
+            security_scan_script, "_read_private_sarif", {"os": proxy}
+        )
+        scanner = _scanner(
+            security_scan_script,
+            tmp_path,
+            {"bandit": "bandit-rule", "semgrep": "semgrep-rule"},
+        )
+
+        assert read(scanner, scanner.sarif_written["bandit"]) is None
+        assert "::warning::bandit.sarif skipped, cannot be inspected" in (
+            capsys.readouterr().out
+        )
+        assert proxy.closed == proxy.opened
+        _assert_fd_closed(proxy.opened[0])
+
+        data = read(scanner, scanner.sarif_written["semgrep"])
+        assert data["runs"][0]["results"][0]["ruleId"] == "semgrep-rule"
+
     def test_security_sarif_stale_unified_removed_when_upload_disabled(
         self, security_scan_script, tmp_path
     ):
@@ -964,12 +1078,89 @@ class TestSecurityIntegration:
             if isinstance(n, ast.If) and "SARIF_UPLOAD" in ast.unparse(n.test)
         ]
         assert len(gates) == 1
-        assert any(
-            isinstance(c, ast.Call)
-            and ast.unparse(c.func) == "self._remove_stale_unified_sarif"
-            for stmt in gates[0].orelse
-            for c in ast.walk(stmt)
+        gate = gates[0]
+        # A direct statement of the function, not nested under a dead branch.
+        assert gate in run_all.body
+        assert ast.unparse(gate.test) == "_flag('SARIF_UPLOAD', 'true')"
+        assert [ast.unparse(s) for s in gate.body] == [
+            "sarif_file = self.generate_unified_sarif()"
+        ]
+        # Exactly the cleanup call: nothing before it can return or skip it.
+        assert [ast.unparse(s) for s in gate.orelse] == [
+            "self._remove_stale_unified_sarif()"
+        ]
+
+    @pytest.mark.parametrize("upload", [True, False])
+    def test_security_scan_loop_merges_sarif_and_tears_down(
+        self, security_scan_script, tmp_path, upload
+    ):
+        """run_all_scans drives the real scan loop with mocked tool subprocesses
+        through SARIF generation (or the stale cleanup when upload is off) and
+        then deletes the private dir and closes its fd (#606)"""
+        holder: dict[str, Any] = {}
+        pinned: list[int] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> SimpleNamespace:
+            tool = cmd[0]
+            pinned.append(holder["scanner"]._sarif_fd)
+            out = Path(
+                cmd[max(i for i, a in enumerate(cmd) if a in ("-o", "--output")) + 1]
+            )
+            if any(a in ("sarif", "--sarif") for a in cmd):
+                out.write_text(_sarif_json(tool, f"{tool}-rule"))
+            else:
+                out.write_text('{"results": []}')
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        enabled = {"ENABLE_BANDIT", "ENABLE_SEMGREP"}
+        if upload:
+            enabled.add("SARIF_UPLOAD")
+        scanner = _real_scanner(
+            security_scan_script,
+            tmp_path,
+            SimpleNamespace(run=fake_run, TimeoutExpired=TimeoutError),
+            {
+                "time": time,
+                "concurrent": concurrent,
+                "FAIL_FAST": False,
+                "_flag": lambda name, default="false": name in enabled,
+                "SECURITY_CONFIGS": {
+                    "medium": {
+                        "bandit_severity": "low",
+                        "timeout_per_tool": 5,
+                        "fail_on_vulnerabilities": False,
+                        "required_tools": ["bandit", "semgrep"],
+                    }
+                },
+            },
         )
+        holder["scanner"] = scanner
+        unified = tmp_path / "security-unified.sarif"
+        unified.write_text("stale")
+
+        result = scanner.run_all_scans()
+
+        assert result["success"] is True
+        assert result["tools_executed"] == ["bandit", "semgrep"]
+        if upload:
+            assert result["sarif_file"] == str(unified)
+            rules = sorted(
+                res["ruleId"]
+                for run in json.loads(unified.read_text())["runs"]
+                for res in run["results"]
+            )
+            assert rules == ["bandit-rule", "semgrep-rule"]
+        else:
+            assert result["sarif_file"] == ""
+            assert not unified.exists()
+        assert pinned
+        assert len(set(pinned)) == 1
+        _assert_fd_closed(pinned[0])
+        assert scanner._sarif_dir is None
+        assert scanner._sarif_fd is None
+        assert [
+            p.name for p in tmp_path.iterdir() if p.name.startswith(".sarif-")
+        ] == []
 
     def test_security_sarif_stale_cleanup_tolerates_directory_collision(
         self, security_scan_script, tmp_path
@@ -991,7 +1182,7 @@ class TestSecurityIntegration:
         for name in ("security-unified.sarif", *LEGACY_SARIF):
             assert name in run
         assert "-name '.sarif-*' -type d" in run
-        assert "-maxdepth 1" in run
+        assert "-mindepth 1 -maxdepth 1" in run
         assert 'mkdir -p -- "$REPORTS_DIR"' in run
         assert 'rm -f -- "$REPORTS_DIR/$stale_sarif"' in run
         assert '-f "$REPORTS_DIR/$stale_sarif"' in run
@@ -1066,8 +1257,30 @@ class TestSecurityIntegration:
 
         assert not leftover.exists()
         assert (target / "precious").read_text() == "keep"
+        # The planted link itself is left in place, still pointing at its target.
+        link = reports / ".sarif-link"
+        assert link.is_symlink()
+        assert link.resolve() == target.resolve()
         assert deep.is_dir()
         assert other.is_dir()
+
+    def test_security_sarif_cleanup_step_never_deletes_the_reports_dir_itself(
+        self, security_scan_action, tmp_path
+    ):
+        """A reports dir whose own name matches .sarif-* survives the sweep (it
+        is not a candidate, only its children are), while a leftover child goes
+        (#606)"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        reports = tmp_path / ".sarif-reports"
+        child = reports / ".sarif-old"
+        child.mkdir(parents=True)
+        (child / "bandit.sarif").write_text("stale")
+        (reports / "keep.txt").write_text("keep")
+
+        self._run_cleanup(run, tmp_path, ".sarif-reports")
+
+        assert (reports / "keep.txt").read_text() == "keep"
+        assert not child.exists()
 
     def test_security_sarif_cleanup_step_creates_dir_and_spares_directories(
         self, security_scan_action, tmp_path
@@ -1679,6 +1892,7 @@ class TestSecurityIntegration:
             ("run_semgrep", -9, False),
             ("run_trivy", 0, True),
             ("run_trivy", 1, False),
+            ("run_trivy", 2, False),
             ("run_trivy", -9, False),
         ],
     )
@@ -1742,18 +1956,60 @@ class TestSecurityIntegration:
         second = _scanner(security_scan_script, tmp_path)
         assert first._sarif_dir != second._sarif_dir
 
-    def test_security_bandit_missing_formatter_still_warns(
-        self, security_scan_script, tmp_path, capsys
+    @pytest.mark.parametrize(
+        ("rc", "write", "formatter_warning", "unexpected_warning"),
+        [
+            (0, False, True, False),
+            (1, False, True, False),
+            (2, False, True, False),
+            (3, False, False, True),
+            (-9, False, False, True),
+            (0, True, False, False),
+            (1, True, False, False),
+            (2, True, False, True),
+        ],
+    )
+    def test_security_bandit_missing_formatter_warns_only_where_intended(
+        self,
+        security_scan_script,
+        tmp_path,
+        capsys,
+        rc,
+        write,
+        formatter_warning,
+        unexpected_warning,
     ):
-        """bandit exit 2 with no SARIF written keeps the formatter-missing
-        warning (#306), and records nothing"""
+        """The formatter-missing warning (#306) fires for bandit exit 0/1/2 with
+        no SARIF file, never when a file was written or for other exit codes,
+        which take the unexpected-exit-code path instead"""
         scanner = _run_tool(
-            security_scan_script, tmp_path, "run_bandit", write=False, sarif_rc=2
+            security_scan_script, tmp_path, "run_bandit", write=write, sarif_rc=rc
         )
         out = capsys.readouterr().out
-        assert "bandit SARIF output unavailable" in out
-        assert "unexpected exit code" not in out
-        assert scanner.sarif_written == {}
+        assert ("bandit SARIF output unavailable" in out) is formatter_warning
+        assert ("unexpected exit code" in out) is unexpected_warning
+        assert set(scanner.sarif_written) == (
+            {"bandit"} if write and rc in (0, 1) else set()
+        )
+
+    def test_security_sarif_unrecorded_file_in_private_dir_not_merged(
+        self, security_scan_script, tmp_path
+    ):
+        """A file inside the private dir that no tool recorded (planted or
+        written by an ignored run) is not merged (#606)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        scanner = _scanner(security_scan_script, tmp_path, {"bandit": "bandit-rule"})
+        for name in ("semgrep", "planted"):
+            (scanner._sarif_dir / f"{name}.sarif").write_text(
+                _sarif_json(name, f"{name}-rule")
+            )
+
+        unified = json.loads(Path(method(scanner)).read_text())
+
+        assert [r["tool"]["driver"]["name"] for r in unified["runs"]] == ["bandit"]
+        assert [res["ruleId"] for run in unified["runs"] for res in run["results"]] == [
+            "bandit-rule"
+        ]
 
     @pytest.mark.parametrize("method", ["run_bandit", "run_semgrep", "run_trivy"])
     def test_security_tool_no_sarif_file_not_recorded(
@@ -1772,9 +2028,11 @@ class TestSecurityIntegration:
         closes its fd, when they finish (#606)"""
         scanner = _real_scanner(security_scan_script, tmp_path)
         seen: list[Path] = []
+        fds: list[int | None] = []
 
         def fake_scans() -> dict[str, Any]:
             seen.append(scanner._sarif_dir)
+            fds.append(scanner._sarif_fd)
             (scanner._sarif_dir / "bandit.sarif").write_text("{}")
             return {"ok": True}
 
@@ -1785,14 +2043,17 @@ class TestSecurityIntegration:
         assert list(tmp_path.iterdir()) == []
         assert scanner._sarif_dir is None
         assert scanner._sarif_fd is None
+        _assert_fd_closed(fds[0])
 
     def test_security_private_sarif_dir_removed_on_exception(
         self, security_scan_script, tmp_path
     ):
         """The private dir is removed and its fd closed even if the scans raise"""
         scanner = _real_scanner(security_scan_script, tmp_path)
+        fds: list[int | None] = []
 
         def boom() -> dict[str, Any]:
+            fds.append(scanner._sarif_fd)
             (scanner._sarif_dir / "bandit.sarif").write_text("{}")
             raise RuntimeError("scan crashed")
 
@@ -1800,6 +2061,23 @@ class TestSecurityIntegration:
         with pytest.raises(RuntimeError, match="scan crashed"):
             scanner.run_all_scans()
         assert list(tmp_path.iterdir()) == []
+        assert scanner._sarif_fd is None
+        _assert_fd_closed(fds[0])
+
+    def test_security_private_sarif_dir_removed_when_opening_fd_fails(
+        self, security_scan_script, tmp_path
+    ):
+        """If pinning the private dir by fd fails, the just-created directory is
+        removed and nothing is left open (#606)"""
+        proxy = _OsProxy(open_error=OSError(errno.EMFILE, "too many open files"))
+        scanner = _real_scanner(
+            security_scan_script, tmp_path, namespace_extra={"os": proxy}
+        )
+        scanner._run_scans = lambda: pytest.fail("scans must not start")
+        with pytest.raises(OSError, match="too many open files"):
+            scanner.run_all_scans()
+        assert list(tmp_path.iterdir()) == []
+        assert scanner._sarif_dir is None
         assert scanner._sarif_fd is None
 
     def test_security_scanner_init_provides_sarif_written(self, security_scan_script):

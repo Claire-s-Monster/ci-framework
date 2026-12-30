@@ -244,10 +244,14 @@ The action generates several artifacts:
 - `trivy-results.json` - Trivy scan results
 
 ### SARIF Files
-- `bandit.sarif` - Bandit SARIF format
-- `semgrep.sarif` - Semgrep SARIF format
-- `trivy.sarif` - Trivy SARIF format
-- `security-unified.sarif` - Combined SARIF report
+- `security-unified.sarif` - Combined SARIF report (the only SARIF file in the artifact)
+
+Per-tool SARIF is written to a private per-run directory, merged into
+`security-unified.sarif` and deleted, so `bandit.sarif`, `semgrep.sarif` and
+`trivy.sarif` are no longer in the artifact. A tool's SARIF is merged only if
+the tool exited as expected (bandit 0 or 1, semgrep 0, trivy 0); if a caller
+config makes semgrep or trivy exit nonzero, their SARIF is ignored with a
+`::warning::`.
 
 ### SBOM Files
 - `trivy-sbom.json` - Software Bill of Materials

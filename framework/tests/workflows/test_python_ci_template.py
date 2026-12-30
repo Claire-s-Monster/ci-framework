@@ -53,10 +53,14 @@ def _calls_always(expr: str) -> bool:
 def _outcome_gates(expr: str) -> list[str]:
     """Terms in ``expr`` that gate on another step's result (status functions,
     ``.outcome`` / ``.conclusion`` paths), ignoring string literals."""
-    bare = re.sub(r"'[^']*'", "''", expr)
+    # Expressions are case-insensitive and ``a['b']`` is ``a.b``: normalise the
+    # bracket form to dots first, then blank the remaining string literals.
+    dotted = re.sub(r"\[\s*'([\w-]+)'\s*\]", r".\1", expr)
+    bare = re.sub(r"'[^']*'", "''", dotted)
     return re.findall(
         r"\b(?:success|failure|cancelled)\(\)|[\w-]+(?:\.[\w-]+)*\.(?:outcome|conclusion)\b",
         bare,
+        flags=re.IGNORECASE,
     )
 
 
@@ -1553,6 +1557,19 @@ class TestSecurityIntegration:
         ):
             assert _outcome_gates(gated), gated
         assert not _outcome_gates("always() && a.b == 'outcome' && c.d == 'success()'")
+        # Expressions are case-insensitive and allow bracket property access.
+        for gated in (
+            "always() && SUCCESS()",
+            "always() && !Failure()",
+            "always() && steps.s.OUTCOME == 'success'",
+            "always() && steps.s.Conclusion != 'failure'",
+            "always() && steps['security-scan']['outcome'] == 'success'",
+            "always() && steps.x['conclusion'] != 'failure'",
+            "always() && steps.x[ 'OUTCOME' ] == 'success'",
+        ):
+            assert _outcome_gates(gated), gated
+        assert not _outcome_gates("always() && a['b'] == 'outcome'")
+        assert not _outcome_gates("always() && a.b == 'x[''outcome'']'")
         assert not _if_can_run_with(
             "steps.a.outputs.ok == 'true' && steps.a.outputs.ok != 'TRUE'", [gate]
         )

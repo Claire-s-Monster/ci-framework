@@ -1127,8 +1127,6 @@ runs:
                     sarif_data = self._read_private_sarif(self.sarif_written[tool])
                     if sarif_data is self._SARIF_UNREADABLE:
                         continue
-                    if sarif_data is self._SARIF_UNREADABLE:
-                        continue
                     if not isinstance(sarif_data, dict):
                         print(
                             f"::warning::{tool} SARIF skipped, top-level "

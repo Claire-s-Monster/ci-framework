@@ -160,8 +160,9 @@ runs:
   steps:
     # Runs before everything else, so SARIF left by an earlier run can never be
     # uploaded as current results by the always() artifact steps, even if a
-    # later step fails or is cancelled (#592, #594). Removes only regular files
-    # and symlinks at fixed names, never directories.
+    # later step fails or is cancelled (#592, #594). Removes regular files and
+    # symlinks at fixed names, plus leftover private .sarif-* directories that
+    # sit directly under the reports dir (#606).
     - name: Clear stale SARIF reports
       id: clear-stale-sarif
       shell: bash
@@ -231,11 +232,16 @@ runs:
             ;;
         esac
 
+        # bandit/semgrep/trivy.sarif are legacy names from older runs; current
+        # runs write per-tool SARIF into a private .sarif-* directory instead.
         for stale_sarif in security-unified.sarif bandit.sarif semgrep.sarif trivy.sarif; do
           if [[ -f "$REPORTS_DIR/$stale_sarif" || -L "$REPORTS_DIR/$stale_sarif" ]]; then
             rm -f -- "$REPORTS_DIR/$stale_sarif"
           fi
         done
+        # -type d does not match a symlink, and rm -rf never follows one, so a
+        # planted link named .sarif-* is left alone and its target is untouched.
+        find "$REPORTS_DIR" -mindepth 1 -maxdepth 1 -name '.sarif-*' -type d -exec rm -rf -- {} +
 
         # Steps that read reports-dir under always() are gated on this output.
         echo "reports_dir_ok=true" >> "$GITHUB_OUTPUT"
@@ -556,6 +562,8 @@ runs:
         from typing import Dict, List, Any, Optional
         import tempfile
         import os
+        import shutil
+        import stat
 
         # Read via the environment rather than shell interpolation - see the
         # `export` comment above the bash assignment for why (#273).
@@ -625,11 +633,12 @@ runs:
             )
 
         class SecurityScanner:
-            # Per-tool SARIF this action writes; merged only if written this run (#594).
-            OWNED_SARIF = ("bandit.sarif", "semgrep.sarif", "trivy.sarif")
-
             def __init__(self, security_level: str, project_dir: Path, reports_dir: Path):
-                self.sarif_written = set()
+                # Per-tool SARIF is written to a private per-run directory and
+                # merged only if recorded here: tool name -> path (#594, #606).
+                self.sarif_written = {}
+                self._sarif_dir = None
+                self._sarif_fd = None
                 self.security_level = security_level
                 self.project_dir = project_dir
                 self.reports_dir = reports_dir
@@ -644,7 +653,7 @@ runs:
                 print("🔍 Running bandit security analysis...")
 
                 output_file = self.reports_dir / "bandit-results.json"
-                sarif_file = self.reports_dir / "bandit.sarif"
+                sarif_file = self._sarif_dir / "bandit.sarif"
 
                 try:
                     # Run bandit with JSON output
@@ -676,20 +685,12 @@ runs:
                     if CONFIG_FILE:
                         sarif_cmd += ["-c", CONFIG_FILE]
 
-                    try:
-                        if sarif_file.is_file() or sarif_file.is_symlink():
-                            sarif_file.unlink()
-                    except OSError:
-                        pass
-                    # A file that survives the unlink is stale, not fresh (#594).
-                    existed_before = sarif_file.exists() or sarif_file.is_symlink()
                     sarif_result = subprocess.run(
                         sarif_cmd, timeout=60, capture_output=True, text=True
                     )
-                    # bandit exits 1 whenever it finds issues, so recording
-                    # depends on this run having written the file, not on the
-                    # return code (#594).
-                    if not sarif_file.exists():
+                    # bandit exits 1 whenever it finds issues, so 0 and 1 are
+                    # both expected; 2 with no file means the formatter is missing.
+                    if sarif_result.returncode in (0, 1, 2) and not sarif_file.exists():
                         # bandit only emits SARIF when bandit-sarif-formatter is
                         # installed; without it this exits 2 and writes nothing.
                         # Report it rather than leaving an empty gap in the
@@ -700,13 +701,10 @@ runs:
                             "code scanning. Details: "
                             f"{_escape_annotation(sarif_result.stderr.strip())}"
                         )
-                    elif existed_before:
-                        print(
-                            f"::warning::stale {sarif_file.name} could not be "
-                            "removed and will not be merged"
-                        )
                     else:
-                        self.sarif_written.add(sarif_file.name)
+                        self._record_sarif(
+                            "bandit", sarif_file, sarif_result.returncode, {0, 1}
+                        )
 
                     # Parse results
                     if output_file.exists():
@@ -887,7 +885,7 @@ runs:
                 print("🔍 Running semgrep security analysis...")
 
                 output_file = self.reports_dir / "semgrep-results.json"
-                sarif_file = self.reports_dir / "semgrep.sarif"
+                sarif_file = self._sarif_dir / "semgrep.sarif"
 
                 try:
                     # config-file overrides the default "auto" rule config
@@ -912,20 +910,12 @@ runs:
                         "--sarif", "--output", str(sarif_file),
                         str(self.project_dir)
                     ]
-                    try:
-                        if sarif_file.is_file() or sarif_file.is_symlink():
-                            sarif_file.unlink()
-                    except OSError:
-                        pass
-                    existed_before = sarif_file.exists() or sarif_file.is_symlink()
-                    subprocess.run(sarif_cmd, timeout=60, capture_output=True)
-                    if existed_before:
-                        print(
-                            f"::warning::stale {sarif_file.name} could not be "
-                            "removed and will not be merged"
-                        )
-                    elif sarif_file.exists():
-                        self.sarif_written.add(sarif_file.name)
+                    sarif_result = subprocess.run(
+                        sarif_cmd, timeout=60, capture_output=True
+                    )
+                    self._record_sarif(
+                        "semgrep", sarif_file, sarif_result.returncode, {0}
+                    )
 
                     # Parse results
                     if output_file.exists():
@@ -959,7 +949,7 @@ runs:
                 print("🔍 Running Trivy security scan...")
 
                 output_file = self.reports_dir / "trivy-results.json"
-                sarif_file = self.reports_dir / "trivy.sarif"
+                sarif_file = self._sarif_dir / "trivy.sarif"
                 sbom_file = self.reports_dir / "trivy-sbom.json"
 
                 try:
@@ -983,20 +973,12 @@ runs:
                         "--output", str(sarif_file),
                         str(self.project_dir)
                     ]
-                    try:
-                        if sarif_file.is_file() or sarif_file.is_symlink():
-                            sarif_file.unlink()
-                    except OSError:
-                        pass
-                    existed_before = sarif_file.exists() or sarif_file.is_symlink()
-                    subprocess.run(sarif_cmd, timeout=60, capture_output=True)
-                    if existed_before:
-                        print(
-                            f"::warning::stale {sarif_file.name} could not be "
-                            "removed and will not be merged"
-                        )
-                    elif sarif_file.exists():
-                        self.sarif_written.add(sarif_file.name)
+                    sarif_result = subprocess.run(
+                        sarif_cmd, timeout=60, capture_output=True
+                    )
+                    self._record_sarif(
+                        "trivy", sarif_file, sarif_result.returncode, {0}
+                    )
 
                     # Generate SBOM if requested
                     if _flag("SBOM_GENERATION", "false"):
@@ -1044,6 +1026,77 @@ runs:
                 elif stale.exists():
                     print(f"Warning: {stale} is not a regular file; leaving it")
 
+            def _open_sarif_dir(self) -> None:
+                """Create this run's private SARIF directory (mode 0700) and pin it by fd."""
+                self._sarif_dir = Path(
+                    tempfile.mkdtemp(dir=self.reports_dir, prefix=".sarif-")
+                )
+                try:
+                    self._sarif_fd = os.open(
+                        self._sarif_dir,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    )
+                except BaseException:
+                    shutil.rmtree(self._sarif_dir, ignore_errors=True)
+                    self._sarif_dir = None
+                    raise
+
+            def _close_sarif_dir(self) -> None:
+                """Close the directory fd and delete the private directory."""
+                if self._sarif_fd is not None:
+                    os.close(self._sarif_fd)
+                    self._sarif_fd = None
+                if self._sarif_dir is not None:
+                    shutil.rmtree(self._sarif_dir, ignore_errors=True)
+                    self._sarif_dir = None
+
+            def _record_sarif(
+                self, tool: str, sarif_file: Path, returncode: int, expected: set
+            ) -> None:
+                """Record SARIF for the merge only if this run's tool exited as
+                expected and wrote the file (#606)."""
+                if returncode not in expected:
+                    print(
+                        f"::warning::{tool} unexpected exit code {returncode}, "
+                        "SARIF ignored"
+                    )
+                elif sarif_file.exists():
+                    self.sarif_written[tool] = sarif_file
+
+            def _read_private_sarif(self, sarif_file: Path) -> Any:
+                """Read one SARIF file from the private directory without following
+                links; only a regular, singly-linked file is accepted."""
+                name = sarif_file.name
+                try:
+                    fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        dir_fd=self._sarif_fd,
+                    )
+                except OSError as e:
+                    print(f"::warning::{name} skipped, cannot be opened safely: {e}")
+                    return None
+                try:
+                    st = os.fstat(fd)
+                    safe = stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                except OSError as e:
+                    os.close(fd)
+                    print(f"::warning::{name} skipped, cannot be inspected: {e}")
+                    return None
+                if not safe:
+                    os.close(fd)
+                    print(
+                        f"::warning::{name} skipped, not a regular "
+                        "single-link file"
+                    )
+                    return None
+                try:
+                    with os.fdopen(fd) as f:
+                        return json.load(f)
+                except Exception as e:
+                    print(f"Warning: Failed to parse {name}: {e}")
+                    return None
+
             def generate_unified_sarif(self) -> str:
                 """Generate unified SARIF report from all tools."""
                 print("📊 Generating unified SARIF report...")
@@ -1054,24 +1107,26 @@ runs:
                     "runs": []
                 }
 
-                # Collect all SARIF files (excluding any prior unified output)
-                sarif_files = []
-                for f in self.reports_dir.glob("*.sarif"):
-                    if f.name == "security-unified.sarif":
+                # Merge only the SARIF this run's tools wrote into the private
+                # directory; nothing else in the reports dir is read (#606).
+                for tool in sorted(self.sarif_written):
+                    sarif_data = self._read_private_sarif(self.sarif_written[tool])
+                    if not isinstance(sarif_data, dict):
+                        if sarif_data is not None:
+                            print(
+                                f"::warning::{tool} SARIF skipped, top-level "
+                                "value is not an object"
+                            )
                         continue
-                    if f.name in self.OWNED_SARIF and f.name not in self.sarif_written:
-                        print(f"ignoring stale {f.name} from an earlier run (#594)")
+                    if "runs" not in sarif_data:
                         continue
-                    sarif_files.append(f)
-
-                for sarif_file in sarif_files:
-                    try:
-                        with open(sarif_file) as f:
-                            sarif_data = json.load(f)
-                            if "runs" in sarif_data:
-                                unified_sarif["runs"].extend(sarif_data["runs"])
-                    except Exception as e:
-                        print(f"Warning: Failed to parse {sarif_file}: {e}")
+                    runs = sarif_data["runs"]
+                    if not isinstance(runs, list):
+                        print(
+                            f"::warning::{tool} SARIF skipped, 'runs' is not a list"
+                        )
+                        continue
+                    unified_sarif["runs"].extend(runs)
 
                 if not unified_sarif["runs"]:
                     print("⚠️  No tool produced SARIF - skipping unified SARIF")
@@ -1100,7 +1155,14 @@ runs:
                 return str(unified_file)
 
             def run_all_scans(self) -> Dict[str, Any]:
-                """Run all configured security scans."""
+                """Run all configured security scans with a private SARIF directory."""
+                self._open_sarif_dir()
+                try:
+                    return self._run_scans()
+                finally:
+                    self._close_sarif_dir()
+
+            def _run_scans(self) -> Dict[str, Any]:
                 start_time = time.time()
 
                 # Define scan functions

@@ -540,6 +540,8 @@ class TestSecurityScanConfigFile:
         return types.SimpleNamespace(
             project_dir=tmp_path,
             reports_dir=tmp_path,
+            _sarif_dir=tmp_path,
+            _record_sarif=lambda *_args: None,
             config={"bandit_severity": "medium", "timeout_per_tool": 5},
             failed_tools=[],
             tools_executed=[],
@@ -1024,7 +1026,7 @@ class TestSecurityScanFailFast:
         source = SECURITY_SCAN_YML.read_text()
         snippet = _extract(
             source,
-            "def run_all_scans(self) -> Dict[str, Any]:",
+            "def _run_scans(self) -> Dict[str, Any]:",
             "execution_time = time.time() - start_time",
         )
         # The scan gates read their inputs through the real `_flag` helper
@@ -1053,7 +1055,7 @@ class TestSecurityScanFailFast:
             "_flag": flag_namespace["_flag"],
         }
         exec(snippet, namespace)  # noqa: S102 - exercising real action.yml source
-        return namespace["run_all_scans"]
+        return namespace["_run_scans"]
 
     def _self_stub(self, order: list[str]) -> types.SimpleNamespace:
         def tool(name: str, success: bool = True):

@@ -1058,6 +1058,27 @@ class TestSecurityIntegration:
         data = read(scanner, scanner.sarif_written["semgrep"])
         assert data["runs"][0]["results"][0]["ruleId"] == "semgrep-rule"
 
+    @pytest.mark.parametrize(
+        "bad_json", ["5", "[]", '"text"', "null", '{"runs": 5}', '{"runs": {"a": 1}}']
+    )
+    def test_security_sarif_malformed_shape_skips_tool_not_scan(
+        self, security_scan_script, tmp_path, bad_json
+    ):
+        """Valid JSON of the wrong shape (non-object top level, non-list runs)
+        skips that tool; the other tool still merges (#606)"""
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        scanner = _scanner(
+            security_scan_script,
+            tmp_path,
+            {"bandit": "bandit-rule", "semgrep": "semgrep-rule"},
+        )
+        scanner.sarif_written["bandit"].write_text(bad_json)
+
+        merged = Path(method(scanner)).read_text()
+
+        assert "semgrep-rule" in merged
+        assert "bandit-rule" not in merged
+
     def test_security_sarif_stale_unified_removed_when_upload_disabled(
         self, security_scan_script, tmp_path
     ):

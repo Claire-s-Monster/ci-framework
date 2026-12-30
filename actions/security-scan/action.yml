@@ -1111,8 +1111,22 @@ runs:
                 # directory; nothing else in the reports dir is read (#606).
                 for tool in sorted(self.sarif_written):
                     sarif_data = self._read_private_sarif(self.sarif_written[tool])
-                    if sarif_data and "runs" in sarif_data:
-                        unified_sarif["runs"].extend(sarif_data["runs"])
+                    if not isinstance(sarif_data, dict):
+                        if sarif_data is not None:
+                            print(
+                                f"::warning::{tool} SARIF skipped, top-level "
+                                "value is not an object"
+                            )
+                        continue
+                    if "runs" not in sarif_data:
+                        continue
+                    runs = sarif_data["runs"]
+                    if not isinstance(runs, list):
+                        print(
+                            f"::warning::{tool} SARIF skipped, 'runs' is not a list"
+                        )
+                        continue
+                    unified_sarif["runs"].extend(runs)
 
                 if not unified_sarif["runs"]:
                     print("⚠️  No tool produced SARIF - skipping unified SARIF")

@@ -86,8 +86,13 @@ def _tokenize_if(expr: str) -> list[tuple[str, str]]:
             raise ValueError(f"unrecognised term at {expr[pos:]!r} in {expr!r}")
         kind = m.lastgroup or ""
         text = m.group(kind)
-        # Context and property names are case-insensitive: normalise once here.
-        tokens.append((kind, text.lower() if kind == "path" else text))
+        if kind == "path":
+            # The context name is case-insensitive, and so are the steps lookups
+            # the gate checks rely on. Other names (env, inputs, ...) keep their
+            # case: env names are case-sensitive on Linux.
+            head = text.split(".", 1)[0].lower()
+            text = text.lower() if head == "steps" else head + text[len(head) :]
+        tokens.append((kind, text))
         pos = m.end()
     return tokens
 
@@ -110,7 +115,30 @@ def _if_paths(expr: str) -> dict[str, set[str]]:
     return paths
 
 
-def _eval_if(expr: str, always: bool, values: dict[str, str]) -> bool:
+_NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _to_number(text: str) -> float:
+    """GitHub's string to number coercion: '' is 0, non-numeric is NaN."""
+    text = text.strip()
+    if not text:
+        return 0.0
+    return float(text) if _NUMBER.fullmatch(text) else float("nan")
+
+
+def _loose_equal(value: str | None, literal: str) -> bool:
+    """GitHub ``==`` between a context value and a string literal.
+
+    Two strings compare case-insensitively. A missing value is null, and null
+    against a string coerces both sides to numbers (null is 0, so it equals
+    '' and '0' but not 'false'; NaN equals nothing).
+    """
+    if value is None:
+        return _to_number(literal) == 0
+    return value.lower() == literal.lower()
+
+
+def _eval_if(expr: str, always: bool, values: dict[str, str | None]) -> bool:
     """Evaluate the &&, ||, ==, !=, (), 'literal' subset used by step ``if:``.
 
     Anything outside that subset raises ValueError, so a step condition this
@@ -156,9 +184,7 @@ def _eval_if(expr: str, always: bool, values: dict[str, str]) -> bool:
             lit = take()
             if op[0] != "op" or op[1] not in ("==", "!=") or lit[0] != "lit":
                 raise ValueError(f"unsupported comparison on {text!r} in {expr!r}")
-            # GitHub compares strings case-insensitively.
-            same = values[text].lower() == lit[1].lower()
-            return same == (op[1] == "==")
+            return _loose_equal(values[text], lit[1]) == (op[1] == "==")
         raise ValueError(f"unexpected {text!r} in {expr!r}")
 
     result = parse_or()
@@ -219,7 +245,32 @@ _UPLOAD_GATES = [
 _SCAN_SUCCESS = "steps.security-scan.outputs.success"
 
 
-def _if_can_run_given(expr: str, fixed: dict[str, str]) -> bool:
+_SCAN_FAILURE_VALUES: tuple[str | None, ...] = ("false", "", None)
+"""Scan success output after a failure, an empty write, or a crash (null)."""
+
+
+def _if_depends_on(expr: str, path: str, fixed: dict[str, str]) -> bool:
+    """True if, for some assignment of the other paths (``fixed`` ones held),
+    the result of ``expr`` differs across the values ``path`` can take."""
+    paths = _if_paths(expr)
+    if path not in paths:
+        return False
+    domains = {
+        p: [fixed[p]] if p in fixed else sorted(lits | {"true", "", _other_value(lits)})
+        for p, lits in paths.items()
+        if p != path
+    }
+    names = sorted(domains)
+    samples: list[str | None] = ["true", "0", *_SCAN_FAILURE_VALUES]
+    for combo in itertools.product(*(domains[n] for n in names)):
+        ctx: dict[str, str | None] = dict(zip(names, combo, strict=True))
+        for always in (True, False):
+            if len({_eval_if(expr, always, ctx | {path: v}) for v in samples}) > 1:
+                return True
+    return False
+
+
+def _if_can_run_given(expr: str, fixed: dict[str, str | None]) -> bool:
     """True if some context makes ``expr`` true with each ``fixed`` path (when
     referenced) held at its given value."""
     paths = _if_paths(expr)
@@ -248,10 +299,13 @@ def _assert_upload_step_ok(step: dict[str, Any], gates: list[str]) -> None:
     # ...and no scan outcome/conclusion/status term may gate it.
     assert not _outcome_gates(expr), name
     # ...nor may a failed scan ('false') or a crashed one that wrote no success
-    # output (missing/empty) suppress its reports.
-    for scan_success in ("false", ""):
+    # output (empty, or missing = null) suppress its reports.
+    for scan_success in _SCAN_FAILURE_VALUES:
         live = dict.fromkeys(gates, "true") | {_SCAN_SUCCESS: scan_success}
         assert _if_can_run_given(expr, live), (name, scan_success)
+    # ...and no other disjunct may rescue it: the result must not depend on the
+    # scan success output at all, whatever the unrelated context paths hold.
+    assert not _if_depends_on(expr, _SCAN_SUCCESS, dict.fromkeys(gates, "true")), name
 
 
 @pytest.fixture(scope="module")
@@ -1688,6 +1742,59 @@ class TestSecurityIntegration:
         }
         with pytest.raises(AssertionError):
             _assert_upload_step_ok(gated, _UPLOAD_GATES)
+
+    def test_upload_step_check_rejects_success_guard_with_other_disjunct(
+        self, security_scan_action
+    ):
+        """A success-output guard OR-ed with another runtime-dependent check
+        still skips the upload when the scan wrote no output (#612 Sourcery)"""
+        steps = security_scan_action["runs"]["steps"]
+        step = next(s for s in steps if s.get("name") == "Upload Security Reports")
+        gated = {
+            **step,
+            "if": step["if"]
+            + " && (steps.security-scan.outputs.success != ''"
+            + " || env.ENABLED == 'true')",
+        }
+        with pytest.raises(AssertionError):
+            _assert_upload_step_ok(gated, _UPLOAD_GATES)
+
+    def test_upload_step_check_rejects_success_not_zero_guard(
+        self, security_scan_action
+    ):
+        """A missing output is null, which coerces to 0, so `!= '0'` is false
+        and skips the upload (#612 Codex)"""
+        steps = security_scan_action["runs"]["steps"]
+        step = next(s for s in steps if s.get("name") == "Upload Security Reports")
+        gated = {
+            **step,
+            "if": step["if"] + " && steps.security-scan.outputs.success != '0'",
+        }
+        with pytest.raises(AssertionError):
+            _assert_upload_step_ok(gated, _UPLOAD_GATES)
+
+    def test_if_evaluator_models_null_coercion(self):
+        # null vs string coerces both to numbers: null -> 0, '' -> 0, 'x' -> NaN.
+        assert not _eval_if("a.b != '0'", True, {"a.b": None})
+        assert _eval_if("a.b == '0'", True, {"a.b": None})
+        assert _eval_if("a.b == ''", True, {"a.b": None})
+        assert not _eval_if("a.b == 'false'", True, {"a.b": None})
+        assert _eval_if("a.b != 'false'", True, {"a.b": None})
+        # string vs string stays a case-insensitive string comparison.
+        assert _eval_if("a.b != '0'", True, {"a.b": ""})
+
+    def test_if_paths_keep_env_name_case(self):
+        """Env names are case-sensitive; steps lookups are not (#612 Codex)"""
+        paths = _if_paths("env.UPLOAD == 'true' && ENV.upload == 'x'")
+        assert set(paths) == {"env.UPLOAD", "env.upload"}
+        paths = _if_paths("Steps.Security-Scan.Outputs.SUCCESS == 'true'")
+        assert set(paths) == {"steps.security-scan.outputs.success"}
+        gate = "steps.a.outputs.ok"
+        bypass = (
+            "steps.a.outputs.ok == 'true' || "
+            "(env.UPLOAD_OVERRIDE == 'true' && env.upload_override != 'true')"
+        )
+        assert _if_can_run_without(bypass, gate)
 
     def test_upload_step_check_rejects_nonempty_success_guard(
         self, security_scan_action

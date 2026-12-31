@@ -22,7 +22,7 @@ import tempfile
 import textwrap
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -138,7 +138,7 @@ def _loose_equal(value: str | None, literal: str) -> bool:
     return value.lower() == literal.lower()
 
 
-def _eval_if(expr: str, always: bool, values: dict[str, str | None]) -> bool:
+def _eval_if(expr: str, always: bool, values: Mapping[str, str | None]) -> bool:
     """Evaluate the &&, ||, ==, !=, (), 'literal' subset used by step ``if:``.
 
     Anything outside that subset raises ValueError, so a step condition this

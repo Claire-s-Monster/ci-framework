@@ -61,12 +61,14 @@ def _outcome_gates(expr: str) -> list[str]:
         bare,
         flags=re.IGNORECASE,
     )
-    # ``steps.x.outputs.outcome`` is a custom output, not a step result.
-    return [
-        t
-        for t in found
-        if not re.search(r"\.outputs\.(?:outcome|conclusion)$", t, re.IGNORECASE)
-    ]
+    # ``steps.<id>.outputs.outcome`` is a custom output, not a step result; the
+    # step result is exactly ``steps.<id>.outcome`` (so id ``outputs`` still gates).
+    return [t for t in found if not _is_custom_output(t)]
+
+
+def _is_custom_output(path: str) -> bool:
+    parts = path.lower().split(".")
+    return len(parts) >= 4 and parts[-2] == "outputs"
 
 
 def _dot_brackets(expr: str) -> str:
@@ -83,7 +85,9 @@ def _tokenize_if(expr: str) -> list[tuple[str, str]]:
         if m is None:
             raise ValueError(f"unrecognised term at {expr[pos:]!r} in {expr!r}")
         kind = m.lastgroup or ""
-        tokens.append((kind, m.group(kind)))
+        text = m.group(kind)
+        # Context and property names are case-insensitive: normalise once here.
+        tokens.append((kind, text.lower() if kind == "path" else text))
         pos = m.end()
     return tokens
 
@@ -243,9 +247,11 @@ def _assert_upload_step_ok(step: dict[str, Any], gates: list[str]) -> None:
     assert _calls_always(expr), name
     # ...and no scan outcome/conclusion/status term may gate it.
     assert not _outcome_gates(expr), name
-    # ...nor may a failed scan (success output 'false') suppress its reports.
-    live = dict.fromkeys(gates, "true") | {_SCAN_SUCCESS: "false"}
-    assert _if_can_run_given(expr, live), name
+    # ...nor may a failed scan ('false') or a crashed one that wrote no success
+    # output (missing/empty) suppress its reports.
+    for scan_success in ("false", ""):
+        live = dict.fromkeys(gates, "true") | {_SCAN_SUCCESS: scan_success}
+        assert _if_can_run_given(expr, live), (name, scan_success)
 
 
 @pytest.fixture(scope="module")
@@ -1656,6 +1662,43 @@ class TestSecurityIntegration:
         gated = {
             **step,
             "if": step["if"] + " && steps['security-scan']['outcome'] == 'success'",
+        }
+        with pytest.raises(AssertionError):
+            _assert_upload_step_ok(gated, _UPLOAD_GATES)
+
+    def test_outcome_gates_flags_step_with_id_outputs(self, security_scan_action):
+        """A step whose id is 'outputs' still has a status result (#611)"""
+        steps = security_scan_action["runs"]["steps"]
+        verify = next(s for s in steps if s.get("id") == "verify-reports-dir")
+        assert not _outcome_gates(verify["if"])
+        assert _outcome_gates("always() && steps.outputs.outcome == 'success'")
+        assert _outcome_gates("always() && steps.outputs.conclusion == 'x'")
+        assert _outcome_gates("always() && steps['outputs']['outcome'] == 'x'")
+        assert not _outcome_gates("always() && steps.build.outputs.outcome == 'x'")
+        assert not _outcome_gates("always() && steps.outputs.outputs.outcome == 'x'")
+
+    def test_upload_step_check_is_case_insensitive_on_paths(self, security_scan_action):
+        """GitHub resolves property names case-insensitively, so an upper-case
+        success output still gates the step (#611)"""
+        steps = security_scan_action["runs"]["steps"]
+        step = next(s for s in steps if s.get("name") == "Upload Security Reports")
+        gated = {
+            **step,
+            "if": step["if"] + " && steps.security-scan.outputs.SUCCESS == 'true'",
+        }
+        with pytest.raises(AssertionError):
+            _assert_upload_step_ok(gated, _UPLOAD_GATES)
+
+    def test_upload_step_check_rejects_nonempty_success_guard(
+        self, security_scan_action
+    ):
+        """A scanner crash before outputs are written leaves success empty; a
+        'success != ""' guard would then skip the upload (#611)"""
+        steps = security_scan_action["runs"]["steps"]
+        step = next(s for s in steps if s.get("name") == "Upload Security Reports")
+        gated = {
+            **step,
+            "if": step["if"] + " && steps.security-scan.outputs.success != ''",
         }
         with pytest.raises(AssertionError):
             _assert_upload_step_ok(gated, _UPLOAD_GATES)

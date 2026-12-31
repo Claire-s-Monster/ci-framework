@@ -9,6 +9,7 @@ Framework: pytest with pytest-workflow for GitHub Actions testing
 
 import ast
 import concurrent.futures
+import contextlib
 import errno
 import itertools
 import json
@@ -49,7 +50,32 @@ def _calls_always(expr: str) -> bool:
     return re.search(r"\balways\(\)", re.sub(r"'[^']*'", "''", expr)) is not None
 
 
+def _outcome_gates(expr: str) -> list[str]:
+    """Terms in ``expr`` that gate on another step's result (status functions,
+    ``.outcome`` / ``.conclusion`` paths), ignoring string literals."""
+    # Expressions are case-insensitive and ``a['b']`` is ``a.b``: normalise the
+    # bracket form to dots first, then blank the remaining string literals.
+    bare = re.sub(r"'[^']*'", "''", _dot_brackets(expr))
+    found = re.findall(
+        r"\b(?:success|failure|cancelled)\(\)|[\w-]+(?:\.[\w-]+)*\.(?:outcome|conclusion)\b",
+        bare,
+        flags=re.IGNORECASE,
+    )
+    # ``steps.x.outputs.outcome`` is a custom output, not a step result.
+    return [
+        t
+        for t in found
+        if not re.search(r"\.outputs\.(?:outcome|conclusion)$", t, re.IGNORECASE)
+    ]
+
+
+def _dot_brackets(expr: str) -> str:
+    """``a ['b']`` -> ``a.b`` (bracket property access, optional whitespace)."""
+    return re.sub(r"\s*\[\s*'([\w-]+)'\s*\]", r".\1", expr)
+
+
 def _tokenize_if(expr: str) -> list[tuple[str, str]]:
+    expr = _dot_brackets(expr)
     tokens: list[tuple[str, str]] = []
     pos = 0
     while expr[pos:].strip():
@@ -180,6 +206,46 @@ def _if_can_run_with(expr: str, gate_paths: list[str]) -> bool:
         if all(values[g].lower() == "true" for g in gate_paths)
         for always in (True, False)
     )
+
+
+_UPLOAD_GATES = [
+    "steps.clear-stale-sarif.outputs.reports_dir_ok",
+    "steps.verify-reports-dir.outputs.reports_safe",
+]
+_SCAN_SUCCESS = "steps.security-scan.outputs.success"
+
+
+def _if_can_run_given(expr: str, fixed: dict[str, str]) -> bool:
+    """True if some context makes ``expr`` true with each ``fixed`` path (when
+    referenced) held at its given value."""
+    paths = _if_paths(expr)
+    domains = {
+        p: [fixed[p]] if p in fixed else sorted(lits | {"true", "", _other_value(lits)})
+        for p, lits in paths.items()
+    }
+    names = sorted(domains)
+    return any(
+        _eval_if(expr, always, dict(zip(names, combo, strict=True)))
+        for combo in itertools.product(*(domains[n] for n in names))
+        for always in (True, False)
+    )
+
+
+def _assert_upload_step_ok(step: dict[str, Any], gates: list[str]) -> None:
+    """The safety gates are mandatory and the step stays live after a failure."""
+    name, expr = step["name"], step["if"]
+    # Whole expression, so an '||' branch cannot skip a gate.
+    for gate in gates:
+        assert not _if_can_run_without(expr, gate), (name, gate)
+    # ...and the step must still be able to run when all gates pass.
+    assert _if_can_run_with(expr, gates), name
+    # Liveness: must still run after an earlier step failed.
+    assert _calls_always(expr), name
+    # ...and no scan outcome/conclusion/status term may gate it.
+    assert not _outcome_gates(expr), name
+    # ...nor may a failed scan (success output 'false') suppress its reports.
+    live = dict.fromkeys(gates, "true") | {_SCAN_SUCCESS: "false"}
+    assert _if_can_run_given(expr, live), name
 
 
 @pytest.fixture(scope="module")
@@ -979,7 +1045,10 @@ class TestSecurityIntegration:
         worker.join(10)
         if worker.is_alive():
             if kind == "fifo":
-                os.close(os.open(planted, os.O_WRONLY | os.O_NONBLOCK))  # unblock
+                # O_RDWR never blocks and never raises ENXIO, whether the worker
+                # has opened the FIFO yet or not; it counts as a writer.
+                with contextlib.suppress(OSError):
+                    os.close(os.open(planted, os.O_RDWR | os.O_NONBLOCK))
                 worker.join(10)
             pytest.fail(f"merge blocked on a {kind} entry")
 
@@ -1048,7 +1117,9 @@ class TestSecurityIntegration:
             {"bandit": "bandit-rule", "semgrep": "semgrep-rule"},
         )
 
-        assert read(scanner, scanner.sarif_written["bandit"]) is None
+        assert (
+            read(scanner, scanner.sarif_written["bandit"]) is scanner._SARIF_UNREADABLE
+        )
         assert "::warning::bandit.sarif skipped, cannot be inspected" in (
             capsys.readouterr().out
         )
@@ -1059,13 +1130,24 @@ class TestSecurityIntegration:
         assert data["runs"][0]["results"][0]["ruleId"] == "semgrep-rule"
 
     @pytest.mark.parametrize(
-        "bad_json", ["5", "[]", '"text"', "null", '{"runs": 5}', '{"runs": {"a": 1}}']
+        ("bad_json", "reason"),
+        [
+            ("5", "top-level value is not an object"),
+            ("[]", "top-level value is not an object"),
+            ('"text"', "top-level value is not an object"),
+            ("null", "top-level value is not an object"),
+            ("{}", "no 'runs' key"),
+            ('{"version": "2.1.0"}', "no 'runs' key"),
+            ('{"runs": 5}', "'runs' is not a list"),
+            ('{"runs": {"a": 1}}', "'runs' is not a list"),
+        ],
     )
     def test_security_sarif_malformed_shape_skips_tool_not_scan(
-        self, security_scan_script, tmp_path, bad_json
+        self, security_scan_script, tmp_path, capsys, bad_json, reason
     ):
-        """Valid JSON of the wrong shape (non-object top level, non-list runs)
-        skips that tool; the other tool still merges (#606)"""
+        """Valid JSON of the wrong shape (non-object or null top level, missing
+        or non-list runs) skips that tool with a warning; the other tool's runs
+        are merged exactly (#606)"""
         method = _compile_method(security_scan_script, "generate_unified_sarif")
         scanner = _scanner(
             security_scan_script,
@@ -1074,10 +1156,31 @@ class TestSecurityIntegration:
         )
         scanner.sarif_written["bandit"].write_text(bad_json)
 
-        merged = Path(method(scanner)).read_text()
+        merged = json.loads(Path(method(scanner)).read_text())
 
-        assert "semgrep-rule" in merged
-        assert "bandit-rule" not in merged
+        assert (
+            merged["runs"] == json.loads(_sarif_json("semgrep", "semgrep-rule"))["runs"]
+        )
+        assert f"::warning::bandit SARIF skipped, {reason}" in capsys.readouterr().out
+
+    def test_security_sarif_unreadable_file_warns_once_and_is_skipped(
+        self, security_scan_script, tmp_path, capsys
+    ):
+        """A read failure is signalled by the distinct sentinel, not None, so a
+        JSON null is not mistaken for it and an unreadable file gets only the
+        reader's own warning (#606)"""
+        read = _compile_method(security_scan_script, "_read_private_sarif")
+        scanner = _scanner(security_scan_script, tmp_path, {"bandit": "bandit-rule"})
+        assert scanner._SARIF_UNREADABLE is not None
+        scanner.sarif_written["bandit"].write_text("null")
+        assert read(scanner, scanner.sarif_written["bandit"]) is None
+        scanner.sarif_written["bandit"].write_text("{not json")
+        capsys.readouterr()
+        method = _compile_method(security_scan_script, "generate_unified_sarif")
+        assert method(scanner) == ""
+        out = capsys.readouterr().out
+        assert out.count("::warning::bandit.sarif skipped, failed to parse") == 1
+        assert "top-level value" not in out
 
     def test_security_sarif_stale_unified_removed_when_upload_disabled(
         self, security_scan_script, tmp_path
@@ -1449,10 +1552,7 @@ class TestSecurityIntegration:
         step's reports_dir_ok output (parsed from the YAML)"""
         steps = security_scan_action["runs"]["steps"]
         cleanup_id = steps[0]["id"]
-        gates = [
-            f"steps.{cleanup_id}.outputs.reports_dir_ok",
-            "steps.verify-reports-dir.outputs.reports_safe",
-        ]
+        assert cleanup_id == "clear-stale-sarif"
         gated = {
             "Upload Security Reports",
             "Upload SARIF Results to GitHub Security",
@@ -1461,16 +1561,7 @@ class TestSecurityIntegration:
         found = set()
         for step in steps:
             if step.get("name") in gated:
-                # Whole expression, so an '||' branch cannot skip a gate.
-                for gate in gates:
-                    assert not _if_can_run_without(step["if"], gate), (
-                        step["name"],
-                        gate,
-                    )
-                # ...and the step must still be able to run when both gates pass.
-                assert _if_can_run_with(step["if"], gates), step["name"]
-                # Liveness: must still run after an earlier step failed.
-                assert _calls_always(step["if"]), step["name"]
+                _assert_upload_step_ok(step, _UPLOAD_GATES)
                 found.add(step["name"])
         assert found == gated
 
@@ -1493,12 +1584,81 @@ class TestSecurityIntegration:
         assert not _calls_always("a.b == 'always()'")
         assert not _calls_always("'always()' == a.b && c.d == 'true'")
         assert not _calls_always("a.b == 'true'")
+        # Outcome/status gating is detected, but not inside string literals.
+        for gated in (
+            "always() && steps.s.outcome == 'success'",
+            "always() && steps.s.conclusion != 'failure'",
+            "always() && success()",
+            "always() && !failure()",
+            "always() && cancelled()",
+        ):
+            assert _outcome_gates(gated), gated
+        assert not _outcome_gates("always() && a.b == 'outcome' && c.d == 'success()'")
+        # Expressions are case-insensitive and allow bracket property access.
+        for gated in (
+            "always() && SUCCESS()",
+            "always() && !Failure()",
+            "always() && steps.s.OUTCOME == 'success'",
+            "always() && steps.s.Conclusion != 'failure'",
+            "always() && steps['security-scan']['outcome'] == 'success'",
+            "always() && steps.x['conclusion'] != 'failure'",
+            "always() && steps.x[ 'OUTCOME' ] == 'success'",
+        ):
+            assert _outcome_gates(gated), gated
+        assert not _outcome_gates("always() && a['b'] == 'outcome'")
+        assert not _outcome_gates("always() && a.b == 'x[''outcome'']'")
         assert not _if_can_run_with(
             "steps.a.outputs.ok == 'true' && steps.a.outputs.ok != 'TRUE'", [gate]
         )
         assert not _if_can_run_with(
             "steps.a.outputs.ok == 'true' && x.y == 'a' && x.y == 'b'", [gate]
         )
+
+    def test_unreadable_sarif_check_is_not_duplicated(self, security_scan_script):
+        lines = [ln.strip() for ln in security_scan_script.splitlines()]
+        blocks = list(itertools.pairwise(lines))  # (if-line, body-line) candidates
+        for i, block in enumerate(blocks[:-2]):
+            assert not (
+                block[0].startswith("if sarif_data is") and block == blocks[i + 2]
+            ), block[0]
+
+    def test_outcome_gates_whitespace_and_custom_outputs(self, security_scan_action):
+        steps = security_scan_action["runs"]["steps"]
+        # The production verify step reads custom outputs only, never a result.
+        verify = next(s for s in steps if s.get("id") == "verify-reports-dir")
+        assert not _outcome_gates(verify["if"])
+        # Whitespace before a bracket does not hide an outcome gate.
+        assert _outcome_gates("always() && steps.build ['outcome'] == 'success'")
+        assert _outcome_gates("always() && steps.build [ 'conclusion' ] == 'x'")
+        # A custom step output named outcome/conclusion is not a step result.
+        assert not _outcome_gates("always() && steps.build.outputs['outcome'] == 'x'")
+        assert not _outcome_gates("always() && steps.build.outputs.conclusion == 'x'")
+        assert _outcome_gates("always() && steps.build.outcome == 'x'")
+
+    def test_upload_step_check_rejects_scan_success_gate(self, security_scan_action):
+        """An upload gated on the scan's success output must be rejected, since
+        it would suppress reports from a failed scan"""
+        steps = security_scan_action["runs"]["steps"]
+        step = next(s for s in steps if s.get("name") == "Upload Security Reports")
+        _assert_upload_step_ok(step, _UPLOAD_GATES)  # the real step passes
+        gated = {
+            **step,
+            "if": step["if"] + " && steps.security-scan.outputs.success == 'true'",
+        }
+        with pytest.raises(AssertionError):
+            _assert_upload_step_ok(gated, _UPLOAD_GATES)
+
+    def test_upload_step_check_handles_bracket_gate(self, security_scan_action):
+        """Bracket property access reaches the gate check as a clean failure,
+        not a tokenizer ValueError"""
+        steps = security_scan_action["runs"]["steps"]
+        step = next(s for s in steps if s.get("name") == "Upload Security Reports")
+        gated = {
+            **step,
+            "if": step["if"] + " && steps['security-scan']['outcome'] == 'success'",
+        }
+        with pytest.raises(AssertionError):
+            _assert_upload_step_ok(gated, _UPLOAD_GATES)
 
     @pytest.mark.parametrize("variant", ["reports", "sbom"])
     def test_verify_step_runs_with_trailing_newline_dirs(
@@ -2098,6 +2258,43 @@ class TestSecurityIntegration:
         with pytest.raises(OSError, match="too many open files"):
             scanner.run_all_scans()
         assert list(tmp_path.iterdir()) == []
+        assert scanner._sarif_dir is None
+        assert scanner._sarif_fd is None
+
+    def test_security_private_sarif_dir_rmtree_failure_warns(
+        self, security_scan_script, tmp_path, capsys
+    ):
+        """Under real fd exhaustion rmtree fails too: the leftover private dir is
+        reported with a warning, on both the open-failure and the normal cleanup
+        path, and the original error still propagates (#606)"""
+
+        def failing_rmtree(path: Any) -> None:
+            raise OSError(errno.EMFILE, "rmtree failed")
+
+        fake_shutil = SimpleNamespace(rmtree=failing_rmtree)
+        open_error = OSError(errno.EMFILE, "open failed")
+        proxy = _OsProxy(open_error=open_error)
+        scanner = _real_scanner(
+            security_scan_script,
+            tmp_path,
+            namespace_extra={"os": proxy, "shutil": fake_shutil},
+        )
+        with pytest.raises(OSError, match="open failed") as excinfo:
+            scanner._open_sarif_dir()
+        assert excinfo.value is open_error
+        out = capsys.readouterr().out
+        assert "::warning::could not remove private SARIF directory" in out
+        assert scanner._sarif_dir is None
+        assert len(list(tmp_path.iterdir())) == 1  # the dir rmtree failed to remove
+
+        scanner = _real_scanner(
+            security_scan_script, tmp_path, namespace_extra={"shutil": fake_shutil}
+        )
+        scanner._open_sarif_dir()
+        scanner._close_sarif_dir()
+        assert "::warning::could not remove private SARIF directory" in (
+            capsys.readouterr().out
+        )
         assert scanner._sarif_dir is None
         assert scanner._sarif_fd is None
 

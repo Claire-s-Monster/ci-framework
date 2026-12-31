@@ -18,6 +18,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import threading
@@ -1365,12 +1366,13 @@ class TestSecurityIntegration:
         run = first["run"]
         for name in ("security-unified.sarif", *LEGACY_SARIF):
             assert name in run
-        assert "-name '.sarif-*' -type d" in run
-        assert "-mindepth 1 -maxdepth 1" in run
         assert 'mkdir -p -- "$REPORTS_DIR"' in run
-        assert 'rm -f -- "$REPORTS_DIR/$stale_sarif"' in run
-        assert '-f "$REPORTS_DIR/$stale_sarif"' in run
-        assert '-L "$REPORTS_DIR/$stale_sarif"' in run
+        assert _HEREDOC_OPEN in run
+        assert "O_NOFOLLOW" in run
+        assert "shutil.rmtree(name, dir_fd=fd)" in run
+        assert not re.search(r"\bfind\b|\brm\b", run.split(_HEREDOC_OPEN)[0]), (
+            "removal must live in the Python step, not in find/rm"
+        )
         assert first["env"] == {
             "REPORTS_DIR": "${{ inputs.reports-dir }}",
             "LC_ALL": "C",
@@ -1419,7 +1421,7 @@ class TestSecurityIntegration:
         self, security_scan_action, tmp_path
     ):
         """Leftover .sarif-* directories directly under the reports dir go; a
-        .sarif-* symlink is not followed, so its target survives; deeper and
+        .sarif-* symlink is unlinked, not followed, so its target survives; deeper and
         differently named directories stay (#606)"""
         run = security_scan_action["runs"]["steps"][0]["run"]
         reports = tmp_path / "security-reports"
@@ -1441,10 +1443,8 @@ class TestSecurityIntegration:
 
         assert not leftover.exists()
         assert (target / "precious").read_text() == "keep"
-        # The planted link itself is left in place, still pointing at its target.
-        link = reports / ".sarif-link"
-        assert link.is_symlink()
-        assert link.resolve() == target.resolve()
+        # The planted link is unlinked; its target is never followed.
+        assert not (reports / ".sarif-link").is_symlink()
         assert deep.is_dir()
         assert other.is_dir()
 
@@ -1528,7 +1528,166 @@ class TestSecurityIntegration:
     ):
         run = security_scan_action["runs"]["steps"][0]["run"]
         assert "mkdir -p --" in run
-        assert "rm -f --" in run
+        assert "rm -f" not in run
+
+    @staticmethod
+    def _cleanup_python(security_scan_action: dict[str, Any]) -> str:
+        lines = security_scan_action["runs"]["steps"][0]["run"].splitlines()
+        start = next(i for i, ln in enumerate(lines) if _HEREDOC_OPEN in ln)
+        end = next(i for i in range(start + 1, len(lines)) if lines[i].strip() == "EOF")
+        script = "\n".join(lines[start + 1 : end])
+        assert "os.scandir" in script
+        return script
+
+    def _run_cleanup_python(
+        self,
+        security_scan_action: dict[str, Any],
+        cwd: Path,
+        reports_dir: str,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run only the embedded Python removal (no bash path vetting)."""
+        return subprocess.run(  # noqa: S603 - repo-owned script under test
+            [sys.executable, "-c", self._cleanup_python(security_scan_action)],
+            cwd=cwd,
+            env={"PATH": os.environ["PATH"], "REPORTS_DIR": reports_dir},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_cleanup_python_removes_private_dir(self, security_scan_action, tmp_path):
+        reports = tmp_path / "reports"
+        private = reports / ".sarif-x"
+        (private / "sub").mkdir(parents=True)
+        (private / "a.sarif").write_text("stale")
+        (private / "sub" / "b").write_text("stale")
+        result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not private.exists()
+        assert reports.is_dir()
+
+    def test_cleanup_python_unlinks_symlink_without_following(
+        self, security_scan_action, tmp_path
+    ):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "precious").write_text("keep")
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        (reports / ".sarif-link").symlink_to(outside, target_is_directory=True)
+        result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not (reports / ".sarif-link").is_symlink()
+        assert (outside / "precious").read_text() == "keep"
+
+    def test_cleanup_python_removes_regular_file_named_like_private_dir(
+        self, security_scan_action, tmp_path
+    ):
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        (reports / ".sarif-file").write_text("stale")
+        result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not (reports / ".sarif-file").exists()
+
+    def test_cleanup_python_does_not_follow_symlink_inside_private_dir(
+        self, security_scan_action, tmp_path
+    ):
+        outside = tmp_path / "outside.txt"
+        outside.write_text("keep")
+        reports = tmp_path / "reports"
+        private = reports / ".sarif-x"
+        private.mkdir(parents=True)
+        (private / "link").symlink_to(outside)
+        result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not private.exists()
+        assert outside.read_text() == "keep"
+
+    def test_cleanup_python_leaves_non_matching_entries(
+        self, security_scan_action, tmp_path
+    ):
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        (reports / "grype.sarif").write_text("other")
+        (reports / "sarif-visible").mkdir()
+        (reports / "x.sarif-y").write_text("other")
+        (reports / "sub" / ".sarif-deep").mkdir(parents=True)
+        (reports / "security-unified.sarif").mkdir()
+        result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (reports / "grype.sarif").read_text() == "other"
+        assert (reports / "sarif-visible").is_dir()
+        assert (reports / "x.sarif-y").read_text() == "other"
+        assert (reports / "sub" / ".sarif-deep").is_dir()
+        assert (reports / "security-unified.sarif").is_dir()
+
+    def test_cleanup_python_symlinked_reports_dir_deletes_nothing(
+        self, security_scan_action, tmp_path
+    ):
+        real = tmp_path / "real"
+        (real / ".sarif-x").mkdir(parents=True)
+        (real / "bandit.sarif").write_text("keep")
+        (tmp_path / "reports").symlink_to(real, target_is_directory=True)
+        result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert "::warning::" in result.stdout
+        assert (real / ".sarif-x").is_dir()
+        assert (real / "bandit.sarif").read_text() == "keep"
+
+    def test_cleanup_python_reports_dir_not_a_directory_deletes_nothing(
+        self, security_scan_action, tmp_path
+    ):
+        (tmp_path / "reports").write_text("a file")
+        result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert "::warning::" in result.stdout
+        assert (tmp_path / "reports").read_text() == "a file"
+
+    def test_cleanup_python_missing_reports_dir_is_a_noop(
+        self, security_scan_action, tmp_path
+    ):
+        result = self._run_cleanup_python(security_scan_action, tmp_path, "missing")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not (tmp_path / "missing").exists()
+
+    def test_cleanup_python_removes_old_stale_files(
+        self, security_scan_action, tmp_path
+    ):
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        keep = tmp_path / "keep.sarif"
+        keep.write_text("target")
+        for name in ("security-unified", "bandit", "semgrep"):
+            (reports / f"{name}.sarif").write_text("stale")
+        (reports / "trivy.sarif").symlink_to(keep)
+        result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert list(reports.iterdir()) == []
+        assert keep.read_text() == "target"
+
+    def test_cleanup_python_warns_and_fails_when_rmtree_is_unsafe(
+        self, security_scan_action, tmp_path
+    ):
+        """Without symlink-safe rmtree the dir is skipped with a warning."""
+        reports = tmp_path / "reports"
+        (reports / ".sarif-x").mkdir(parents=True)
+        script = "import shutil\nshutil.rmtree.avoids_symlink_attacks = False\n"
+        script += self._cleanup_python(security_scan_action)
+        result = subprocess.run(  # noqa: S603 - repo-owned script under test
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            env={"PATH": os.environ["PATH"], "REPORTS_DIR": "reports"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert "::warning::" in result.stdout
+        assert result.returncode != 0
+        assert (reports / ".sarif-x").is_dir()
+
+    def test_cleanup_step_has_no_find_or_rm(self, security_scan_action):
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        assert not re.search(r"\bfind\b|\brm\b", run.split(_HEREDOC_OPEN)[0])
+        assert "rm -rf" not in run
 
     @staticmethod
     def _run_cleanup_raw(

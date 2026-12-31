@@ -234,14 +234,104 @@ runs:
 
         # bandit/semgrep/trivy.sarif are legacy names from older runs; current
         # runs write per-tool SARIF into a private .sarif-* directory instead.
-        for stale_sarif in security-unified.sarif bandit.sarif semgrep.sarif trivy.sarif; do
-          if [[ -f "$REPORTS_DIR/$stale_sarif" || -L "$REPORTS_DIR/$stale_sarif" ]]; then
-            rm -f -- "$REPORTS_DIR/$stale_sarif"
-          fi
-        done
-        # -type d does not match a symlink, and rm -rf never follows one, so a
-        # planted link named .sarif-* is left alone and its target is untouched.
-        find "$REPORTS_DIR" -mindepth 1 -maxdepth 1 -name '.sarif-*' -type d -exec rm -rf -- {} +
+        #
+        # The removal never follows a symlink: the reports dir is opened with
+        # O_NOFOLLOW and every entry is removed relative to that fd, so a link
+        # (named .sarif-* or at a fixed name) is unlinked and its target kept.
+        # REPORTS_DIR reaches Python through the environment (exported above).
+        export REPORTS_DIR
+        python3 << 'EOF'
+        import errno
+        import fnmatch
+        import os
+        import shutil
+        import stat
+        import sys
+
+        REPORTS_DIR = os.environ.get("REPORTS_DIR") or "security-reports"
+        STALE_FILES = (
+            "security-unified.sarif",
+            "bandit.sarif",
+            "semgrep.sarif",
+            "trivy.sarif",
+        )
+        failures = 0
+
+
+        def warn(message: str) -> None:
+            global failures
+            failures += 1
+            print(f"::warning::{message}")
+
+
+        def remove_file(fd: int, name: str) -> None:
+            """Unlink a regular file or symlink; leave a directory alone."""
+            try:
+                mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                warn(f"could not inspect stale report {name!r}: {exc}")
+                return
+            if stat.S_ISDIR(mode):
+                return
+            try:
+                os.unlink(name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                warn(f"could not remove stale report {name!r}: {exc}")
+
+
+        def remove_private_dir(fd: int, name: str) -> None:
+            if not shutil.rmtree.avoids_symlink_attacks:
+                warn(f"rmtree is not symlink-safe here, skipped {name!r}")
+                return
+            try:
+                shutil.rmtree(name, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                warn(f"could not remove stale directory {name!r}: {exc}")
+
+
+        def main() -> int:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            try:
+                fd = os.open(REPORTS_DIR, flags)
+            except FileNotFoundError:
+                return 0
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    warn(f"reports dir {REPORTS_DIR!r} is a symlink or not a directory, nothing removed")
+                else:
+                    warn(f"could not open reports dir {REPORTS_DIR!r}: {exc}")
+                return 1
+            try:
+                with os.scandir(fd) as entries:
+                    found = [
+                        (e.name, e.is_dir(follow_symlinks=False), e.is_symlink())
+                        for e in entries
+                    ]
+                for name, is_dir, is_link in found:
+                    if name in STALE_FILES:
+                        remove_file(fd, name)
+                    elif fnmatch.fnmatchcase(name, ".sarif-*"):
+                        if is_dir and not is_link:
+                            remove_private_dir(fd, name)
+                        else:
+                            remove_file(fd, name)
+            except OSError as exc:
+                warn(f"could not scan reports dir {REPORTS_DIR!r}: {exc}")
+            finally:
+                os.close(fd)
+            # Stale SARIF left behind could be uploaded as current results, so a
+            # failed removal fails the step, as the earlier rm calls did.
+            return 1 if failures else 0
+
+
+        sys.exit(main())
+        EOF
 
         # Steps that read reports-dir under always() are gated on this output.
         echo "reports_dir_ok=true" >> "$GITHUB_OUTPUT"

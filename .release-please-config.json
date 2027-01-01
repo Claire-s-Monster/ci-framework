@@ -36,10 +36,6 @@
       "type": "generic"
     },
     {
-      "path": "templates/github/workflows/pr-author-guard-template.yml",
-      "type": "generic"
-    },
-    {
       "path": "templates/github/workflows/pixi-lock-refresh-template.yml",
       "type": "generic"
     },

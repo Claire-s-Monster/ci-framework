@@ -14,10 +14,16 @@ name: PR Author Guard (Reusable)
 # Constraints (asserted by test_pr_author_guard.py), because pull_request_target
 # runs with a privileged context while the PR is attacker-controlled:
 #   - no actions/checkout and no `uses:` step: no PR code is fetched or run;
-#   - `permissions: {}`: the job needs no token;
+#   - top-level `permissions: {}`; the job grants only `pull-requests: write`
+#     and `issues: write`, to label and comment on a blocked PR;
 #   - no secrets, no `secrets: inherit`;
-#   - event values reach the script only through `env:`, never `${{ }}` in run.
+#   - event values reach the scripts only through `env:`, never `${{ }}` in run.
 # The job has no job-level `if:`: a skipped job satisfies a required check.
+#
+# On a block the flag step adds the `outsider-pr` label and one comment (marker
+# `<!-- pr-author-guard -->`). A required check is matched by name only, so a
+# workflow added by the PR can report a green "PR Author Guard"; the label and
+# comment from this base-branch workflow are the trustworthy signal.
 
 on:
   workflow_call:
@@ -51,11 +57,15 @@ permissions: {}
 jobs:
   pr-author-guard:
     name: "PR Author Guard"
-    permissions: {}
+    # Label and comment on a blocked PR only. The caller must grant the same two.
+    permissions:
+      pull-requests: write
+      issues: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: "Check PR author"
+        id: decide
         env:
           ENABLED: ${{ inputs.enable-outsider-pr-guard }}
           EVENT: ${{ github.event_name }}
@@ -99,3 +109,54 @@ jobs:
           echo "::error title=PR Author Guard::PR from outside contributor '$AUTHOR' (author_association: ${ASSOC:-unknown}, head repo: ${HEAD_REPO:-unknown}) is not trusted. A maintainer can add the login to the 'trusted-pr-authors' input of the caller, or set 'enable-outsider-pr-guard: false' to opt out."
           note "BLOCKED fork PR by $AUTHOR (author_association ${ASSOC:-unknown}, head ${HEAD_REPO:-unknown})"
           exit 1
+
+      # Visible flag a spoofed check cannot remove: a same-named check added by
+      # a PR workflow can report green, but not erase this label and comment,
+      # which come from this base-branch workflow. Runs only after a block; the
+      # job is already failed by the decision step, so nothing here may fail it.
+      - name: "Flag blocked PR"
+        if: failure() && steps.decide.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -uo pipefail
+          warn() { echo "::warning title=PR Author Guard::$1"; }
+          if [[ -z "$PR_NUMBER" ]]; then exit 0; fi
+
+          if ! gh api --method POST "repos/$REPO/issues/$PR_NUMBER/labels" -f "labels[]=outsider-pr" > /dev/null; then
+            warn "could not add the outsider-pr label to PR #$PR_NUMBER"
+          fi
+
+          # One comment per PR: a synchronize re-run finds the marker and stops.
+          if ! found=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.body | contains("<!-- pr-author-guard -->")) | .id'); then
+            warn "could not list comments on PR #$PR_NUMBER; not posting a comment"
+            exit 0
+          fi
+          if [[ -n "$found" ]]; then exit 0; fi
+
+          body="<!-- pr-author-guard -->"$'\n'
+          body+="**PR Author Guard: untrusted outside author.**"$'\n\n'
+          body+="This PR comes from \`$AUTHOR\`, who is not a trusted author for this repository."$'\n\n'
+          body+="**Do not rely on a green \"PR Author Guard\" check on this PR.** A check name can be reported by a workflow that the PR itself adds. This label and comment come from the base-branch workflow and cannot be removed by the PR."$'\n\n'
+          body+="A maintainer who trusts this author can add the login to the \`trusted-pr-authors\` input of the pr-author-guard caller workflow. The label is removed on the next run that passes."
+          if ! gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -f "body=$body" > /dev/null; then
+            warn "could not comment on PR #$PR_NUMBER"
+          fi
+
+      - name: "Clear outsider flag"
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          warn() { echo "::warning title=PR Author Guard::$1"; }
+          if [[ -z "$PR_NUMBER" ]]; then exit 0; fi
+          if ! out=$(gh api --method DELETE "repos/$REPO/issues/$PR_NUMBER/labels/outsider-pr" 2>&1); then
+            # 404 means the label was not on the PR: nothing to clear.
+            if [[ "$out" != *"404"* ]]; then warn "could not remove the outsider-pr label from PR #$PR_NUMBER: $out"; fi
+          fi

@@ -363,22 +363,35 @@ jobs:
 The in-CI guard runs on `pull_request` and needs no secrets. It only **saves
 minutes**: under `pull_request` GitHub runs the caller workflow from the PR's
 merge ref, so a fork PR can edit the caller's `ci.yml` to turn the guard off and
-still get CI Success green.
+still get the `ci / ✅ CI Summary` check green.
 
 #### Enforcement: the `pull_request_target` guard
 
 What actually enforces the guard is `reusable-pr-author-guard.yml`, called from
-a workflow on `pull_request_target`. GitHub reads that workflow from the **base
-branch**, so a PR cannot change or delete it. It has no checkout, no secrets,
-`permissions: {}`, and receives event values only through `env:`, so no PR code
-runs. It uses the same inputs and the same decision script as the in-CI guard
-(a test asserts the two scripts are byte-identical).
+a workflow on `pull_request_target`. GitHub reads that workflow from the
+repository's **default branch**, so a PR cannot change or delete it. It has no
+checkout, no secrets, top-level `permissions: {}`, and receives event values
+only through `env:`, so no PR code runs. Its one job grants only
+`pull-requests: write` and `issues: write` (to label and comment on a blocked
+PR); the caller template grants the same two, because a called workflow cannot
+exceed the caller's grant. It uses the same inputs and the same decision script
+as the in-CI guard (a test asserts the two scripts are byte-identical).
 
 Copy `templates/github/workflows/pr-author-guard-template.yml` to
 `.github/workflows/pr-author-guard.yml` in your repository. Pass the same
 `trusted-author-associations` / `trusted-pr-authors` values as to `reusable-ci`.
 On public repositories GitHub blocks `pull_request_target` unless an Actions
 event policy allows it for that file (see `docs/oracle-guard.md`).
+
+**The file must exist on the default branch (`main`).** GitHub reads a
+`pull_request_target` workflow from the default branch for every PR, so the
+template has no effect for PRs into `main` or `development` until it has been
+merged to `main`. A copy that exists only on `development` is never run.
+
+**Pin the `uses:` line by full commit SHA.** The template carries a placeholder
+SHA with a `# v5.8.0` comment. Replace it with the commit SHA of the 5.8.0
+release (the first release containing `reusable-pr-author-guard.yml`; earlier
+tags do not contain it). release-please does not touch this file.
 
 To actually block merges, require BOTH checks on `main` AND `development`
 (branch protection or a ruleset):
@@ -387,12 +400,38 @@ To actually block merges, require BOTH checks on `main` AND `development`
   workflow is `<caller job> / <called job name>`; the template's caller job id
   is `pr-author-guard` and the called job is named `PR Author Guard`. If you
   rename the caller job, the required check name changes with it.
-- **`CI Success`**, the caller's summary check. A failed in-CI guard makes it
-  red; without the requirement the PR is only marked red.
+- **`ci / ✅ CI Summary`**: the summary check of `reusable-ci`, for a caller
+  job id `ci` as in the example above (the caller job id, then the called job
+  name `✅ CI Summary`). No template defines a separate "CI Success" job. A
+  failed in-CI guard makes it red; without the requirement the PR is only
+  marked red. If your caller job has another id, the prefix changes with it.
 
 The caller's `ci.yml` must trigger `pull_request` on `development` as well as
 `main`, and the guard template lists the same branches. A required check that
-never reports blocks every PR on that branch.
+never reports blocks every PR on that branch. The CI templates list
+`types: [opened, synchronize, reopened, edited]`: the default types omit
+`edited`, so retargeting a PR to another base would not re-run CI.
+
+#### Check-name spoofing
+
+Branch protection matches a required check by name only. A PR can add its own
+workflow with a job named `PR Author Guard` that always passes, next to the
+real guard's failing run, and the required check then reads as passing. Pinning
+the check to the GitHub Actions app does not help, since both runs come from it.
+
+So do not treat the check alone as the signal. When the real guard blocks a PR,
+the base-branch `pull_request_target` workflow adds the `outsider-pr` label and
+posts one comment (marked `<!-- pr-author-guard -->`, not re-posted on new
+pushes) naming the author and warning not to trust a green `PR Author Guard`
+check on that PR. A PR-added workflow cannot remove them. The label is removed
+on the next run that passes, for example after a maintainer adds the login to
+`trusted-pr-authors`.
+
+Mitigate the rest the way `docs/oracle-guard.md` does: put `/.github/workflows/`
+under CODEOWNERS and enable "Require review from Code Owners", so a PR that adds
+a workflow needs a code owner's approval. See
+[oracle-guard.md](oracle-guard.md) ("Enforcement: caller stub (public
+repositories)").
 
 ---
 

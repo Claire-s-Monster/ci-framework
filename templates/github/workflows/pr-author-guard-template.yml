@@ -2,13 +2,23 @@
 # Save as .github/workflows/pr-author-guard.yml in your repository.
 #
 # This is the file that actually enforces the outsider-PR guard. GitHub takes a
-# pull_request_target workflow from the BASE branch, so a fork PR cannot edit or
-# delete it. (The in-CI guard inside reusable-ci only saves minutes: under
-# pull_request a fork PR can rewrite your ci.yml and turn it off.)
+# pull_request_target workflow from the repository's DEFAULT branch (main), so a
+# fork PR cannot edit or delete it. (The in-CI guard inside reusable-ci only
+# saves minutes: under pull_request a fork PR can rewrite your ci.yml and turn
+# it off.)
+#
+# THIS FILE MUST EXIST ON THE DEFAULT BRANCH (main) TO TAKE EFFECT, for PRs into
+# main AND into development. Merging it only into development does nothing.
 #
 # Then require BOTH checks on main and development (branch protection/ruleset):
 #   - "pr-author-guard / PR Author Guard"  (this caller job id / the called job name)
-#   - "CI Success"
+#   - "ci / ✅ CI Summary"  (your reusable-ci caller job id, then the summary job;
+#                            adjust the prefix if your ci caller job is not `ci`)
+#
+# Check names can be spoofed by a workflow that a PR adds. On a blocked PR this
+# guard labels it `outsider-pr` and posts a comment from this base-branch
+# workflow: trust that, not a green check. Put /.github/workflows/ under
+# CODEOWNERS (docs/oracle-guard.md, "Enforcement: caller stub").
 #
 # Public repos: since 2026-12-02 GitHub blocks pull_request_target unless the repo
 # has an Actions event policy allowing it (scope it to this file path only). See
@@ -16,8 +26,12 @@
 #
 # Never add a checkout, secrets or `secrets: inherit` to this file: a
 # pull_request_target run is privileged while the PR is attacker-controlled.
-# Until the first release containing reusable-pr-author-guard.yml, replace the
-# ref below with a full commit SHA from ci-framework's development branch.
+# The two job permissions below exist only so the guard can label and comment.
+#
+# Pin by full commit SHA. Replace the placeholder with the SHA of the 5.8.0
+# release commit (the first release containing reusable-pr-author-guard.yml).
+# This file carries no release-please marker: the updater only bumps @vX.Y.Z
+# refs, and it cannot resolve a SHA.
 
 name: PR Author Guard
 
@@ -26,13 +40,16 @@ on:
     types: [opened, reopened, synchronize, edited, ready_for_review]
     branches: [main, development]
 
-# Top level grants nothing (OpenSSF Token-Permissions); the guard needs no token.
+# Top level grants nothing (OpenSSF Token-Permissions).
 permissions: {}
 
 jobs:
   pr-author-guard:
-    permissions: {}
-    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-pr-author-guard.yml@v5.7.0  # x-release-please-version
+    # A called workflow cannot exceed the caller's grant: label + comment only.
+    permissions:
+      pull-requests: write
+      issues: write
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-pr-author-guard.yml@0000000000000000000000000000000000000000  # v5.8.0
     # with:
     #   trusted-pr-authors: 'some-contractor,another-login'
     #   trusted-author-associations: 'OWNER,MEMBER,COLLABORATOR'

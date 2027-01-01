@@ -180,6 +180,40 @@ def test_enforcing_inputs_match_reusable_ci():
     assert "secrets" not in on["workflow_call"]
 
 
+JOB_PERMISSIONS = {"pull-requests": "write", "issues": "write"}
+DECIDE = "Check PR author"
+FLAG = "Flag blocked PR"
+CLEAR = "Clear outsider flag"
+# The only step conditions allowed; the decision step must have none.
+EXPECTED_IF = {
+    DECIDE: None,
+    FLAG: "failure() && steps.decide.outcome == 'failure'",
+    CLEAR: "success()",
+}
+MARKER = "<!-- pr-author-guard -->"
+
+
+def _norm_if(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    match = re.fullmatch(r"\$\{\{(.*)\}\}", text, re.DOTALL)
+    return (match.group(1) if match else text).strip()
+
+
+def test_if_normalizer_self_test():
+    assert _norm_if(None) is None
+    assert _norm_if("${{ always() }}") == "always()"
+    assert _norm_if("  success()  ") == "success()"
+    assert _norm_if(False) == "False"
+    assert _norm_if("false") == "false"
+
+
+def _step_by_name(name: str) -> dict:
+    steps = _workflow(ENFORCING)["jobs"][GUARD]["steps"]
+    return next(s for s in steps if s["name"] == name)
+
+
 def test_enforcing_workflow_hard_constraints():
     text = _strip_comments(ENFORCING.read_text())
     wf = _workflow(ENFORCING)
@@ -187,17 +221,50 @@ def test_enforcing_workflow_hard_constraints():
     assert list(wf["jobs"]) == [GUARD]
     job = wf["jobs"][GUARD]
     assert job["name"] == "PR Author Guard"
-    assert job["permissions"] == {}
+    assert job["permissions"] == JOB_PERMISSIONS
     assert "if" not in job
+    assert "continue-on-error" not in job
     assert "needs" not in job
-    assert job["steps"]
+    assert [s["name"] for s in job["steps"]] == [DECIDE, FLAG, CLEAR]
     for step in job["steps"]:
         assert "uses" not in step, "no checkout or other action allowed"
         assert "${{" not in step.get("run", ""), "event values only via env"
+        assert "continue-on-error" not in step
+        assert _norm_if(step.get("if")) == EXPECTED_IF[step["name"]]
     assert "checkout" not in text
     assert "secrets" not in text
     assert "inherit" not in text
     assert "github.head_ref" not in text
+
+
+def test_decision_step_is_the_only_failing_step():
+    # The job must fail on a block because the decision step fails, not because
+    # a later step does; the flag step only runs after that failure.
+    assert _step_by_name(DECIDE)["id"] == "decide"
+    assert _step_by_name(FLAG)["if"] == EXPECTED_IF[FLAG]
+    assert "exit 1" in _step_by_name(DECIDE)["run"]
+    for name in (FLAG, CLEAR):
+        assert "exit 1" not in _step_by_name(name)["run"]
+
+
+def test_flag_and_clear_steps_run_only_on_their_outcome():
+    assert "failure()" in _step_by_name(FLAG)["if"]
+    assert "steps.decide.outcome == 'failure'" in _step_by_name(FLAG)["if"]
+    assert _step_by_name(CLEAR)["if"] == "success()"
+
+
+@pytest.mark.parametrize("name", [FLAG, CLEAR])
+def test_flag_steps_bind_event_values_through_env(name):
+    step = _step_by_name(name)
+    env = step["env"]
+    assert env["GH_TOKEN"] == "${{ github.token }}"
+    assert env["PR_NUMBER"] == "${{ github.event.pull_request.number }}"
+    assert env["REPO"] == "${{ github.repository }}"
+    assert not any(v.startswith("${{ secrets") for v in env.values()), (
+        "no secrets in env"
+    )
+    if name == FLAG:
+        assert env["AUTHOR"] == "${{ github.event.pull_request.user.login }}"
 
 
 def test_caller_template_constraints():
@@ -215,13 +282,35 @@ def test_caller_template_constraints():
     assert wf["permissions"] == {}
     assert list(wf["jobs"]) == [GUARD]
     job = wf["jobs"][GUARD]
-    assert job["permissions"] == {}
-    assert job["uses"].startswith(
-        "Claire-s-Monster/ci-framework/.github/workflows/reusable-pr-author-guard.yml@"
-    )
+    assert job["permissions"] == JOB_PERMISSIONS
+    assert "if" not in job
+    assert "continue-on-error" not in job
+    assert "needs" not in job
     assert "steps" not in job
     assert "secrets" not in job
     assert "secrets" not in _strip_comments(TEMPLATE.read_text())
+
+
+def test_caller_template_pins_a_full_sha_with_version_comment():
+    line = next(
+        ln for ln in TEMPLATE.read_text().splitlines() if ln.strip().startswith("uses:")
+    )
+    assert re.fullmatch(
+        r"\s*uses: Claire-s-Monster/ci-framework/\.github/workflows/"
+        r"reusable-pr-author-guard\.yml@[0-9a-f]{40}"
+        r"  # v\d+\.\d+\.\d+",
+        line,
+    ), line
+    assert "@v5.7.0" not in TEMPLATE.read_text()
+    # A marked SHA line would break the release-please marker walk.
+    assert "x-release-please-version" not in _strip_comments(TEMPLATE.read_text())
+    assert "x-release-please-version" not in line
+
+
+def test_caller_template_states_default_branch_requirement():
+    text = TEMPLATE.read_text()
+    assert "DEFAULT BRANCH" in text
+    assert "ci / ✅ CI Summary" in text
 
 
 def test_branch_filters_are_consistent_across_ci_templates():
@@ -238,6 +327,13 @@ def test_branch_filters_are_consistent_across_ci_templates():
         on = wf["on"] if "on" in wf else wf[True]
         assert on["push"]["branches"] == ["main", "development"], path
         assert on["pull_request"]["branches"] == ["main", "development"], path
+        # The default types omit `edited`, so a retarget would not re-run CI.
+        assert on["pull_request"]["types"] == [
+            "opened",
+            "synchronize",
+            "reopened",
+            "edited",
+        ], path
 
 
 def test_graph_walk_self_test_detects_gaps():
@@ -422,3 +518,125 @@ def test_block_message_names_author_association_and_remedy(tmp_path, script_path
 def test_matrix_covers_both_outcomes():
     codes = {c for _, _, c in CASES}
     assert codes == {0, 1}
+
+
+# --- flag / clear steps against a stubbed `gh` on PATH -----------------------
+
+GH_STUB = """#!/usr/bin/env bash
+args="$*"
+printf '%s\\n' "${args//$'\\n'/ }" >> "$GH_LOG"
+for a in "$@"; do
+  if [[ "$a" == body=* ]]; then printf '%s' "${a#body=}" > "$GH_LOG.body"; fi
+done
+if [[ -n "${GH_FAIL:-}" ]]; then echo "${GH_FAIL}" >&2; exit 1; fi
+case "$args" in
+  *"--method POST"*) ;;
+  *"--method DELETE"*) ;;
+  *) printf '%s' "${GH_COMMENT_IDS:-}" ;;
+esac
+"""
+
+
+def _run_gh_step(
+    tmp_path: Path, step_name: str, **overrides: str
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(GH_STUB)
+    gh.chmod(0o755)
+    log = tmp_path / "gh.log"
+    log.touch()
+    env = {
+        "GH_TOKEN": "stub-value",  # pragma: allowlist secret
+        "PR_NUMBER": "7",
+        "REPO": BASE,
+        "AUTHOR": "stranger",
+        "GH_LOG": str(log),
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+    }
+    env.update(overrides)
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-c", _step_by_name(step_name)["run"]],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc, log.read_text().splitlines()
+
+
+def test_block_without_existing_comment_labels_and_comments(tmp_path):
+    proc, calls = _run_gh_step(tmp_path, FLAG)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    labels = [c for c in calls if "issues/7/labels" in c]
+    assert len(labels) == 1
+    assert "--method POST" in labels[0]
+    assert "labels[]=outsider-pr" in labels[0]
+    comments = [c for c in calls if "issues/7/comments" in c and "--method POST" in c]
+    assert len(comments) == 1
+    body = (tmp_path / "gh.log.body").read_text()
+    assert body.startswith(MARKER)
+    assert "stranger" in body
+    assert "trusted-pr-authors" in body
+    assert "PR Author Guard" in body
+    assert "::warning" not in proc.stdout
+
+
+def test_block_with_existing_comment_does_not_post_again(tmp_path):
+    proc, calls = _run_gh_step(tmp_path, FLAG, GH_COMMENT_IDS="123\n")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert any("issues/7/labels" in c for c in calls)
+    assert any("issues/7/comments" in c for c in calls), "lookup must happen"
+    assert not any("issues/7/comments" in c and "--method POST" in c for c in calls)
+    assert not (tmp_path / "gh.log.body").exists()
+
+
+def test_dedupe_lookup_searches_for_the_marker():
+    run = _step_by_name(FLAG)["run"]
+    assert f'contains("{MARKER}")' in run
+    assert "--paginate" in run
+
+
+def test_pass_removes_label(tmp_path):
+    proc, calls = _run_gh_step(tmp_path, CLEAR)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert len(calls) == 1
+    assert "--method DELETE" in calls[0]
+    assert "repos/acme/app/issues/7/labels/outsider-pr" in calls[0]
+    assert "::warning" not in proc.stdout
+
+
+def test_pass_ignores_missing_label(tmp_path):
+    proc, _ = _run_gh_step(tmp_path, CLEAR, GH_FAIL="gh: Not Found (HTTP 404)")
+    assert proc.returncode == 0
+    assert "::warning" not in proc.stdout
+
+
+def test_pass_warns_on_other_label_removal_failure(tmp_path):
+    proc, _ = _run_gh_step(tmp_path, CLEAR, GH_FAIL="gh: Forbidden (HTTP 403)")
+    assert proc.returncode == 0
+    assert "::warning" in proc.stdout
+
+
+def test_gh_failure_warns_and_block_still_fails_the_job(tmp_path):
+    proc, calls = _run_gh_step(tmp_path, FLAG, GH_FAIL="gh: boom (HTTP 500)")
+    assert proc.returncode == 0, "the flag step must not mask or replace the failure"
+    assert proc.stdout.count("::warning") >= 2
+    assert "label" in proc.stdout
+    assert calls, "gh was attempted"
+    # The job failure comes from the decision step, which still exits 1.
+    assert _run(tmp_path, ENFORCING).returncode == 1
+
+
+@pytest.mark.parametrize("name", [FLAG, CLEAR])
+def test_flag_steps_do_nothing_without_a_pr_number(tmp_path, name):
+    proc, calls = _run_gh_step(tmp_path, name, PR_NUMBER="")
+    assert proc.returncode == 0
+    assert calls == []
+
+
+def test_comment_body_is_passed_as_a_field_not_interpolated():
+    run = _step_by_name(FLAG)["run"]
+    assert '-f "body=$body"' in run
+    assert "${{" not in run

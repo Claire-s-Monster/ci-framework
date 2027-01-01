@@ -152,11 +152,14 @@ non-PR events always pass):
 
 The in-CI guard only saves minutes: a fork PR can edit your `ci.yml` and turn it
 off. Enforcement comes from a `pull_request_target` caller, which GitHub reads
-from the base branch. Add
+from the default branch (it must exist on `main`). Add
 `templates/github/workflows/pr-author-guard-template.yml` as
-`.github/workflows/pr-author-guard.yml`, and require BOTH
-`pr-author-guard / PR Author Guard` and `CI Success` on `main` and
-`development`. See `docs/ci-workflow-guide.md`.
+`.github/workflows/pr-author-guard.yml`, pinned to the 5.8.0 release commit SHA,
+and require BOTH `pr-author-guard / PR Author Guard` and `ci / ✅ CI Summary`
+(for a caller job id `ci`) on `main` and `development`. Check names can be
+spoofed by a PR-added workflow: a blocked PR gets an `outsider-pr` label and a
+comment from the base-branch workflow, and `/.github/workflows/` belongs under
+CODEOWNERS. See `docs/ci-workflow-guide.md` ("Check-name spoofing").
 
 ### 🤖 AI-Powered Code Analysis
 

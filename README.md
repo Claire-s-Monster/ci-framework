@@ -139,6 +139,20 @@ Dependency audit inputs of the reusable workflows (`reusable-ci.yml`, `reusable-
       audit-severity-threshold: high
 ```
 
+Outsider PR guard inputs of `reusable-ci.yml` (on by default; fork PRs must come
+from a trusted `author_association` or an allowlisted login, same-repo PRs and
+non-PR events always pass):
+
+```yaml
+    with:
+      enable-outsider-pr-guard: true
+      trusted-author-associations: "OWNER,MEMBER,COLLABORATOR"
+      trusted-pr-authors: ""
+```
+
+Require "CI Success" on `main` and `development`, and trigger `pull_request` on
+both, so the guard blocks merges. See `docs/ci-workflow-guide.md`.
+
 ### 🤖 AI-Powered Code Analysis
 
 **Intelligent PR reviews, issue triage, and comprehensive code insights powered by Google Gemini**

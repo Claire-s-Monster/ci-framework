@@ -28,6 +28,9 @@ UNGATED = {
     "performance",
     "self-heal",
 }
+# Upstream jobs whose own condition is not folded into a dependent's (the
+# guard is unconditional; detect-changes only supplies outputs).
+ROOT_GATES = {"detect-changes", "pr-author-guard"}
 CHECK_RE = re.compile(r'^\s*check "([^"]+)" "\$(\w+)" "(\$\w+|true)"$', re.MULTILINE)
 RESULT_RE = re.compile(r"^\$\{\{ needs\.([\w-]+)\.result \}\}$")
 
@@ -61,7 +64,7 @@ def _effective_condition(name: str, jobs: dict) -> str:
     """The condition under which a job runs, given its upstream jobs succeed."""
     job = jobs[name]
     own = job.get("if")
-    deps = [d for d in _needs(job) if d != "detect-changes"]
+    deps = [d for d in _needs(job) if d not in ROOT_GATES]
     if own is not None and deps:
         pytest.fail(
             f"{name}: an own `if:` plus non-detect-changes needs is not modelled"
@@ -176,6 +179,17 @@ def test_detect_changes_failure_fails(tmp_path):
     proc = _run(tmp_path, **overrides)
     assert proc.returncode == 1
     assert "Detect Changes finished with result 'failure'" in proc.stdout
+
+
+def test_pr_author_guard_failure_fails(tmp_path):
+    # A blocked outsider PR skips every dependent; the summary must go red.
+    overrides = {"PR_AUTHOR_GUARD_RESULT": "failure"}
+    for key in _summary_step()["env"]:
+        if key.endswith("_RESULT") and key != "PR_AUTHOR_GUARD_RESULT":
+            overrides[key] = "skipped"
+    proc = _run(tmp_path, **overrides)
+    assert proc.returncode == 1
+    assert "PR Author Guard finished with result 'failure'" in proc.stdout
 
 
 def test_ungated_job_does_not_fail_summary(tmp_path):

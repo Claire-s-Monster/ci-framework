@@ -332,6 +332,45 @@ env:
   PYTHON_VERSION: "3.11"
 ```
 
+### Outsider PR Guard (`reusable-ci.yml`)
+
+`reusable-ci.yml` starts with a `pr-author-guard` job that every other job
+depends on. It is on by default and decides per event:
+
+- Non-PR events (push, schedule, workflow_dispatch, merge_group) always pass.
+- A PR whose head is in the same repository always passes (dependabot,
+  release-please, renovate).
+- A fork PR (or one whose head repo is unknown, such as a deleted fork) passes
+  only if the author's `author_association` is trusted or the author login is
+  allowlisted. Otherwise the guard fails with an `::error::` naming the author
+  and association, and the remaining jobs are skipped.
+
+| Input | Default | Meaning |
+|-------|---------|---------|
+| `enable-outsider-pr-guard` | `true` | Set `false` to opt out |
+| `trusted-author-associations` | `OWNER,MEMBER,COLLABORATOR` | Comma or newline separated, case-insensitive; empty falls back to the default |
+| `trusted-pr-authors` | `""` | Comma or newline separated logins allowed on fork PRs, case-insensitive |
+
+```yaml
+jobs:
+  ci:
+    uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-ci.yml@v5
+    with:
+      trusted-pr-authors: "some-contributor, another-login"
+      # enable-outsider-pr-guard: false   # opt out
+```
+
+The guard runs on the `pull_request` trigger (never `pull_request_target`) and
+needs no secrets.
+
+To actually block merges:
+
+- Require the caller's **CI Success** check in branch protection on both `main`
+  AND `development`. A failed guard makes the reusable call fail, so CI Success
+  goes red; without the requirement the PR is only marked red.
+- The caller's `ci.yml` must trigger `pull_request` on `development` as well as
+  `main`. A required check that never reports blocks every PR on that branch.
+
 ---
 
 ## 🛠️ Troubleshooting

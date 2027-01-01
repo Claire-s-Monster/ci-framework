@@ -764,6 +764,7 @@ class TestCrossFileConsistency:
         standalone_jobs = set(standalone["jobs"].keys())
         # These jobs differ: reusable has multi-lang, standalone has Python-only
         multi_lang_jobs = {
+            "pr-author-guard",  # reusable-only: gates callers' fork PRs
             "python-dep-audit",
             "rust-dep-audit",
             "rust-deny",

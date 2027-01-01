@@ -100,7 +100,9 @@ def _extract(text: str, start_marker: str, end_marker: str) -> str:
     return textwrap.dedent(text[start:end])
 
 
-_HEREDOC_START = re.compile(r"^\s*(\S*python3?\S*)\s*<<-?\s*(['\"]?)(\w+)\2\s*$")
+_HEREDOC_START = re.compile(
+    r"^\s*(\S*python3?\S*)(?:\s+-\w+)*\s*<<-?\s*(['\"]?)(\w+)\2\s*$"
+)
 
 
 def _heredoc_bodies(text: str) -> list[str]:

@@ -235,16 +235,23 @@ runs:
         # bandit/semgrep/trivy.sarif are legacy names from older runs; current
         # runs write per-tool SARIF into a private .sarif-* directory instead.
         #
-        # The removal never follows a symlink: the reports dir is opened with
-        # O_NOFOLLOW and every entry is removed relative to that fd, so a link
-        # (named .sarif-* or at a fixed name) is unlinked and its target kept.
+        # The removal never follows a symlink: the reports dir is reached one
+        # path component at a time (each opened with O_NOFOLLOW relative to its
+        # parent fd, starting at the workspace), and every entry is removed
+        # relative to that fd, so a link (named .sarif-* or at a fixed name, or
+        # swapped in for a parent directory) is never followed and its target
+        # is kept. Only the standard library is used, so this works on the
+        # Python 3.8+ a runner has before Setup Python; -I keeps the checkout
+        # (cwd) and PYTHON* variables out of the import path.
         # REPORTS_DIR reaches Python through the environment (exported above).
         export REPORTS_DIR
-        python3 << 'EOF'
-        import errno
+        if ! command -v python3 > /dev/null 2>&1; then
+          echo "::error::python3 is required to clear stale SARIF reports but was not found on PATH"
+          exit 1
+        fi
+        python3 -I << 'EOF'
         import fnmatch
         import os
-        import shutil
         import stat
         import sys
 
@@ -255,72 +262,166 @@ runs:
             "semgrep.sarif",
             "trivy.sarif",
         )
+        BATCH = 256
+        DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         failures = 0
+        warned_special = set()
 
 
-        def warn(message: str) -> None:
+        def warn(message):
             global failures
             failures += 1
             print(f"::warning::{message}")
 
 
-        def remove_file(fd: int, name: str) -> None:
-            """Unlink a regular file or symlink; leave a directory alone."""
-            try:
-                mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
-            except FileNotFoundError:
-                return
-            except OSError as exc:
-                warn(f"could not inspect stale report {name!r}: {exc}")
-                return
+        def open_dir(name, parent_fd):
+            return os.open(name, DIR_FLAGS, dir_fd=parent_fd)
+
+
+        def open_reports_dir():
+            """Return (fd, rc): an fd for REPORTS_DIR, or None and the exit code.
+
+            The walk starts at the workspace (cwd, which the bash check above
+            validated against) and opens one component at a time relative to
+            its parent with O_NOFOLLOW, so a parent swapped for a symlink after
+            that check is refused instead of followed.
+            """
+            if REPORTS_DIR.startswith("/"):
+                warn(f"reports dir {REPORTS_DIR!r} is absolute, nothing removed")
+                return None, 1
+            names = []
+            for part in REPORTS_DIR.split("/"):
+                if part == "..":
+                    warn(f"reports dir {REPORTS_DIR!r} contains '..', nothing removed")
+                    return None, 1
+                if part not in ("", "."):
+                    names.append(part)
+            if not names:
+                warn(f"reports dir {REPORTS_DIR!r} names no directory, nothing removed")
+                return None, 1
+            fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            for name in names:
+                try:
+                    child = open_dir(name, fd)
+                except FileNotFoundError:
+                    os.close(fd)
+                    return None, 0
+                except OSError as exc:
+                    os.close(fd)
+                    warn(
+                        f"reports dir component {name!r} is a symlink, not a "
+                        f"directory or not openable ({exc}), nothing removed"
+                    )
+                    return None, 1
+                os.close(fd)
+                fd = child
+            return fd, 0
+
+
+        def scan(fd, want, limit):
+            """Up to `limit` (name, mode, dev, ino) entries of fd that pass want().
+
+            Bounded, so a huge directory is never held in memory at once.
+            """
+            found = []
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if want(entry.name, st.st_mode):
+                        found.append((entry.name, st.st_mode, st.st_dev, st.st_ino))
+                        if len(found) >= limit:
+                            break
+            return found
+
+
+        def remove_entry(fd, name, mode, dev, ino):
+            """Remove one entry relative to fd, never following a symlink."""
             if stat.S_ISDIR(mode):
-                return
+                return remove_tree(fd, name, dev, ino)
             try:
                 os.unlink(name, dir_fd=fd)
             except FileNotFoundError:
                 pass
             except OSError as exc:
                 warn(f"could not remove stale report {name!r}: {exc}")
+                return False
+            return True
 
 
-        def remove_private_dir(fd: int, name: str) -> None:
-            if not shutil.rmtree.avoids_symlink_attacks:
-                warn(f"rmtree is not symlink-safe here, skipped {name!r}")
-                return
+        def purge(fd):
+            """Empty the directory behind fd, batch by batch."""
+            while True:
+                batch = scan(fd, lambda _name, _mode: True, BATCH)
+                if not batch:
+                    return True
+                done = [remove_entry(fd, *item) for item in batch]
+                if not any(done):
+                    return False
+
+
+        def remove_tree(parent_fd, name, dev, ino):
+            """Remove the real directory `name` (symlinks inside are unlinked)."""
             try:
-                shutil.rmtree(name, dir_fd=fd)
+                fd = open_dir(name, parent_fd)
+            except FileNotFoundError:
+                return True
+            except OSError as exc:
+                warn(f"could not open stale directory {name!r}: {exc}")
+                return False
+            try:
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) != (dev, ino):
+                    warn(f"stale directory {name!r} changed during cleanup, skipped")
+                    return False
+                if not purge(fd):
+                    return False
+            finally:
+                os.close(fd)
+            try:
+                os.rmdir(name, dir_fd=parent_fd)
             except FileNotFoundError:
                 pass
             except OSError as exc:
                 warn(f"could not remove stale directory {name!r}: {exc}")
+                return False
+            return True
+
+
+        def is_target(name, mode):
+            """Entries this step removes from the top level of the reports dir."""
+            private = fnmatch.fnmatchcase(name, ".sarif-*")
+            if name not in STALE_FILES and not private:
+                return False
+            if stat.S_ISLNK(mode) or stat.S_ISREG(mode):
+                return True
+            if stat.S_ISDIR(mode):
+                # A directory at a fixed name was never removed; only .sarif-*.
+                return private
+            if name not in warned_special:
+                warned_special.add(name)
+                warn(f"stale report {name!r} is not a regular file or symlink, left in place")
+            return False
 
 
         def main() -> int:
-            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd, rc = open_reports_dir()
+            if fd is None:
+                return rc
             try:
-                fd = os.open(REPORTS_DIR, flags)
-            except FileNotFoundError:
-                return 0
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    warn(f"reports dir {REPORTS_DIR!r} is a symlink or not a directory, nothing removed")
-                else:
-                    warn(f"could not open reports dir {REPORTS_DIR!r}: {exc}")
-                return 1
-            try:
-                with os.scandir(fd) as entries:
-                    found = [
-                        (e.name, e.is_dir(follow_symlinks=False), e.is_symlink())
-                        for e in entries
-                    ]
-                for name, is_dir, is_link in found:
-                    if name in STALE_FILES:
-                        remove_file(fd, name)
-                    elif fnmatch.fnmatchcase(name, ".sarif-*"):
-                        if is_dir and not is_link:
-                            remove_private_dir(fd, name)
-                        else:
-                            remove_file(fd, name)
+                while True:
+                    batch = scan(fd, is_target, BATCH)
+                    if not batch:
+                        break
+                    done = [remove_entry(fd, *item) for item in batch]
+                    if not any(done):
+                        break
+                # The sweep can race a writer: look again, and never report
+                # success while a target is still there.
+                for name, _mode, _dev, _ino in scan(fd, is_target, 1):
+                    warn(f"stale report {name!r} still present after cleanup")
             except OSError as exc:
                 warn(f"could not scan reports dir {REPORTS_DIR!r}: {exc}")
             finally:
@@ -641,8 +742,11 @@ runs:
           exit 1
         fi
 
-        # Execute security scans using Python
-        python3 << 'EOF'
+        # Execute security scans using Python. -I: the checkout is the cwd, so
+        # isolated mode keeps a planted stdlib-shadowing module out of the import
+        # path; this script imports only the standard library and reads no PYTHON*
+        # variables.
+        python3 -I << 'EOF'
         import sys
         import json
         import time

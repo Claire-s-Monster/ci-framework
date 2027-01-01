@@ -39,7 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SECURITY_SCAN_ACTION = REPO_ROOT / "actions" / "security-scan" / "action.yml"
 SECURITY_SCAN_STEP = "Execute Security Scans"
 CLEANUP_STEP = "Clear stale SARIF reports"
-_HEREDOC_OPEN = "python3 << 'EOF'"
+_HEREDOC_OPEN = "python3 -I << 'EOF'"
 _IF_TOKEN = re.compile(
     r"\s*(?:(?P<op>&&|\|\||==|!=|\(|\))|(?P<fn>always\(\))"
     r"|'(?P<lit>[^']*)'|(?P<path>[A-Za-z_][\w-]*(?:\.[\w-]+)+))"
@@ -1369,7 +1369,9 @@ class TestSecurityIntegration:
         assert 'mkdir -p -- "$REPORTS_DIR"' in run
         assert _HEREDOC_OPEN in run
         assert "O_NOFOLLOW" in run
-        assert "shutil.rmtree(name, dir_fd=fd)" in run
+        assert "shutil" not in run, (
+            "no 3.11-only rmtree(dir_fd=...) before Setup Python"
+        )
         assert not re.search(r"\bfind\b|\brm\b", run.split(_HEREDOC_OPEN)[0]), (
             "removal must live in the Python step, not in find/rm"
         )
@@ -1445,6 +1447,7 @@ class TestSecurityIntegration:
         assert (target / "precious").read_text() == "keep"
         # The planted link is unlinked; its target is never followed.
         assert not (reports / ".sarif-link").is_symlink()
+        assert not (reports / ".sarif-link").exists()
         assert deep.is_dir()
         assert other.is_dir()
 
@@ -1544,10 +1547,12 @@ class TestSecurityIntegration:
         security_scan_action: dict[str, Any],
         cwd: Path,
         reports_dir: str,
+        prelude: str = "",
     ) -> subprocess.CompletedProcess[str]:
         """Run only the embedded Python removal (no bash path vetting)."""
+        script = prelude + self._cleanup_python(security_scan_action)
         return subprocess.run(  # noqa: S603 - repo-owned script under test
-            [sys.executable, "-c", self._cleanup_python(security_scan_action)],
+            [sys.executable, "-I", "-c", script],
             cwd=cwd,
             env={"PATH": os.environ["PATH"], "REPORTS_DIR": reports_dir},
             capture_output=True,
@@ -1578,6 +1583,8 @@ class TestSecurityIntegration:
         result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
         assert result.returncode == 0, result.stdout + result.stderr
         assert not (reports / ".sarif-link").is_symlink()
+        assert not (reports / ".sarif-link").exists()
+        assert list(reports.iterdir()) == []
         assert (outside / "precious").read_text() == "keep"
 
     def test_cleanup_python_removes_regular_file_named_like_private_dir(
@@ -1630,6 +1637,7 @@ class TestSecurityIntegration:
         (real / "bandit.sarif").write_text("keep")
         (tmp_path / "reports").symlink_to(real, target_is_directory=True)
         result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert result.returncode == 1, result.stdout + result.stderr
         assert "::warning::" in result.stdout
         assert (real / ".sarif-x").is_dir()
         assert (real / "bandit.sarif").read_text() == "keep"
@@ -1639,6 +1647,7 @@ class TestSecurityIntegration:
     ):
         (tmp_path / "reports").write_text("a file")
         result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert result.returncode == 1, result.stdout + result.stderr
         assert "::warning::" in result.stdout
         assert (tmp_path / "reports").read_text() == "a file"
 
@@ -1664,25 +1673,169 @@ class TestSecurityIntegration:
         assert list(reports.iterdir()) == []
         assert keep.read_text() == "target"
 
-    def test_cleanup_python_warns_and_fails_when_rmtree_is_unsafe(
+    def test_cleanup_python_symlinked_parent_component_deletes_nothing(
         self, security_scan_action, tmp_path
     ):
-        """Without symlink-safe rmtree the dir is skipped with a warning."""
-        reports = tmp_path / "reports"
-        (reports / ".sarif-x").mkdir(parents=True)
-        script = "import shutil\nshutil.rmtree.avoids_symlink_attacks = False\n"
-        script += self._cleanup_python(security_scan_action)
-        result = subprocess.run(  # noqa: S603 - repo-owned script under test
-            [sys.executable, "-c", script],
-            cwd=tmp_path,
-            env={"PATH": os.environ["PATH"], "REPORTS_DIR": "reports"},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        """A parent of the reports dir swapped for a symlink after the bash
+        check is refused, not followed (O_NOFOLLOW guards every component)"""
+        outside = tmp_path / "outside"
+        (outside / "reports" / ".sarif-x").mkdir(parents=True)
+        (outside / "reports" / "bandit.sarif").write_text("keep")
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "a").symlink_to(outside, target_is_directory=True)
+        result = self._run_cleanup_python(security_scan_action, work, "a/reports")
+        assert result.returncode == 1, result.stdout + result.stderr
         assert "::warning::" in result.stdout
+        assert (outside / "reports" / ".sarif-x").is_dir()
+        assert (outside / "reports" / "bandit.sarif").read_text() == "keep"
+
+    def test_cleanup_python_nested_reports_dir_is_cleaned(
+        self, security_scan_action, tmp_path
+    ):
+        reports = tmp_path / "a" / "b" / "reports"
+        (reports / ".sarif-x").mkdir(parents=True)
+        (reports / "bandit.sarif").write_text("stale")
+        result = self._run_cleanup_python(
+            security_scan_action, tmp_path, "./a/b/reports/"
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert list(reports.iterdir()) == []
+
+    @pytest.mark.parametrize("reports_dir", ["/abs", "a/../b", "..", "", "."])
+    def test_cleanup_python_rejects_non_relative_components(
+        self, security_scan_action, tmp_path, reports_dir
+    ):
+        (tmp_path / "b").mkdir()
+        (tmp_path / "b" / "bandit.sarif").write_text("keep")
+        result = self._run_cleanup_python(security_scan_action, tmp_path, reports_dir)
+        if reports_dir == "":  # unset input falls back to security-reports
+            assert result.returncode == 0, result.stdout + result.stderr
+        else:
+            assert result.returncode == 1, result.stdout + result.stderr
+            assert "::warning::" in result.stdout
+        assert (tmp_path / "b" / "bandit.sarif").read_text() == "keep"
+
+    def test_cleanup_python_recursive_remover_nested_and_inner_symlink(
+        self, security_scan_action, tmp_path
+    ):
+        """Nested dirs go, more entries than one batch go, and a symlink to an
+        outside directory inside the tree is unlinked with its target intact"""
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "precious").write_text("keep")
+        reports = tmp_path / "reports"
+        deep = reports / ".sarif-x" / "l1" / "l2" / "l3"
+        deep.mkdir(parents=True)
+        (deep / "f.sarif").write_text("stale")
+        (deep / "dirlink").symlink_to(outside, target_is_directory=True)
+        (reports / ".sarif-x" / "l1" / "filelink").symlink_to(outside / "precious")
+        many = reports / ".sarif-many"
+        many.mkdir()
+        for i in range(600):
+            (many / f"f{i}").write_text("stale")
+        result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert list(reports.iterdir()) == []
+        assert (outside / "precious").read_text() == "keep"
+
+    def test_cleanup_python_leaves_and_fails_on_special_file(
+        self, security_scan_action, tmp_path
+    ):
+        """A FIFO at a stale-report name is not a regular file or symlink: it
+        stays and fails the step"""
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        os.mkfifo(reports / "bandit.sarif")
+        result = self._run_cleanup_python(security_scan_action, tmp_path, "reports")
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "::warning::" in result.stdout
+        assert stat.S_ISFIFO((reports / "bandit.sarif").lstat().st_mode)
+
+    def test_cleanup_python_rechecks_after_sweep(self, security_scan_action, tmp_path):
+        """A stale file that appears after the sweep fails the step"""
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        (reports / "bandit.sarif").write_text("late")
+        # The first scan (the sweep) sees an empty directory; the re-scan is real.
+        prelude = (
+            "import contextlib, os\n"
+            "_real = os.scandir\n"
+            "_calls = []\n"
+            "def _scandir(fd):\n"
+            "    _calls.append(1)\n"
+            "    return contextlib.nullcontext([]) if len(_calls) == 1 else _real(fd)\n"
+            "os.scandir = _scandir\n"
+        )
+        result = self._run_cleanup_python(
+            security_scan_action, tmp_path, "reports", prelude
+        )
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "still present" in result.stdout
+        assert (reports / "bandit.sarif").exists()
+
+    def test_cleanup_python_uses_isolated_mode_and_no_rmtree_dir_fd(
+        self, security_scan_action
+    ):
+        script = self._cleanup_python(security_scan_action)
+        assert "shutil" not in script
+        assert "dir_fd=" in script
+
+    def test_every_python_heredoc_in_security_scan_is_isolated(
+        self, security_scan_action
+    ):
+        """A planted stdlib-shadowing module in the checkout (cwd) must not be
+        importable: every python3 heredoc runs with -I"""
+        seen = 0
+        for step in security_scan_action["runs"]["steps"]:
+            for line in step.get("run", "").splitlines():
+                if re.match(r"\s*python3?\b.*<<", line):
+                    seen += 1
+                    assert re.match(r"\s*python3 -I <<", line), line
+        assert seen >= 2
+
+    def test_cleanup_step_isolated_mode_blocks_cwd_shadowing(
+        self, security_scan_action, tmp_path
+    ):
+        """Run the real step with a shadowing fnmatch.py in the cwd: it must
+        not be imported"""
+        (tmp_path / "fnmatch.py").write_text("raise SystemExit(99)\n")
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(run, tmp_path, "fresh")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.github_output == "reports_dir_ok=true\n"
+
+    def test_cleanup_step_fails_clearly_without_python3(
+        self, security_scan_action, tmp_path
+    ):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for tool in ("bash", "mkdir"):
+            found = shutil.which(tool)
+            assert found
+            (bin_dir / tool).symlink_to(found)
+        work = tmp_path / "work"
+        work.mkdir()
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        result = self._run_cleanup_raw(
+            run, work, "fresh", extra_env={"PATH": str(bin_dir)}
+        )
         assert result.returncode != 0
-        assert (reports / ".sarif-x").is_dir()
+        assert "::error::python3" in result.stdout
+        assert result.github_output == ""
+
+    def test_cleanup_step_does_not_emit_ok_output_when_python_fails(
+        self, security_scan_action, tmp_path
+    ):
+        """If the Python removal fails, reports_dir_ok must not be written"""
+        run = security_scan_action["runs"]["steps"][0]["run"]
+        reports = tmp_path / "reports"
+        reports.mkdir()
+        os.mkfifo(reports / "bandit.sarif")
+        result = self._run_cleanup_raw(run, tmp_path, "reports")
+        assert result.returncode != 0
+        assert "::warning::" in result.stdout
+        assert result.github_output == ""
 
     def test_cleanup_step_has_no_find_or_rm(self, security_scan_action):
         run = security_scan_action["runs"]["steps"][0]["run"]

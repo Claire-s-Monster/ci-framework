@@ -360,16 +360,39 @@ jobs:
       # enable-outsider-pr-guard: false   # opt out
 ```
 
-The guard runs on the `pull_request` trigger (never `pull_request_target`) and
-needs no secrets.
+The in-CI guard runs on `pull_request` and needs no secrets. It only **saves
+minutes**: under `pull_request` GitHub runs the caller workflow from the PR's
+merge ref, so a fork PR can edit the caller's `ci.yml` to turn the guard off and
+still get CI Success green.
 
-To actually block merges:
+#### Enforcement: the `pull_request_target` guard
 
-- Require the caller's **CI Success** check in branch protection on both `main`
-  AND `development`. A failed guard makes the reusable call fail, so CI Success
-  goes red; without the requirement the PR is only marked red.
-- The caller's `ci.yml` must trigger `pull_request` on `development` as well as
-  `main`. A required check that never reports blocks every PR on that branch.
+What actually enforces the guard is `reusable-pr-author-guard.yml`, called from
+a workflow on `pull_request_target`. GitHub reads that workflow from the **base
+branch**, so a PR cannot change or delete it. It has no checkout, no secrets,
+`permissions: {}`, and receives event values only through `env:`, so no PR code
+runs. It uses the same inputs and the same decision script as the in-CI guard
+(a test asserts the two scripts are byte-identical).
+
+Copy `templates/github/workflows/pr-author-guard-template.yml` to
+`.github/workflows/pr-author-guard.yml` in your repository. Pass the same
+`trusted-author-associations` / `trusted-pr-authors` values as to `reusable-ci`.
+On public repositories GitHub blocks `pull_request_target` unless an Actions
+event policy allows it for that file (see `docs/oracle-guard.md`).
+
+To actually block merges, require BOTH checks on `main` AND `development`
+(branch protection or a ruleset):
+
+- **`pr-author-guard / PR Author Guard`**: the check-run name of a called
+  workflow is `<caller job> / <called job name>`; the template's caller job id
+  is `pr-author-guard` and the called job is named `PR Author Guard`. If you
+  rename the caller job, the required check name changes with it.
+- **`CI Success`**, the caller's summary check. A failed in-CI guard makes it
+  red; without the requirement the PR is only marked red.
+
+The caller's `ci.yml` must trigger `pull_request` on `development` as well as
+`main`, and the guard template lists the same branches. A required check that
+never reports blocks every PR on that branch.
 
 ---
 

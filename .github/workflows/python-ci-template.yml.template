@@ -2,7 +2,7 @@ name: Python CI Template
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main, development ]
   pull_request:
     branches: [ main, development ]
 

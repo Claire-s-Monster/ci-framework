@@ -393,7 +393,10 @@ jobs:
   # Root of the needs graph. Deliberately NO job-level `if:`: a skipped guard
   # would skip every dependent on push and other non-PR events. The decision
   # (including "not applicable") lives in the step, which exits 0 for those.
-  # Stays on the pull_request trigger, so no secrets are exposed to fork code.
+  # This in-CI copy only saves minutes: under pull_request a fork PR can edit the
+  # caller's ci.yml and switch it off. The enforcing copy is
+  # reusable-pr-author-guard.yml on pull_request_target (same script, asserted
+  # byte-identical by test_pr_author_guard.py). No checkout, so no fork code runs.
   pr-author-guard:
     name: "🛂 PR Author Guard"
     permissions:
@@ -417,28 +420,32 @@ jobs:
           note() { echo "PR Author Guard: $1"; echo "**PR Author Guard**: $1" >> "$SUMMARY"; }
 
           if [[ "${ENABLED,,}" != "true" ]]; then note "disabled (enable-outsider-pr-guard: false)"; exit 0; fi
-          if [[ "$EVENT" != "pull_request" ]]; then note "not a pull_request event ($EVENT), nothing to check"; exit 0; fi
+          if [[ "$EVENT" != "pull_request" && "$EVENT" != "pull_request_target" ]]; then note "not a pull_request event ($EVENT), nothing to check"; exit 0; fi
           if [[ -n "$HEAD_REPO" && "${HEAD_REPO,,}" == "${BASE_REPO,,}" ]]; then
             note "same-repo PR head ($HEAD_REPO), allowed"; exit 0
           fi
 
           # Fork PR, or head repo unknown (deleted fork): must be trusted.
-          TRUSTED_ASSOC="${TRUSTED_ASSOC//[[:space:]]/}"
-          if [[ -z "$TRUSTED_ASSOC" ]]; then TRUSTED_ASSOC="OWNER,MEMBER,COLLABORATOR"; fi
-          IFS=$' \t\n,' read -r -d '' -a assocs <<< "${TRUSTED_ASSOC^^}" || true
-          IFS=$' \t\n,' read -r -d '' -a authors <<< "${TRUSTED_AUTHORS,,}" || true
-          for a in "${assocs[@]}"; do
-            if [[ -n "$a" && "$a" == "${ASSOC^^}" ]]; then
-              note "fork PR by $AUTHOR allowed (author_association $ASSOC)"; exit 0
-            fi
-          done
-          for a in "${authors[@]}"; do
-            if [[ -n "$a" && "$a" == "${AUTHOR,,}" ]]; then
-              note "fork PR by $AUTHOR allowed (listed in trusted-pr-authors)"; exit 0
-            fi
-          done
+          # Lists split on commas and newlines (CR dropped), then each item is trimmed.
+          in_list() {
+            local item list="${1//,/$'\n'}"
+            list="${list//$'\r'/$'\n'}"
+            while IFS= read -r item; do
+              item="${item#"${item%%[![:space:]]*}"}"
+              item="${item%"${item##*[![:space:]]}"}"
+              if [[ -n "$item" && "$item" == "$2" ]]; then return 0; fi
+            done <<< "$list"
+            return 1
+          }
+          if [[ -z "${TRUSTED_ASSOC//[[:space:],]/}" ]]; then TRUSTED_ASSOC="OWNER,MEMBER,COLLABORATOR"; fi
+          if in_list "${TRUSTED_ASSOC^^}" "${ASSOC^^}"; then
+            note "fork PR by $AUTHOR allowed (author_association $ASSOC)"; exit 0
+          fi
+          if in_list "${TRUSTED_AUTHORS,,}" "${AUTHOR,,}"; then
+            note "fork PR by $AUTHOR allowed (listed in trusted-pr-authors)"; exit 0
+          fi
 
-          echo "::error title=PR Author Guard::PR from outside contributor '$AUTHOR' (author_association: ${ASSOC:-unknown}, head repo: ${HEAD_REPO:-unknown}) is not trusted. A maintainer can add the login to the 'trusted-pr-authors' input of the reusable-ci call, or set 'enable-outsider-pr-guard: false' to opt out."
+          echo "::error title=PR Author Guard::PR from outside contributor '$AUTHOR' (author_association: ${ASSOC:-unknown}, head repo: ${HEAD_REPO:-unknown}) is not trusted. A maintainer can add the login to the 'trusted-pr-authors' input of the caller, or set 'enable-outsider-pr-guard: false' to opt out."
           note "BLOCKED fork PR by $AUTHOR (author_association ${ASSOC:-unknown}, head ${HEAD_REPO:-unknown})"
           exit 1
 

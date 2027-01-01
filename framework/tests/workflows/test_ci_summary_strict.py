@@ -181,6 +181,12 @@ def test_detect_changes_failure_fails(tmp_path):
     assert "Detect Changes finished with result 'failure'" in proc.stdout
 
 
+def test_summary_job_runs_after_guard_failure():
+    # Structural: without always() a failed guard would skip the summary, which
+    # a required check treats as passing.
+    assert "always()" in str(_jobs()["summary"]["if"])
+
+
 def test_pr_author_guard_failure_fails(tmp_path):
     # A blocked outsider PR skips every dependent; the summary must go red.
     overrides = {"PR_AUTHOR_GUARD_RESULT": "failure"}

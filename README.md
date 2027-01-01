@@ -150,8 +150,13 @@ non-PR events always pass):
       trusted-pr-authors: ""
 ```
 
-Require "CI Success" on `main` and `development`, and trigger `pull_request` on
-both, so the guard blocks merges. See `docs/ci-workflow-guide.md`.
+The in-CI guard only saves minutes: a fork PR can edit your `ci.yml` and turn it
+off. Enforcement comes from a `pull_request_target` caller, which GitHub reads
+from the base branch. Add
+`templates/github/workflows/pr-author-guard-template.yml` as
+`.github/workflows/pr-author-guard.yml`, and require BOTH
+`pr-author-guard / PR Author Guard` and `CI Success` on `main` and
+`development`. See `docs/ci-workflow-guide.md`.
 
 ### 🤖 AI-Powered Code Analysis
 

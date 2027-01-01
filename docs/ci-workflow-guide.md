@@ -372,9 +372,9 @@ a workflow on `pull_request_target`. GitHub reads that workflow from the
 repository's **default branch**, so a PR cannot change or delete it. It has no
 checkout, no secrets, top-level `permissions: {}`, and receives event values
 only through `env:`, so no PR code runs. Its one job grants only
-`pull-requests: write` and `issues: write` (to label and comment on a blocked
-PR); the caller template grants the same two, because a called workflow cannot
-exceed the caller's grant. It uses the same inputs and the same decision script
+`pull-requests: write` (enough to label and comment on a blocked PR); the
+caller template grants the same, because a called workflow cannot exceed the
+caller's grant. It uses the same inputs and the same decision script
 as the in-CI guard (a test asserts the two scripts are byte-identical).
 
 Copy `templates/github/workflows/pr-author-guard-template.yml` to
@@ -408,14 +408,17 @@ To actually block merges, require BOTH checks on `main` AND `development`
 
 The caller's `ci.yml` must trigger `pull_request` on `development` as well as
 `main`, and the guard template lists the same branches. A required check that
-never reports blocks every PR on that branch. The CI templates list
-`types: [opened, synchronize, reopened, edited]`: the default types omit
-`edited`, so retargeting a PR to another base would not re-run CI.
+never reports blocks every PR on that branch. The guard template also runs on
+`edited`, so retargeting a PR re-evaluates the guard.
+
+GitHub may not trigger `pull_request_target` for a PR whose head branch name
+looks like a commit SHA. Treat a missing guard check as a block: a required
+check enforces this, since a check that never reports cannot be satisfied.
 
 #### Check-name spoofing
 
 Branch protection matches a required check by name only. A PR can add its own
-workflow with a job named `PR Author Guard` that always passes, next to the
+workflow with a job named `pr-author-guard / PR Author Guard` that always passes, next to the
 real guard's failing run, and the required check then reads as passing. Pinning
 the check to the GitHub Actions app does not help, since both runs come from it.
 
@@ -423,9 +426,15 @@ So do not treat the check alone as the signal. When the real guard blocks a PR,
 the base-branch `pull_request_target` workflow adds the `outsider-pr` label and
 posts one comment (marked `<!-- pr-author-guard -->`, not re-posted on new
 pushes) naming the author and warning not to trust a green `PR Author Guard`
-check on that PR. A PR-added workflow cannot remove them. The label is removed
-on the next run that passes, for example after a maintainer adds the login to
-`trusted-pr-authors`.
+check on that PR. Only a comment by `github-actions[bot]` counts as the guard's
+own, so a pre-posted marker does not suppress it. The label is removed on the
+next run that passes, for example after a maintainer adds the login to
+`trusted-pr-authors`, and the comment is then updated to say the PR is cleared
+and by which rule.
+
+Limit: in a private repository configured to send write tokens to workflows
+from fork PRs, a PR-added workflow could remove the label or comment. Keep that
+setting off.
 
 Mitigate the rest the way `docs/oracle-guard.md` does: put `/.github/workflows/`
 under CODEOWNERS and enable "Require review from Code Owners", so a PR that adds

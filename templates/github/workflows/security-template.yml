@@ -13,8 +13,6 @@ on:
   push:
     branches: [main, development, develop]
   pull_request:
-    # `edited` re-runs on retarget (the default types omit it)
-    types: [opened, synchronize, reopened, edited]
     branches: [main, development, develop]
   schedule:
     - cron: '0 6 * * 1'

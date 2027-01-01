@@ -15,7 +15,7 @@ name: PR Author Guard (Reusable)
 # runs with a privileged context while the PR is attacker-controlled:
 #   - no actions/checkout and no `uses:` step: no PR code is fetched or run;
 #   - top-level `permissions: {}`; the job grants only `pull-requests: write`
-#     and `issues: write`, to label and comment on a blocked PR;
+#     (enough for the issue labels and comments endpoints on a PR);
 #   - no secrets, no `secrets: inherit`;
 #   - event values reach the scripts only through `env:`, never `${{ }}` in run.
 # The job has no job-level `if:`: a skipped job satisfies a required check.
@@ -57,10 +57,9 @@ permissions: {}
 jobs:
   pr-author-guard:
     name: "PR Author Guard"
-    # Label and comment on a blocked PR only. The caller must grant the same two.
+    # Label and comment on a blocked PR only. The caller must grant the same.
     permissions:
       pull-requests: write
-      issues: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -78,7 +77,11 @@ jobs:
         run: |
           set -euo pipefail
           SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
-          note() { echo "PR Author Guard: $1"; echo "**PR Author Guard**: $1" >> "$SUMMARY"; }
+          note() {
+            echo "PR Author Guard: $1"
+            echo "**PR Author Guard**: $1" >> "$SUMMARY"
+            echo "reason=$1" >> "${GITHUB_OUTPUT:-/dev/null}"
+          }
 
           if [[ "${ENABLED,,}" != "true" ]]; then note "disabled (enable-outsider-pr-guard: false)"; exit 0; fi
           if [[ "$EVENT" != "pull_request" && "$EVENT" != "pull_request_target" ]]; then note "not a pull_request event ($EVENT), nothing to check"; exit 0; fi
@@ -131,7 +134,8 @@ jobs:
           fi
 
           # One comment per PR: a synchronize re-run finds the marker and stops.
-          if ! found=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.body | contains("<!-- pr-author-guard -->")) | .id'); then
+          # Only a comment by github-actions[bot] counts: anyone can post the marker.
+          if ! found=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains("<!-- pr-author-guard -->"))) | .id'); then
             warn "could not list comments on PR #$PR_NUMBER; not posting a comment"
             exit 0
           fi
@@ -140,7 +144,7 @@ jobs:
           body="<!-- pr-author-guard -->"$'\n'
           body+="**PR Author Guard: untrusted outside author.**"$'\n\n'
           body+="This PR comes from \`$AUTHOR\`, who is not a trusted author for this repository."$'\n\n'
-          body+="**Do not rely on a green \"PR Author Guard\" check on this PR.** A check name can be reported by a workflow that the PR itself adds. This label and comment come from the base-branch workflow and cannot be removed by the PR."$'\n\n'
+          body+="**Do not rely on a green \"PR Author Guard\" check on this PR.** A check name can be reported by a workflow that the PR itself adds. This label and comment come from the base-branch workflow."$'\n\n'
           body+="A maintainer who trusts this author can add the login to the \`trusted-pr-authors\` input of the pr-author-guard caller workflow. The label is removed on the next run that passes."
           if ! gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -f "body=$body" > /dev/null; then
             warn "could not comment on PR #$PR_NUMBER"
@@ -152,6 +156,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
+          REASON: ${{ steps.decide.outputs.reason }}
         run: |
           set -uo pipefail
           warn() { echo "::warning title=PR Author Guard::$1"; }
@@ -160,3 +165,18 @@ jobs:
             # 404 means the label was not on the PR: nothing to clear.
             if [[ "$out" != *"404"* ]]; then warn "could not remove the outsider-pr label from PR #$PR_NUMBER: $out"; fi
           fi
+
+          # Our own earlier warning (bot + marker) must not stay stale: mark it cleared.
+          if ! ids=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains("<!-- pr-author-guard -->")) and (.body | contains("PR Author Guard: cleared") | not)) | .id'); then
+            warn "could not list comments on PR #$PR_NUMBER; not updating the warning"
+            exit 0
+          fi
+          body="<!-- pr-author-guard -->"$'\n'
+          body+="**PR Author Guard: cleared.**"$'\n\n'
+          body+="This PR now passes the guard: ${REASON:-author is trusted}. The \`outsider-pr\` label has been removed."
+          while IFS= read -r id; do
+            if [[ -z "$id" ]]; then continue; fi
+            if ! gh api --method PATCH "repos/$REPO/issues/comments/$id" -f "body=$body" > /dev/null; then
+              warn "could not update comment $id on PR #$PR_NUMBER"
+            fi
+          done <<< "$ids"

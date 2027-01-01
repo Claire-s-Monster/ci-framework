@@ -8,8 +8,6 @@ on:
   push:
     branches: [ main, development ]
   pull_request:
-    # `edited` re-runs CI when a PR is retargeted (the default types omit it)
-    types: [opened, synchronize, reopened, edited]
     branches: [ main, development ]
   workflow_dispatch:  # lets the pixi lock refresh PR get CI
 

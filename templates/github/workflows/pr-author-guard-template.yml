@@ -48,7 +48,6 @@ jobs:
     # A called workflow cannot exceed the caller's grant: label + comment only.
     permissions:
       pull-requests: write
-      issues: write
     uses: Claire-s-Monster/ci-framework/.github/workflows/reusable-pr-author-guard.yml@0000000000000000000000000000000000000000  # v5.8.0
     # with:
     #   trusted-pr-authors: 'some-contractor,another-login'

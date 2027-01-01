@@ -417,7 +417,11 @@ jobs:
         run: |
           set -euo pipefail
           SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
-          note() { echo "PR Author Guard: $1"; echo "**PR Author Guard**: $1" >> "$SUMMARY"; }
+          note() {
+            echo "PR Author Guard: $1"
+            echo "**PR Author Guard**: $1" >> "$SUMMARY"
+            echo "reason=$1" >> "${GITHUB_OUTPUT:-/dev/null}"
+          }
 
           if [[ "${ENABLED,,}" != "true" ]]; then note "disabled (enable-outsider-pr-guard: false)"; exit 0; fi
           if [[ "$EVENT" != "pull_request" && "$EVENT" != "pull_request_target" ]]; then note "not a pull_request event ($EVENT), nothing to check"; exit 0; fi

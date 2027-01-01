@@ -188,6 +188,16 @@ def test_summary_job_runs_after_guard_failure():
     assert condition == "always()"
 
 
+def test_summary_steps_cannot_be_disabled():
+    # `if: false` or continue-on-error on a step would let the check pass green.
+    summary = _jobs()["summary"]
+    assert "continue-on-error" not in summary
+    assert summary["steps"]
+    for step in summary["steps"]:
+        assert "if" not in step, step.get("name")
+        assert "continue-on-error" not in step, step.get("name")
+
+
 def test_pr_author_guard_failure_fails(tmp_path):
     # A blocked outsider PR skips every dependent; the summary must go red.
     overrides = {"PR_AUTHOR_GUARD_RESULT": "failure"}

@@ -9,6 +9,7 @@ walk cannot pass vacuously).
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -122,6 +123,17 @@ def test_guard_step_uses_env_not_interpolation(path):
     assert step["env"] == _env_bindings()
 
 
+@pytest.mark.parametrize("path", [WORKFLOW, ENFORCING])
+def test_decision_step_cannot_be_disabled(path):
+    # An `if:` (even `if: false`) or continue-on-error would neuter the guard.
+    step = _guard_step(path)
+    assert "if" not in step
+    assert "continue-on-error" not in step
+    job = _workflow(path)["jobs"][GUARD]
+    assert "if" not in job
+    assert "continue-on-error" not in job
+
+
 def test_env_binding_map_is_not_vacuous():
     bindings = _env_bindings()
     assert len(bindings) == 8
@@ -180,7 +192,7 @@ def test_enforcing_inputs_match_reusable_ci():
     assert "secrets" not in on["workflow_call"]
 
 
-JOB_PERMISSIONS = {"pull-requests": "write", "issues": "write"}
+JOB_PERMISSIONS = {"pull-requests": "write"}
 DECIDE = "Check PR author"
 FLAG = "Flag blocked PR"
 CLEAR = "Clear outsider flag"
@@ -327,13 +339,8 @@ def test_branch_filters_are_consistent_across_ci_templates():
         on = wf["on"] if "on" in wf else wf[True]
         assert on["push"]["branches"] == ["main", "development"], path
         assert on["pull_request"]["branches"] == ["main", "development"], path
-        # The default types omit `edited`, so a retarget would not re-run CI.
-        assert on["pull_request"]["types"] == [
-            "opened",
-            "synchronize",
-            "reopened",
-            "edited",
-        ], path
+        # Default types: `edited` would re-run and cancel CI on every title edit.
+        assert "types" not in on["pull_request"], path
 
 
 def test_graph_walk_self_test_detects_gaps():
@@ -528,11 +535,22 @@ printf '%s\\n' "${args//$'\\n'/ }" >> "$GH_LOG"
 for a in "$@"; do
   if [[ "$a" == body=* ]]; then printf '%s' "${a#body=}" > "$GH_LOG.body"; fi
 done
-if [[ -n "${GH_FAIL:-}" ]]; then echo "${GH_FAIL}" >&2; exit 1; fi
+if [[ -n "${GH_FAIL:-}" && "$args" == *"${GH_FAIL_ON:-}"* ]]; then echo "${GH_FAIL}" >&2; exit 1; fi
+jq_expr=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--jq" ]]; then jq_expr="$2"; fi
+  shift
+done
 case "$args" in
   *"--method POST"*) ;;
   *"--method DELETE"*) ;;
-  *) printf '%s' "${GH_COMMENT_IDS:-}" ;;
+  *"--method PATCH"*) ;;
+  *)
+    if [[ -n "${GH_COMMENTS_JSON:-}" ]]; then
+      printf '%s' "$GH_COMMENTS_JSON" | jq -r "$jq_expr"
+    else
+      printf '%s' "${GH_COMMENT_IDS:-}"
+    fi ;;
 esac
 """
 
@@ -596,25 +614,111 @@ def test_dedupe_lookup_searches_for_the_marker():
     run = _step_by_name(FLAG)["run"]
     assert f'contains("{MARKER}")' in run
     assert "--paginate" in run
+    assert '.user.login == "github-actions[bot]"' in run
+    assert '.user.type == "Bot"' in run
+
+
+def _comment(cid: int, login: str, body: str, kind: str = "Bot") -> dict:
+    return {"id": cid, "user": {"login": login, "type": kind}, "body": body}
+
+
+BOT = "github-actions[bot]"
+
+
+def test_marker_comment_by_another_user_does_not_suppress_ours(tmp_path):
+    spoof = json.dumps([_comment(5, "mallory", f"{MARKER}\nall fine", "User")])
+    proc, calls = _run_gh_step(tmp_path, FLAG, GH_COMMENTS_JSON=spoof)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    posts = [c for c in calls if "issues/7/comments" in c and "--method POST" in c]
+    assert len(posts) == 1
+    assert (tmp_path / "gh.log.body").read_text().startswith(MARKER)
+
+
+def test_marker_comment_by_bot_login_with_user_type_is_not_enough(tmp_path):
+    spoof = json.dumps([_comment(5, BOT, f"{MARKER}\nx", "User")])
+    _, calls = _run_gh_step(tmp_path, FLAG, GH_COMMENTS_JSON=spoof)
+    assert any("issues/7/comments" in c and "--method POST" in c for c in calls)
+
+
+def test_marker_comment_by_github_actions_bot_is_deduped(tmp_path):
+    ours = json.dumps(
+        [_comment(5, "mallory", "hello", "User"), _comment(6, BOT, f"{MARKER}\nwarn")]
+    )
+    proc, calls = _run_gh_step(tmp_path, FLAG, GH_COMMENTS_JSON=ours)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not any("issues/7/comments" in c and "--method POST" in c for c in calls)
+    assert not (tmp_path / "gh.log.body").exists()
 
 
 def test_pass_removes_label(tmp_path):
     proc, calls = _run_gh_step(tmp_path, CLEAR)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert len(calls) == 1
-    assert "--method DELETE" in calls[0]
-    assert "repos/acme/app/issues/7/labels/outsider-pr" in calls[0]
+    deletes = [c for c in calls if "--method DELETE" in c]
+    assert len(deletes) == 1
+    assert "repos/acme/app/issues/7/labels/outsider-pr" in deletes[0]
+    assert not any("--method PATCH" in c for c in calls)
     assert "::warning" not in proc.stdout
 
 
+def test_pass_updates_our_stale_comment_to_cleared(tmp_path):
+    comments = json.dumps(
+        [
+            _comment(5, "mallory", f"{MARKER}\nspoof", "User"),
+            _comment(
+                6, BOT, f"{MARKER}\n**PR Author Guard: untrusted outside author.**"
+            ),
+        ]
+    )
+    proc, calls = _run_gh_step(
+        tmp_path,
+        CLEAR,
+        GH_COMMENTS_JSON=comments,
+        REASON="fork PR by stranger allowed (listed in trusted-pr-authors)",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert any("--method DELETE" in c for c in calls), "label still removed"
+    patches = [c for c in calls if "--method PATCH" in c]
+    assert len(patches) == 1
+    assert "issues/comments/6" in patches[0]
+    body = (tmp_path / "gh.log.body").read_text()
+    assert body.startswith(MARKER)
+    assert "cleared" in body
+    assert "listed in trusted-pr-authors" in body
+    assert "::warning" not in proc.stdout
+
+
+def test_pass_does_not_rewrite_an_already_cleared_comment(tmp_path):
+    comments = json.dumps(
+        [_comment(6, BOT, f"{MARKER}\n**PR Author Guard: cleared.**")]
+    )
+    proc, calls = _run_gh_step(tmp_path, CLEAR, GH_COMMENTS_JSON=comments)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not any("--method PATCH" in c for c in calls)
+
+
+def test_clear_step_gets_reason_from_decision_output():
+    env = _step_by_name(CLEAR)["env"]
+    assert env["REASON"] == "${{ steps.decide.outputs.reason }}"
+
+
 def test_pass_ignores_missing_label(tmp_path):
-    proc, _ = _run_gh_step(tmp_path, CLEAR, GH_FAIL="gh: Not Found (HTTP 404)")
+    proc, _ = _run_gh_step(
+        tmp_path,
+        CLEAR,
+        GH_FAIL="gh: Not Found (HTTP 404)",
+        GH_FAIL_ON="--method DELETE",
+    )
     assert proc.returncode == 0
     assert "::warning" not in proc.stdout
 
 
 def test_pass_warns_on_other_label_removal_failure(tmp_path):
-    proc, _ = _run_gh_step(tmp_path, CLEAR, GH_FAIL="gh: Forbidden (HTTP 403)")
+    proc, _ = _run_gh_step(
+        tmp_path,
+        CLEAR,
+        GH_FAIL="gh: Forbidden (HTTP 403)",
+        GH_FAIL_ON="--method DELETE",
+    )
     assert proc.returncode == 0
     assert "::warning" in proc.stdout
 

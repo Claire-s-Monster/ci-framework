@@ -309,11 +309,23 @@ def test_caller_template_triggers_on_merge_group():
     assert "merge_group" in on
 
 
-def test_caller_template_serializes_runs_per_pr():
-    conc = _workflow(TEMPLATE)["concurrency"]
-    assert "github.event.pull_request.number" in conc["group"]
-    assert "github.ref" in conc["group"], "merge_group has no PR number"
-    assert conc["cancel-in-progress"] is False
+def test_guard_workflows_have_no_concurrency():
+    # A guessable group lets a PR-controlled workflow cancel the guard.
+    for path in (TEMPLATE, ENFORCING):
+        wf = _workflow(path)
+        assert "concurrency" not in wf, path
+        for job in wf["jobs"].values():
+            assert "concurrency" not in job, path
+    assert "pr-author-guard-${{" not in TEMPLATE.read_text()
+
+
+def test_docs_cover_bot_opened_prs():
+    text = Path("docs/ci-workflow-guide.md").read_text()
+    assert "#### Bot-opened PRs (release-please)" in text
+    assert "CI_BOT_TOKEN" in text
+    assert "GITHUB_TOKEN" in text
+    assert "GitHub App token" in text
+    assert "CI_BOT_TOKEN" in TEMPLATE.read_text()
 
 
 def test_merge_group_passes_and_steps_skip_without_pr_number(tmp_path, script_path):
@@ -809,6 +821,88 @@ def test_cleared_comment_says_removed_when_label_was_absent(tmp_path):
         GH_FAIL_ON="--method DELETE",
     )
     assert "has been removed" in (tmp_path / "gh.log.body").read_text()
+
+
+def test_duplicate_bot_warnings_keep_only_the_oldest(tmp_path):
+    dupes = json.dumps(
+        [
+            _comment(9, BOT, f"{MARKER}\nwarn"),
+            _comment(6, BOT, f"{MARKER}\nwarn"),
+        ]
+    )
+    proc, calls = _run_gh_step(tmp_path, FLAG, GH_COMMENTS_JSON=dupes)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    deletes = [c for c in calls if "--method DELETE" in c]
+    assert len(deletes) == 1
+    assert "issues/comments/9" in deletes[0]
+    assert not any("--method PATCH" in c for c in calls)
+    assert "::warning" not in proc.stdout
+
+
+def test_duplicate_dedupe_reopens_a_cleared_oldest(tmp_path):
+    dupes = json.dumps(
+        [
+            _comment(6, BOT, f"{MARKER}\n**PR Author Guard: cleared.**\n\nx"),
+            _comment(9, BOT, f"{MARKER}\nwarn"),
+        ]
+    )
+    _, calls = _run_gh_step(tmp_path, FLAG, GH_COMMENTS_JSON=dupes)
+    assert any("--method DELETE" in c and "issues/comments/9" in c for c in calls)
+    patches = [c for c in calls if "--method PATCH" in c]
+    assert len(patches) == 1
+    assert "issues/comments/6" in patches[0]
+    assert "untrusted outside author" in (tmp_path / "gh.log.body").read_text()
+
+
+def test_dedupe_ignores_marker_comments_by_non_bots(tmp_path):
+    mixed = json.dumps(
+        [
+            _comment(3, "mallory", f"{MARKER}\nx", "User"),
+            _comment(9, BOT, f"{MARKER}\nwarn"),
+        ]
+    )
+    _, calls = _run_gh_step(tmp_path, FLAG, GH_COMMENTS_JSON=mixed)
+    assert not any("--method DELETE" in c for c in calls)
+
+
+STUCK = (
+    f"{MARKER}\n**PR Author Guard: cleared.**\n\nx. "
+    "The `outsider-pr` label could not be removed; a maintainer should remove it."
+)
+
+
+def test_pass_rewrites_stuck_cleared_comment_after_removal_succeeds(tmp_path):
+    comments = json.dumps([_comment(6, BOT, STUCK)])
+    proc, calls = _run_gh_step(tmp_path, CLEAR, GH_COMMENTS_JSON=comments)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert len([c for c in calls if "--method PATCH" in c]) == 1
+    body = (tmp_path / "gh.log.body").read_text()
+    assert "has been removed" in body
+    assert "could not be removed" not in body
+
+
+def test_pass_rewrites_stuck_comment_when_label_already_absent(tmp_path):
+    comments = json.dumps([_comment(6, BOT, STUCK)])
+    _, calls = _run_gh_step(
+        tmp_path,
+        CLEAR,
+        GH_COMMENTS_JSON=comments,
+        GH_FAIL="gh: Not Found (HTTP 404)",
+        GH_FAIL_ON="--method DELETE",
+    )
+    assert any("--method PATCH" in c for c in calls)
+
+
+def test_pass_leaves_stuck_comment_when_removal_still_fails(tmp_path):
+    comments = json.dumps([_comment(6, BOT, STUCK)])
+    _, calls = _run_gh_step(
+        tmp_path,
+        CLEAR,
+        GH_COMMENTS_JSON=comments,
+        GH_FAIL="gh: Forbidden (HTTP 403)",
+        GH_FAIL_ON="--method DELETE",
+    )
+    assert not any("--method PATCH" in c for c in calls)
 
 
 def test_pass_ignores_missing_label(tmp_path):

@@ -136,29 +136,66 @@ jobs:
           # One comment per PR: a synchronize re-run finds an active warning and stops.
           # Only a comment by github-actions[bot] counts: anyone can post the marker.
           # A comment in the cleared state is turned back into the warning.
-          if ! found=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains("<!-- pr-author-guard -->"))) | "\(.id) \(if (.body | contains("PR Author Guard: cleared")) then "cleared" else "active" end)"'); then
+          # No workflow concurrency group is used (a PR workflow could join a guessable
+          # group and cancel this one), so overlapping runs that both posted are
+          # reconciled afterwards: the oldest comment stays, newer ones are deleted.
+          list_ours() {
+            gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains("<!-- pr-author-guard -->"))) | "\(.id) \(if (.body | contains("PR Author Guard: cleared")) then "cleared" else "active" end)"' | sort -n
+          }
+          if ! found=$(list_ours); then
             warn "could not list comments on PR #$PR_NUMBER; not posting a comment"
             exit 0
           fi
           active=""
-          cleared_id=""
+          first_id=""
           while read -r id state; do
+            if [[ -z "$id" ]]; then continue; fi
+            if [[ -z "$first_id" ]]; then first_id="$id"; fi
             if [[ "$state" == "active" ]]; then active=1; fi
-            if [[ "$state" == "cleared" && -z "$cleared_id" ]]; then cleared_id="$id"; fi
           done <<< "$found"
-          if [[ -n "$active" ]]; then exit 0; fi
 
           body="<!-- pr-author-guard -->"$'\n'
           body+="**PR Author Guard: untrusted outside author.**"$'\n\n'
           body+="This PR comes from \`$AUTHOR\`, who is not a trusted author for this repository."$'\n\n'
           body+="**Do not rely on a green \"PR Author Guard\" check on this PR.** A check name can be reported by a workflow that the PR itself adds. This label and comment come from the base-branch workflow."$'\n\n'
           body+="A maintainer who trusts this author can add the login to the \`trusted-pr-authors\` input of the pr-author-guard caller workflow. The label is removed on the next run that passes."
-          if [[ -n "$cleared_id" ]]; then
-            if ! gh api --method PATCH "repos/$REPO/issues/comments/$cleared_id" -f "body=$body" > /dev/null; then
-              warn "could not re-open comment $cleared_id on PR #$PR_NUMBER"
+          changed=""
+          if [[ -z "$active" ]]; then
+            if [[ -n "$first_id" ]]; then
+              if gh api --method PATCH "repos/$REPO/issues/comments/$first_id" -f "body=$body" > /dev/null; then
+                changed=1
+              else
+                warn "could not re-open comment $first_id on PR #$PR_NUMBER"
+              fi
+            elif gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -f "body=$body" > /dev/null; then
+              changed=1
+            else
+              warn "could not comment on PR #$PR_NUMBER"
             fi
-          elif ! gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -f "body=$body" > /dev/null; then
-            warn "could not comment on PR #$PR_NUMBER"
+          fi
+
+          if [[ -n "$changed" ]]; then
+            if ! found=$(list_ours); then
+              warn "could not list comments on PR #$PR_NUMBER; not removing duplicates"
+              exit 0
+            fi
+          fi
+          keep_id=""
+          keep_state=""
+          deleted=""
+          while read -r id state; do
+            if [[ -z "$id" ]]; then continue; fi
+            if [[ -z "$keep_id" ]]; then keep_id="$id"; keep_state="$state"; continue; fi
+            if gh api --method DELETE "repos/$REPO/issues/comments/$id" > /dev/null; then
+              deleted=1
+            else
+              warn "could not delete duplicate comment $id on PR #$PR_NUMBER"
+            fi
+          done <<< "$found"
+          if [[ -n "$deleted" && "$keep_state" == "cleared" ]]; then
+            if ! gh api --method PATCH "repos/$REPO/issues/comments/$keep_id" -f "body=$body" > /dev/null; then
+              warn "could not re-open comment $keep_id on PR #$PR_NUMBER"
+            fi
           fi
 
       - name: "Clear outsider flag"
@@ -182,15 +219,18 @@ jobs:
           fi
 
           # Our own earlier warning (bot + marker) must not stay stale: mark it cleared.
-          if ! ids=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains("<!-- pr-author-guard -->")) and (.body | contains("PR Author Guard: cleared") | not)) | .id'); then
+          # A cleared comment that says the label could not be removed ("stuck") is
+          # rewritten once a later removal succeeds (or finds no label).
+          if ! ids=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains("<!-- pr-author-guard -->"))) | "\(.id) \(if (.body | contains("PR Author Guard: cleared")) then (if (.body | contains("could not be removed")) then "stuck" else "cleared" end) else "active" end)"'); then
             warn "could not list comments on PR #$PR_NUMBER; not updating the warning"
             exit 0
           fi
           body="<!-- pr-author-guard -->"$'\n'
           body+="**PR Author Guard: cleared.**"$'\n\n'
           body+="This PR now passes the guard: ${REASON:-author is trusted}. $removed"
-          while IFS= read -r id; do
-            if [[ -z "$id" ]]; then continue; fi
+          while read -r id state; do
+            if [[ -z "$id" || "$state" == "cleared" ]]; then continue; fi
+            if [[ "$state" == "stuck" && "$removed" != *"has been removed"* ]]; then continue; fi
             if ! gh api --method PATCH "repos/$REPO/issues/comments/$id" -f "body=$body" > /dev/null; then
               warn "could not update comment $id on PR #$PR_NUMBER"
             fi

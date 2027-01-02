@@ -423,10 +423,24 @@ group would cancel a real in-progress run.
 The guard template also triggers on `merge_group` (`checks_requested`). With a
 merge queue, the required `PR Author Guard` check must report on the queued
 commit, or queued PRs wait forever. Non-PR events pass the decision script, and
-the label and comment steps do nothing without a PR number. Its concurrency group
-(`pr-author-guard-<PR number>`, `cancel-in-progress: false`; `github.ref` for
-`merge_group`) serializes runs for one PR, so two overlapping runs cannot both
-post the warning, and no run is cancelled mid-flag.
+the label and comment steps do nothing without a PR number.
+
+The guard template has no `concurrency:` block on purpose: any group name is
+guessable in a public repo, and a PR-controlled workflow declaring the same group
+could cancel the guard before it flags. Instead, after posting or re-opening the
+warning, the flag step lists the bot's marker comments and deletes all but the
+oldest, so two overlapping runs cannot leave duplicate warnings.
+
+#### Bot-opened PRs (release-please)
+
+A PR opened with the default `GITHUB_TOKEN` triggers neither `pull_request` nor
+`pull_request_target`, so the required `PR Author Guard` check never reports and
+the PR waits forever. Bot-opened PRs such as release-please's must be created
+with `CI_BOT_TOKEN` or a GitHub App token, the same requirement ordinary CI
+already has. ci-framework's own `release-please.yml` does this: it passes
+`CI_BOT_TOKEN` (after the `verify-ci-bot-token` preflight) and falls back to
+`github.token` only when the secret is not configured, in which case the PR
+gets no checks.
 
 GitHub may not trigger `pull_request_target` for a PR whose head branch name
 looks like a commit SHA. Treat a missing guard check as a block: a required
@@ -448,7 +462,8 @@ check on that PR. Only a comment by `github-actions[bot]` counts as the guard's
 own, so a pre-posted marker does not suppress it. The label is removed on the
 next run that passes, for example after a maintainer adds the login to
 `trusted-pr-authors`, and the comment is then updated to say the PR is cleared
-and by which rule (it says the label was removed only if the removal succeeded).
+and by which rule (it says the label was removed only if the removal succeeded;
+if it could not be removed, a later passing run that removes it rewrites that text).
 
 Limit: in a private repository configured to send write tokens to workflows
 from fork PRs, a PR-added workflow could remove the label or comment. Keep that

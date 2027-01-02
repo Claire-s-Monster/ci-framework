@@ -15,6 +15,11 @@
 #   - "ci / ✅ CI Summary"  (your reusable-ci caller job id, then the summary job;
 #                            adjust the prefix if your ci caller job is not `ci`)
 #
+# Bot-opened PRs: a PR created with the default GITHUB_TOKEN (e.g. release-please
+# using github.token) triggers neither pull_request nor pull_request_target, so
+# the required check would stay pending. Create such PRs with CI_BOT_TOKEN or a
+# GitHub App token, the same requirement ordinary CI already has.
+#
 # Check names can be spoofed by a workflow that a PR adds. On a blocked PR this
 # guard labels it `outsider-pr` and posts a comment from this base-branch
 # workflow: trust that, not a green check. Put /.github/workflows/ under
@@ -45,11 +50,9 @@ on:
   merge_group:
     types: [checks_requested]
 
-# Runs for one PR serialize (never cancelled mid-flag), so two overlapping runs
-# cannot both post the warning comment. A merge_group run keys on its ref.
-concurrency:
-  group: pr-author-guard-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: false
+# Deliberately NO `concurrency:` here: any group name is guessable in a public
+# repo, and a PR-controlled workflow declaring the same group could cancel this
+# guard before it flags. The called workflow removes duplicate warnings instead.
 
 # Top level grants nothing (OpenSSF Token-Permissions).
 permissions: {}

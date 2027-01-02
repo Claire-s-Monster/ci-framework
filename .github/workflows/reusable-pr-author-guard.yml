@@ -133,20 +133,31 @@ jobs:
             warn "could not add the outsider-pr label to PR #$PR_NUMBER"
           fi
 
-          # One comment per PR: a synchronize re-run finds the marker and stops.
+          # One comment per PR: a synchronize re-run finds an active warning and stops.
           # Only a comment by github-actions[bot] counts: anyone can post the marker.
-          if ! found=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains("<!-- pr-author-guard -->"))) | .id'); then
+          # A comment in the cleared state is turned back into the warning.
+          if ! found=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains("<!-- pr-author-guard -->"))) | "\(.id) \(if (.body | contains("PR Author Guard: cleared")) then "cleared" else "active" end)"'); then
             warn "could not list comments on PR #$PR_NUMBER; not posting a comment"
             exit 0
           fi
-          if [[ -n "$found" ]]; then exit 0; fi
+          active=""
+          cleared_id=""
+          while read -r id state; do
+            if [[ "$state" == "active" ]]; then active=1; fi
+            if [[ "$state" == "cleared" && -z "$cleared_id" ]]; then cleared_id="$id"; fi
+          done <<< "$found"
+          if [[ -n "$active" ]]; then exit 0; fi
 
           body="<!-- pr-author-guard -->"$'\n'
           body+="**PR Author Guard: untrusted outside author.**"$'\n\n'
           body+="This PR comes from \`$AUTHOR\`, who is not a trusted author for this repository."$'\n\n'
           body+="**Do not rely on a green \"PR Author Guard\" check on this PR.** A check name can be reported by a workflow that the PR itself adds. This label and comment come from the base-branch workflow."$'\n\n'
           body+="A maintainer who trusts this author can add the login to the \`trusted-pr-authors\` input of the pr-author-guard caller workflow. The label is removed on the next run that passes."
-          if ! gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -f "body=$body" > /dev/null; then
+          if [[ -n "$cleared_id" ]]; then
+            if ! gh api --method PATCH "repos/$REPO/issues/comments/$cleared_id" -f "body=$body" > /dev/null; then
+              warn "could not re-open comment $cleared_id on PR #$PR_NUMBER"
+            fi
+          elif ! gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -f "body=$body" > /dev/null; then
             warn "could not comment on PR #$PR_NUMBER"
           fi
 
@@ -161,9 +172,13 @@ jobs:
           set -uo pipefail
           warn() { echo "::warning title=PR Author Guard::$1"; }
           if [[ -z "$PR_NUMBER" ]]; then exit 0; fi
+          removed="The \`outsider-pr\` label has been removed."
           if ! out=$(gh api --method DELETE "repos/$REPO/issues/$PR_NUMBER/labels/outsider-pr" 2>&1); then
             # 404 means the label was not on the PR: nothing to clear.
-            if [[ "$out" != *"404"* ]]; then warn "could not remove the outsider-pr label from PR #$PR_NUMBER: $out"; fi
+            if [[ "$out" != *"404"* ]]; then
+              warn "could not remove the outsider-pr label from PR #$PR_NUMBER: $out"
+              removed="The \`outsider-pr\` label could not be removed; a maintainer should remove it."
+            fi
           fi
 
           # Our own earlier warning (bot + marker) must not stay stale: mark it cleared.
@@ -173,7 +188,7 @@ jobs:
           fi
           body="<!-- pr-author-guard -->"$'\n'
           body+="**PR Author Guard: cleared.**"$'\n\n'
-          body+="This PR now passes the guard: ${REASON:-author is trusted}. The \`outsider-pr\` label has been removed."
+          body+="This PR now passes the guard: ${REASON:-author is trusted}. $removed"
           while IFS= read -r id; do
             if [[ -z "$id" ]]; then continue; fi
             if ! gh api --method PATCH "repos/$REPO/issues/comments/$id" -f "body=$body" > /dev/null; then

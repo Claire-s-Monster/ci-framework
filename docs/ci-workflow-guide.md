@@ -411,6 +411,23 @@ The caller's `ci.yml` must trigger `pull_request` on `development` as well as
 never reports blocks every PR on that branch. The guard template also runs on
 `edited`, so retargeting a PR re-evaluates the guard.
 
+Known gap: the ordinary CI templates do not trigger on `edited` (a title or body
+edit would re-run and cancel CI), so a PR retargeted from an excluded branch
+into `main` or `development` gets only the guard. Push a commit or re-open the
+PR to run CI. A per-job `edited` filter is not used: a skipped required check
+would replace a red one as passing, and an `edited` run in the same concurrency
+group would cancel a real in-progress run.
+
+#### Merge queue
+
+The guard template also triggers on `merge_group` (`checks_requested`). With a
+merge queue, the required `PR Author Guard` check must report on the queued
+commit, or queued PRs wait forever. Non-PR events pass the decision script, and
+the label and comment steps do nothing without a PR number. Its concurrency group
+(`pr-author-guard-<PR number>`, `cancel-in-progress: false`; `github.ref` for
+`merge_group`) serializes runs for one PR, so two overlapping runs cannot both
+post the warning, and no run is cancelled mid-flag.
+
 GitHub may not trigger `pull_request_target` for a PR whose head branch name
 looks like a commit SHA. Treat a missing guard check as a block: a required
 check enforces this, since a check that never reports cannot be satisfied.
@@ -425,12 +442,13 @@ the check to the GitHub Actions app does not help, since both runs come from it.
 So do not treat the check alone as the signal. When the real guard blocks a PR,
 the base-branch `pull_request_target` workflow adds the `outsider-pr` label and
 posts one comment (marked `<!-- pr-author-guard -->`, not re-posted on new
-pushes) naming the author and warning not to trust a green `PR Author Guard`
+pushes; if the PR was cleared and is blocked again, the same comment is turned
+back into the warning) naming the author and warning not to trust a green `PR Author Guard`
 check on that PR. Only a comment by `github-actions[bot]` counts as the guard's
 own, so a pre-posted marker does not suppress it. The label is removed on the
 next run that passes, for example after a maintainer adds the login to
 `trusted-pr-authors`, and the comment is then updated to say the PR is cleared
-and by which rule.
+and by which rule (it says the label was removed only if the removal succeeded).
 
 Limit: in a private repository configured to send write tokens to workflows
 from fork PRs, a PR-added workflow could remove the label or comment. Keep that

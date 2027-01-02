@@ -39,6 +39,17 @@ on:
   pull_request_target:
     types: [opened, reopened, synchronize, edited, ready_for_review]
     branches: [main, development]
+  # Merge queue: the required "PR Author Guard" check must also report on the
+  # queued commit or queued PRs wait forever. Non-PR events pass the guard, and
+  # the flag and clear steps do nothing without a PR number.
+  merge_group:
+    types: [checks_requested]
+
+# Runs for one PR serialize (never cancelled mid-flag), so two overlapping runs
+# cannot both post the warning comment. A merge_group run keys on its ref.
+concurrency:
+  group: pr-author-guard-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
 
 # Top level grants nothing (OpenSSF Token-Permissions).
 permissions: {}

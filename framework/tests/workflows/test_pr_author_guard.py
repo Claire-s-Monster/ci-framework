@@ -282,7 +282,7 @@ def test_flag_steps_bind_event_values_through_env(name):
 def test_caller_template_constraints():
     wf = _workflow(TEMPLATE)
     on = wf["on"] if "on" in wf else wf[True]
-    assert set(on) == {"pull_request_target"}
+    assert set(on) == {"pull_request_target", "merge_group"}
     assert on["pull_request_target"]["types"] == [
         "opened",
         "reopened",
@@ -301,6 +301,38 @@ def test_caller_template_constraints():
     assert "steps" not in job
     assert "secrets" not in job
     assert "secrets" not in _strip_comments(TEMPLATE.read_text())
+
+
+def test_caller_template_triggers_on_merge_group():
+    wf = _workflow(TEMPLATE)
+    on = wf["on"] if "on" in wf else wf[True]
+    assert "merge_group" in on
+
+
+def test_caller_template_serializes_runs_per_pr():
+    conc = _workflow(TEMPLATE)["concurrency"]
+    assert "github.event.pull_request.number" in conc["group"]
+    assert "github.ref" in conc["group"], "merge_group has no PR number"
+    assert conc["cancel-in-progress"] is False
+
+
+def test_merge_group_passes_and_steps_skip_without_pr_number(tmp_path, script_path):
+    proc = _run(tmp_path, script_path, EVENT="merge_group", HEAD_REPO="", ASSOC="")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    for name in (FLAG, CLEAR):
+        sub = tmp_path / name.replace(" ", "_")
+        sub.mkdir()
+        proc, calls = _run_gh_step(sub, name, PR_NUMBER="")
+        assert proc.returncode == 0
+        assert calls == []
+
+
+def test_ordinary_ci_templates_do_not_trigger_on_edited():
+    # Documented gap: a per-job `edited` filter would let a skipped required
+    # check replace a red one, and `edited` would cancel in-progress runs.
+    text = Path("docs/ci-workflow-guide.md").read_text()
+    assert "Known gap" in text
+    assert "Merge queue" in text
 
 
 def test_caller_template_pins_a_full_sha_with_version_comment():
@@ -602,7 +634,7 @@ def test_block_without_existing_comment_labels_and_comments(tmp_path):
 
 
 def test_block_with_existing_comment_does_not_post_again(tmp_path):
-    proc, calls = _run_gh_step(tmp_path, FLAG, GH_COMMENT_IDS="123\n")
+    proc, calls = _run_gh_step(tmp_path, FLAG, GH_COMMENT_IDS="123 active\n")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert any("issues/7/labels" in c for c in calls)
     assert any("issues/7/comments" in c for c in calls), "lookup must happen"
@@ -699,6 +731,84 @@ def test_pass_does_not_rewrite_an_already_cleared_comment(tmp_path):
 def test_clear_step_gets_reason_from_decision_output():
     env = _step_by_name(CLEAR)["env"]
     assert env["REASON"] == "${{ steps.decide.outputs.reason }}"
+
+
+def test_block_after_clear_reopens_the_cleared_comment(tmp_path):
+    cleared = json.dumps(
+        [_comment(6, BOT, f"{MARKER}\n**PR Author Guard: cleared.**\n\nx")]
+    )
+    proc, calls = _run_gh_step(tmp_path, FLAG, GH_COMMENTS_JSON=cleared)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert any("issues/7/labels" in c and "--method POST" in c for c in calls)
+    assert not any("issues/7/comments" in c and "--method POST" in c for c in calls)
+    patches = [c for c in calls if "--method PATCH" in c]
+    assert len(patches) == 1
+    assert "issues/comments/6" in patches[0]
+    body = (tmp_path / "gh.log.body").read_text()
+    assert body.startswith(MARKER)
+    assert "untrusted outside author" in body
+    assert "cleared" not in body
+
+
+def test_block_clear_block_roundtrip(tmp_path):
+    warn_dir, clear_dir, again_dir = (tmp_path / d for d in ("a", "b", "c"))
+    for d in (warn_dir, clear_dir, again_dir):
+        d.mkdir()
+    _, calls = _run_gh_step(warn_dir, FLAG)
+    assert any("issues/7/comments" in c and "--method POST" in c for c in calls)
+    warning = (warn_dir / "gh.log.body").read_text()
+
+    listing = json.dumps([_comment(6, BOT, warning)])
+    _, calls = _run_gh_step(clear_dir, CLEAR, GH_COMMENTS_JSON=listing)
+    assert any("issues/comments/6" in c and "--method PATCH" in c for c in calls)
+    cleared = (clear_dir / "gh.log.body").read_text()
+    assert "PR Author Guard: cleared" in cleared
+
+    listing = json.dumps([_comment(6, BOT, cleared)])
+    _, calls = _run_gh_step(again_dir, FLAG, GH_COMMENTS_JSON=listing)
+    assert any("issues/comments/6" in c and "--method PATCH" in c for c in calls)
+    assert (again_dir / "gh.log.body").read_text() == warning
+
+    # Blocked twice in a row: the active warning is left alone.
+    listing = json.dumps([_comment(6, BOT, warning)])
+    again2 = tmp_path / "d"
+    again2.mkdir()
+    _, calls = _run_gh_step(again2, FLAG, GH_COMMENTS_JSON=listing)
+    assert not any("--method PATCH" in c for c in calls)
+    assert not any("issues/7/comments" in c and "--method POST" in c for c in calls)
+
+
+def test_cleared_comment_says_label_removed_only_on_success(tmp_path):
+    comments = json.dumps([_comment(6, BOT, f"{MARKER}\nwarn")])
+    _run_gh_step(tmp_path, CLEAR, GH_COMMENTS_JSON=comments)
+    assert "label has been removed" in (tmp_path / "gh.log.body").read_text()
+
+
+def test_cleared_comment_does_not_claim_removal_when_delete_fails(tmp_path):
+    comments = json.dumps([_comment(6, BOT, f"{MARKER}\nwarn")])
+    proc, _ = _run_gh_step(
+        tmp_path,
+        CLEAR,
+        GH_COMMENTS_JSON=comments,
+        GH_FAIL="gh: Forbidden (HTTP 403)",
+        GH_FAIL_ON="--method DELETE",
+    )
+    assert "::warning" in proc.stdout
+    body = (tmp_path / "gh.log.body").read_text()
+    assert "could not be removed" in body
+    assert "has been removed" not in body
+
+
+def test_cleared_comment_says_removed_when_label_was_absent(tmp_path):
+    comments = json.dumps([_comment(6, BOT, f"{MARKER}\nwarn")])
+    _run_gh_step(
+        tmp_path,
+        CLEAR,
+        GH_COMMENTS_JSON=comments,
+        GH_FAIL="gh: Not Found (HTTP 404)",
+        GH_FAIL_ON="--method DELETE",
+    )
+    assert "has been removed" in (tmp_path / "gh.log.body").read_text()
 
 
 def test_pass_ignores_missing_label(tmp_path):

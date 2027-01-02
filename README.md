@@ -139,6 +139,28 @@ Dependency audit inputs of the reusable workflows (`reusable-ci.yml`, `reusable-
       audit-severity-threshold: high
 ```
 
+Outsider PR guard inputs of `reusable-ci.yml` (on by default; fork PRs must come
+from a trusted `author_association` or an allowlisted login, same-repo PRs and
+non-PR events always pass):
+
+```yaml
+    with:
+      enable-outsider-pr-guard: true
+      trusted-author-associations: "OWNER,MEMBER,COLLABORATOR"
+      trusted-pr-authors: ""
+```
+
+The in-CI guard only saves minutes: a fork PR can edit your `ci.yml` and turn it
+off. Enforcement comes from a `pull_request_target` caller, which GitHub reads
+from the default branch (it must exist on `main`). Add
+`templates/github/workflows/pr-author-guard-template.yml` as
+`.github/workflows/pr-author-guard.yml`, pinned to the 5.8.0 release commit SHA,
+and require BOTH `pr-author-guard / PR Author Guard` and `ci / ✅ CI Summary`
+(for a caller job id `ci`) on `main` and `development`. Check names can be
+spoofed by a PR-added workflow: a blocked PR gets an `outsider-pr` label and a
+comment from the base-branch workflow, and `/.github/workflows/` belongs under
+CODEOWNERS. See `docs/ci-workflow-guide.md` ("Check-name spoofing").
+
 ### 🤖 AI-Powered Code Analysis
 
 **Intelligent PR reviews, issue triage, and comprehensive code insights powered by Google Gemini**

@@ -2,9 +2,9 @@ name: 'Optimized CI Pipeline with Change Detection'
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, development]
   pull_request:
-    branches: [main, develop]
+    branches: [main, development]
 
 jobs:
   # Change detection analysis - runs first to determine CI optimization

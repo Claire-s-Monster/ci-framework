@@ -762,8 +762,13 @@ class TestCrossFileConsistency:
 
         reusable_jobs = set(reusable["jobs"].keys())
         standalone_jobs = set(standalone["jobs"].keys())
+        # The guard is excluded below; it must exist so that exclusion is not
+        # hiding a deleted job.
+        assert "pr-author-guard" in reusable_jobs
+        assert "pr-author-guard" not in standalone_jobs
         # These jobs differ: reusable has multi-lang, standalone has Python-only
         multi_lang_jobs = {
+            "pr-author-guard",  # reusable-only: gates callers' fork PRs
             "python-dep-audit",
             "rust-dep-audit",
             "rust-deny",

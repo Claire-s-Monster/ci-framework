@@ -305,6 +305,30 @@ on:
         required: false
         type: string
         default: '3.12'
+      # --- Outsider PR guard inputs ---
+      enable-outsider-pr-guard:
+        description: >-
+          Fail pull_request runs whose head is a fork unless the author is
+          trusted (see trusted-author-associations and trusted-pr-authors).
+          Same-repo PR heads (dependabot, release-please, renovate) and all
+          non-PR events always pass. Set false to opt out.
+        required: false
+        type: boolean
+        default: true
+      trusted-author-associations:
+        description: >-
+          Comma or newline separated GitHub author_association values trusted
+          on fork PRs (case-insensitive). Empty falls back to the default.
+        required: false
+        type: string
+        default: 'OWNER,MEMBER,COLLABORATOR'
+      trusted-pr-authors:
+        description: >-
+          Comma or newline separated PR author logins allowed on fork PRs
+          regardless of association (case-insensitive).
+        required: false
+        type: string
+        default: ''
       # --- Service container inputs ---
       enable-postgres:
         description: >-
@@ -366,8 +390,72 @@ on:
 # safety net.
 
 jobs:
+  # Root of the needs graph. Deliberately NO job-level `if:`: a skipped guard
+  # would skip every dependent on push and other non-PR events. The decision
+  # (including "not applicable") lives in the step, which exits 0 for those.
+  # This in-CI copy only saves minutes: under pull_request a fork PR can edit the
+  # caller's ci.yml and switch it off. The enforcing copy is
+  # reusable-pr-author-guard.yml on pull_request_target (same script, asserted
+  # byte-identical by test_pr_author_guard.py). No checkout, so no fork code runs.
+  pr-author-guard:
+    name: "🛂 PR Author Guard"
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: "Check PR author"
+        env:
+          ENABLED: ${{ inputs.enable-outsider-pr-guard }}
+          EVENT: ${{ github.event_name }}
+          BASE_REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          ASSOC: ${{ github.event.pull_request.author_association }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          TRUSTED_ASSOC: ${{ inputs.trusted-author-associations }}
+          TRUSTED_AUTHORS: ${{ inputs.trusted-pr-authors }}
+        run: |
+          set -euo pipefail
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          note() {
+            echo "PR Author Guard: $1"
+            echo "**PR Author Guard**: $1" >> "$SUMMARY"
+            echo "reason=$1" >> "${GITHUB_OUTPUT:-/dev/null}"
+          }
+
+          if [[ "${ENABLED,,}" != "true" ]]; then note "disabled (enable-outsider-pr-guard: false)"; exit 0; fi
+          if [[ "$EVENT" != "pull_request" && "$EVENT" != "pull_request_target" ]]; then note "not a pull_request event ($EVENT), nothing to check"; exit 0; fi
+          if [[ -n "$HEAD_REPO" && "${HEAD_REPO,,}" == "${BASE_REPO,,}" ]]; then
+            note "same-repo PR head ($HEAD_REPO), allowed"; exit 0
+          fi
+
+          # Fork PR, or head repo unknown (deleted fork): must be trusted.
+          # Lists split on commas and newlines (CR dropped), then each item is trimmed.
+          in_list() {
+            local item list="${1//,/$'\n'}"
+            list="${list//$'\r'/$'\n'}"
+            while IFS= read -r item; do
+              item="${item#"${item%%[![:space:]]*}"}"
+              item="${item%"${item##*[![:space:]]}"}"
+              if [[ -n "$item" && "$item" == "$2" ]]; then return 0; fi
+            done <<< "$list"
+            return 1
+          }
+          if [[ -z "${TRUSTED_ASSOC//[[:space:],]/}" ]]; then TRUSTED_ASSOC="OWNER,MEMBER,COLLABORATOR"; fi
+          if in_list "${TRUSTED_ASSOC^^}" "${ASSOC^^}"; then
+            note "fork PR by $AUTHOR allowed (author_association $ASSOC)"; exit 0
+          fi
+          if in_list "${TRUSTED_AUTHORS,,}" "${AUTHOR,,}"; then
+            note "fork PR by $AUTHOR allowed (listed in trusted-pr-authors)"; exit 0
+          fi
+
+          echo "::error title=PR Author Guard::PR from outside contributor '$AUTHOR' (author_association: ${ASSOC:-unknown}, head repo: ${HEAD_REPO:-unknown}) is not trusted. A maintainer can add the login to the 'trusted-pr-authors' input of the caller, or set 'enable-outsider-pr-guard: false' to opt out."
+          note "BLOCKED fork PR by $AUTHOR (author_association ${ASSOC:-unknown}, head ${HEAD_REPO:-unknown})"
+          exit 1
+
   detect-changes:
     name: "🔍 Detect Changes"
+    needs: pr-author-guard
     runs-on: ubuntu-latest
     outputs:
       src: ${{ steps.changes.outputs.src }}
@@ -480,6 +568,7 @@ jobs:
     # least privilege: checkout and local file checks only
     permissions:
       contents: read
+    needs: pr-author-guard
     runs-on: ubuntu-latest
     if: inputs.enable-hygiene-check
     steps:
@@ -1899,6 +1988,7 @@ jobs:
   # preflight as the SAST jobs and hands use_pat to the SARIF upload (#482).
   scorecard-token-preflight:
     name: "🔐 Scorecard Token Preflight"
+    needs: pr-author-guard
     if: >-
       inputs.scorecard &&
       (github.event_name == 'pull_request' ||
@@ -2284,6 +2374,7 @@ jobs:
     # least privilege: placeholder step, checkout only
     permissions:
       contents: read
+    needs: pr-author-guard
     runs-on: ubuntu-latest
     if: github.event_name == 'workflow_dispatch' && inputs.run-self-heal
     steps:
@@ -2299,6 +2390,7 @@ jobs:
       contents: read
     runs-on: ubuntu-latest
     needs:
+      - pr-author-guard
       - detect-changes
       - hygiene
       - python-quality
@@ -2325,6 +2417,7 @@ jobs:
     steps:
       - name: "Generate Run Summary"
         env:
+          PR_AUTHOR_GUARD_RESULT: ${{ needs.pr-author-guard.result }}
           DETECT_CHANGES_RESULT: ${{ needs.detect-changes.result }}
           HYGIENE_EXPECTED: ${{ inputs.enable-hygiene-check }}
           PYTHON_EXPECTED: ${{ needs.detect-changes.outputs.python == 'true' }}
@@ -2370,6 +2463,7 @@ jobs:
             echo "### Quality"
             echo "| Job | Status |"
             echo "|-----|--------|"
+            echo "| PR Author Guard | $PR_AUTHOR_GUARD_RESULT |"
             echo "| Hygiene | $HYGIENE_RESULT |"
             echo "| Python Quality | $PYTHON_QUALITY_RESULT |"
             echo "| Rust Lint | $RUST_LINT_RESULT |"
@@ -2435,6 +2529,7 @@ jobs:
                 ;;
             esac
           }
+          check "PR Author Guard" "$PR_AUTHOR_GUARD_RESULT" "true"
           check "Detect Changes" "$DETECT_CHANGES_RESULT" "true"
           check "Hygiene" "$HYGIENE_RESULT" "$HYGIENE_EXPECTED"
           check "Python Quality" "$PYTHON_QUALITY_RESULT" "$PYTHON_EXPECTED"

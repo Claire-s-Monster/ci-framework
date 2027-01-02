@@ -1,0 +1,237 @@
+---
+name: PR Author Guard (Reusable)
+
+# Enforcing outsider-PR guard. Call it from a caller on `pull_request_target`
+# (templates/github/workflows/pr-author-guard-template.yml): GitHub reads that
+# workflow from the BASE branch, so a fork PR cannot edit or delete it. The
+# in-CI copy inside reusable-ci.yml only saves minutes, because under
+# `pull_request` a fork PR can edit the caller's ci.yml and switch it off.
+#
+# The decision script is the same as reusable-ci.yml's `pr-author-guard` job;
+# framework/tests/workflows/test_pr_author_guard.py asserts they are
+# byte-identical.
+#
+# Constraints (asserted by test_pr_author_guard.py), because pull_request_target
+# runs with a privileged context while the PR is attacker-controlled:
+#   - no actions/checkout and no `uses:` step: no PR code is fetched or run;
+#   - top-level `permissions: {}`; the job grants only `pull-requests: write`
+#     (enough for the issue labels and comments endpoints on a PR);
+#   - no secrets, no `secrets: inherit`;
+#   - event values reach the scripts only through `env:`, never `${{ }}` in run.
+# The job has no job-level `if:`: a skipped job satisfies a required check.
+#
+# On a block the flag step adds the `outsider-pr` label and one comment (marker
+# `<!-- pr-author-guard -->`). A required check is matched by name only, so a
+# workflow added by the PR can report a green "PR Author Guard"; the label and
+# comment from this base-branch workflow are the trustworthy signal.
+
+on:
+  workflow_call:
+    inputs:
+      enable-outsider-pr-guard:
+        description: >-
+          Fail pull_request runs whose head is a fork unless the author is
+          trusted (see trusted-author-associations and trusted-pr-authors).
+          Same-repo PR heads (dependabot, release-please, renovate) and all
+          non-PR events always pass. Set false to opt out.
+        required: false
+        type: boolean
+        default: true
+      trusted-author-associations:
+        description: >-
+          Comma or newline separated GitHub author_association values trusted
+          on fork PRs (case-insensitive). Empty falls back to the default.
+        required: false
+        type: string
+        default: 'OWNER,MEMBER,COLLABORATOR'
+      trusted-pr-authors:
+        description: >-
+          Comma or newline separated PR author logins allowed on fork PRs
+          regardless of association (case-insensitive).
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  pr-author-guard:
+    name: "PR Author Guard"
+    # Label and comment on a blocked PR only. The caller must grant the same.
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: "Check PR author"
+        id: decide
+        env:
+          ENABLED: ${{ inputs.enable-outsider-pr-guard }}
+          EVENT: ${{ github.event_name }}
+          BASE_REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          ASSOC: ${{ github.event.pull_request.author_association }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          TRUSTED_ASSOC: ${{ inputs.trusted-author-associations }}
+          TRUSTED_AUTHORS: ${{ inputs.trusted-pr-authors }}
+        run: |
+          set -euo pipefail
+          SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          note() {
+            echo "PR Author Guard: $1"
+            echo "**PR Author Guard**: $1" >> "$SUMMARY"
+            echo "reason=$1" >> "${GITHUB_OUTPUT:-/dev/null}"
+          }
+
+          if [[ "${ENABLED,,}" != "true" ]]; then note "disabled (enable-outsider-pr-guard: false)"; exit 0; fi
+          if [[ "$EVENT" != "pull_request" && "$EVENT" != "pull_request_target" ]]; then note "not a pull_request event ($EVENT), nothing to check"; exit 0; fi
+          if [[ -n "$HEAD_REPO" && "${HEAD_REPO,,}" == "${BASE_REPO,,}" ]]; then
+            note "same-repo PR head ($HEAD_REPO), allowed"; exit 0
+          fi
+
+          # Fork PR, or head repo unknown (deleted fork): must be trusted.
+          # Lists split on commas and newlines (CR dropped), then each item is trimmed.
+          in_list() {
+            local item list="${1//,/$'\n'}"
+            list="${list//$'\r'/$'\n'}"
+            while IFS= read -r item; do
+              item="${item#"${item%%[![:space:]]*}"}"
+              item="${item%"${item##*[![:space:]]}"}"
+              if [[ -n "$item" && "$item" == "$2" ]]; then return 0; fi
+            done <<< "$list"
+            return 1
+          }
+          if [[ -z "${TRUSTED_ASSOC//[[:space:],]/}" ]]; then TRUSTED_ASSOC="OWNER,MEMBER,COLLABORATOR"; fi
+          if in_list "${TRUSTED_ASSOC^^}" "${ASSOC^^}"; then
+            note "fork PR by $AUTHOR allowed (author_association $ASSOC)"; exit 0
+          fi
+          if in_list "${TRUSTED_AUTHORS,,}" "${AUTHOR,,}"; then
+            note "fork PR by $AUTHOR allowed (listed in trusted-pr-authors)"; exit 0
+          fi
+
+          echo "::error title=PR Author Guard::PR from outside contributor '$AUTHOR' (author_association: ${ASSOC:-unknown}, head repo: ${HEAD_REPO:-unknown}) is not trusted. A maintainer can add the login to the 'trusted-pr-authors' input of the caller, or set 'enable-outsider-pr-guard: false' to opt out."
+          note "BLOCKED fork PR by $AUTHOR (author_association ${ASSOC:-unknown}, head ${HEAD_REPO:-unknown})"
+          exit 1
+
+      # Visible flag a spoofed check cannot remove: a same-named check added by
+      # a PR workflow can report green, but not erase this label and comment,
+      # which come from this base-branch workflow. Runs only after a block; the
+      # job is already failed by the decision step, so nothing here may fail it.
+      - name: "Flag blocked PR"
+        if: failure() && steps.decide.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -uo pipefail
+          warn() { echo "::warning title=PR Author Guard::$1"; }
+          if [[ -z "$PR_NUMBER" ]]; then exit 0; fi
+
+          if ! gh api --method POST "repos/$REPO/issues/$PR_NUMBER/labels" -f "labels[]=outsider-pr" > /dev/null; then
+            warn "could not add the outsider-pr label to PR #$PR_NUMBER"
+          fi
+
+          # One comment per PR: a synchronize re-run finds an active warning and stops.
+          # Only a comment by github-actions[bot] counts: anyone can post the marker.
+          # A comment in the cleared state is turned back into the warning.
+          # No workflow concurrency group is used (a PR workflow could join a guessable
+          # group and cancel this one), so overlapping runs that both posted are
+          # reconciled afterwards: the oldest comment stays, newer ones are deleted.
+          list_ours() {
+            gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains("<!-- pr-author-guard -->"))) | "\(.id) \(if (.body | contains("PR Author Guard: cleared")) then "cleared" else "active" end)"' | sort -n
+          }
+          if ! found=$(list_ours); then
+            warn "could not list comments on PR #$PR_NUMBER; not posting a comment"
+            exit 0
+          fi
+          active=""
+          first_id=""
+          while read -r id state; do
+            if [[ -z "$id" ]]; then continue; fi
+            if [[ -z "$first_id" ]]; then first_id="$id"; fi
+            if [[ "$state" == "active" ]]; then active=1; fi
+          done <<< "$found"
+
+          body="<!-- pr-author-guard -->"$'\n'
+          body+="**PR Author Guard: untrusted outside author.**"$'\n\n'
+          body+="This PR comes from \`$AUTHOR\`, who is not a trusted author for this repository."$'\n\n'
+          body+="**Do not rely on a green \"PR Author Guard\" check on this PR.** A check name can be reported by a workflow that the PR itself adds. This label and comment come from the base-branch workflow."$'\n\n'
+          body+="A maintainer who trusts this author can add the login to the \`trusted-pr-authors\` input of the pr-author-guard caller workflow. The label is removed on the next run that passes."
+          changed=""
+          if [[ -z "$active" ]]; then
+            if [[ -n "$first_id" ]]; then
+              if gh api --method PATCH "repos/$REPO/issues/comments/$first_id" -f "body=$body" > /dev/null; then
+                changed=1
+              else
+                warn "could not re-open comment $first_id on PR #$PR_NUMBER"
+              fi
+            elif gh api --method POST "repos/$REPO/issues/$PR_NUMBER/comments" -f "body=$body" > /dev/null; then
+              changed=1
+            else
+              warn "could not comment on PR #$PR_NUMBER"
+            fi
+          fi
+
+          if [[ -n "$changed" ]]; then
+            if ! found=$(list_ours); then
+              warn "could not list comments on PR #$PR_NUMBER; not removing duplicates"
+              exit 0
+            fi
+          fi
+          keep_id=""
+          keep_state=""
+          deleted=""
+          while read -r id state; do
+            if [[ -z "$id" ]]; then continue; fi
+            if [[ -z "$keep_id" ]]; then keep_id="$id"; keep_state="$state"; continue; fi
+            if gh api --method DELETE "repos/$REPO/issues/comments/$id" > /dev/null; then
+              deleted=1
+            else
+              warn "could not delete duplicate comment $id on PR #$PR_NUMBER"
+            fi
+          done <<< "$found"
+          if [[ -n "$deleted" && "$keep_state" == "cleared" ]]; then
+            if ! gh api --method PATCH "repos/$REPO/issues/comments/$keep_id" -f "body=$body" > /dev/null; then
+              warn "could not re-open comment $keep_id on PR #$PR_NUMBER"
+            fi
+          fi
+
+      - name: "Clear outsider flag"
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          REASON: ${{ steps.decide.outputs.reason }}
+        run: |
+          set -uo pipefail
+          warn() { echo "::warning title=PR Author Guard::$1"; }
+          if [[ -z "$PR_NUMBER" ]]; then exit 0; fi
+          removed="The \`outsider-pr\` label has been removed."
+          if ! out=$(gh api --method DELETE "repos/$REPO/issues/$PR_NUMBER/labels/outsider-pr" 2>&1); then
+            # 404 means the label was not on the PR: nothing to clear.
+            if [[ "$out" != *"404"* ]]; then
+              warn "could not remove the outsider-pr label from PR #$PR_NUMBER: $out"
+              removed="The \`outsider-pr\` label could not be removed; a maintainer should remove it."
+            fi
+          fi
+
+          # Our own earlier warning (bot + marker) must not stay stale: mark it cleared.
+          # A cleared comment that says the label could not be removed ("stuck") is
+          # rewritten once a later removal succeeds (or finds no label).
+          if ! ids=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot" and (.body | contains("<!-- pr-author-guard -->"))) | "\(.id) \(if (.body | contains("PR Author Guard: cleared")) then (if (.body | contains("could not be removed")) then "stuck" else "cleared" end) else "active" end)"'); then
+            warn "could not list comments on PR #$PR_NUMBER; not updating the warning"
+            exit 0
+          fi
+          body="<!-- pr-author-guard -->"$'\n'
+          body+="**PR Author Guard: cleared.**"$'\n\n'
+          body+="This PR now passes the guard: ${REASON:-author is trusted}. $removed"
+          while read -r id state; do
+            if [[ -z "$id" || "$state" == "cleared" ]]; then continue; fi
+            if [[ "$state" == "stuck" && "$removed" != *"has been removed"* ]]; then continue; fi
+            if ! gh api --method PATCH "repos/$REPO/issues/comments/$id" -f "body=$body" > /dev/null; then
+              warn "could not update comment $id on PR #$PR_NUMBER"
+            fi
+          done <<< "$ids"
